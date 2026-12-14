@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "shelf": {
+      "type": "http",
+      "url": "https://shelf.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${SHELF_TOKEN}"
+      }
+    }
+  }
+}
