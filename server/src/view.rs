@@ -1,0 +1,525 @@
+//! Human viewer: `/view/<path>`, `/view` (root), `/search`, `/static/shelf.css`, and the HTML
+//! shell shared with the login page.
+//!
+//! Who may look:
+//! - A logged-in session sees what its user's grants cover (the same grants as tokens).
+//! - A share link (`?share=shl_...`) sees exactly its target through `/view` and `?raw=1`.
+//!   Folder listings are only shown inside the target, backlinks and search are off, and
+//!   wikilinks resolve only inside the share.
+//! - Anyone else is sent to `/login`. Paths outside the viewer's grants get 404, never 403,
+//!   so existence is not leaked.
+//!
+//! Every page is `no-store` and carries the CSP and nosniff headers from `respond`.
+
+use std::sync::Arc;
+
+use axum::{
+    body::Body,
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+
+use crate::{
+    audit,
+    auth::{self, CSRF_COOKIE},
+    config::Token,
+    http::{AppState, Peer},
+    paths, render,
+    share::{self, ShareRecord},
+    store::{IndexEntry, ListResult, ReadResult, SearchResult},
+    util::{self, now_secs},
+};
+
+pub const CSP: &str = "default-src 'self'; script-src 'none'; style-src 'self'; img-src 'self'; \
+base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'";
+
+/// Response with the viewer's security headers. `extra` may repeat names (Set-Cookie).
+pub fn respond_bytes(status: StatusCode, ctype: &str, body: Vec<u8>, extra: &[(&str, String)]) -> Response {
+    let mut b = axum::http::Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, ctype)
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("content-security-policy", CSP);
+    for (k, v) in extra {
+        if let Ok(val) = axum::http::HeaderValue::from_str(v) {
+            b = b.header(*k, val);
+        }
+    }
+    b.body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub fn respond(status: StatusCode, html: String, extra: &[(&str, String)]) -> Response {
+    respond_bytes(status, "text/html; charset=utf-8", html.into_bytes(), extra)
+}
+
+pub fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn shell(title: &str, nav: &str, body: &str) -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<meta name=\"robots\" content=\"noindex\">\
+<title>{title} - Shelf</title>\
+<link rel=\"stylesheet\" href=\"/static/shelf.css\"></head>\
+<body><header class=\"top\"><a class=\"brand\" href=\"/view/\">Shelf</a>{nav}</header>\
+<main>{body}</main></body></html>\n",
+        title = esc(title),
+    )
+}
+
+pub fn text_page(title: &str, message: &str) -> String {
+    shell(title, "", &format!("<h1>{}</h1><p>{}</p>", esc(title), esc(message)))
+}
+
+/// The login form. `next` must already be validated by `auth::safe_next`.
+pub fn login_html(next: &str, csrf: &str, error: Option<&str>) -> String {
+    let err = error
+        .map(|e| format!("<p class=\"error\" role=\"alert\">{}</p>", esc(e)))
+        .unwrap_or_default();
+    let body = format!(
+        "<h1>Log in</h1>{err}<form class=\"login\" method=\"post\" action=\"/login\">\
+<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+<input type=\"hidden\" name=\"next\" value=\"{next}\">\
+<label>User <input name=\"username\" autocomplete=\"username\" required autofocus></label>\
+<label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>\
+<button type=\"submit\">Log in</button></form>",
+        csrf = esc(csrf),
+        next = esc(next),
+    );
+    shell("Log in", "", &body)
+}
+
+/// Who is looking, and what they may see.
+enum Access {
+    Session { token: Token, user: String },
+    Share { token: Token, rec: ShareRecord, secret: String },
+}
+
+enum Denied {
+    /// No session and no share link: send the browser to the login page.
+    Login,
+    /// A share link that is unknown, expired, revoked, or whose creator is gone.
+    NotFound,
+}
+
+impl Access {
+    fn token(&self) -> &Token {
+        match self {
+            Access::Session { token, .. } | Access::Share { token, .. } => token,
+        }
+    }
+
+    /// `?share=...` for links inside the page, so navigation keeps the share.
+    fn link_suffix(&self) -> String {
+        match self {
+            Access::Session { .. } => String::new(),
+            Access::Share { secret, .. } => format!("?share={secret}"),
+        }
+    }
+}
+
+fn identify(state: &AppState, headers: &HeaderMap, share_param: Option<&str>, ip: &str, path: &str) -> std::result::Result<Access, Denied> {
+    if let Some(secret) = share_param.filter(|s| !s.is_empty()) {
+        let shares = share::load(&state.data_dir).unwrap_or_default();
+        let found = share::find_active(&shares, secret, now_secs())
+            .filter(|rec| state.config().user(&rec.created_by).is_some());
+        return match found {
+            Some(rec) => Ok(Access::Share {
+                token: share::principal(&rec),
+                secret: secret.to_string(),
+                rec,
+            }),
+            None => {
+                audit::record(
+                    &state.data_dir,
+                    &audit::Event { action: "share.use", actor: "-", via: "anonymous", path: Some(path), result: "invalid", ip },
+                );
+                Err(Denied::NotFound)
+            }
+        };
+    }
+    let user = auth::session_user(state, headers).ok_or(Denied::Login)?;
+    let token = state.config().session_principal(&user).ok_or(Denied::Login)?;
+    Ok(Access::Session { token, user })
+}
+
+fn login_redirect(path: &str) -> Response {
+    let next = format!("/view/{path}");
+    let loc = format!("/login?next={}", render::encode_path(&next).replace('?', "%3F"));
+    let mut resp = respond(StatusCode::SEE_OTHER, String::new(), &[]);
+    resp.headers_mut().insert(header::LOCATION, loc.parse().unwrap_or_else(|_| header::HeaderValue::from_static("/login")));
+    resp
+}
+
+fn not_found() -> Response {
+    respond(StatusCode::NOT_FOUND, text_page("Not found", "No such note or folder."), &[])
+}
+
+#[derive(Deserialize, Default)]
+pub struct ViewQuery {
+    #[serde(default)]
+    pub raw: Option<String>,
+    #[serde(default)]
+    pub share: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct SearchQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+/// `GET /view` (root listing).
+pub async fn view_root(
+    State(state): State<Arc<AppState>>,
+    peer: Peer,
+    headers: HeaderMap,
+    Query(q): Query<ViewQuery>,
+) -> Response {
+    let ip = state.client_ip(&headers, peer.0);
+    blocking(move || render_path(&state, &headers, &ip, "", &q)).await
+}
+
+/// `GET /view/<path>`.
+pub async fn view_path(
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<String>,
+    peer: Peer,
+    headers: HeaderMap,
+    Query(q): Query<ViewQuery>,
+) -> Response {
+    let ip = state.client_ip(&headers, peer.0);
+    blocking(move || render_path(&state, &headers, &ip, &path, &q)).await
+}
+
+async fn blocking<F: FnOnce() -> Response + Send + 'static>(f: F) -> Response {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => r,
+        Err(_) => respond(StatusCode::INTERNAL_SERVER_ERROR, text_page("Error", "worker failed"), &[]),
+    }
+}
+
+fn render_path(state: &AppState, headers: &HeaderMap, ip: &str, raw_path: &str, q: &ViewQuery) -> Response {
+    let rel_req = raw_path.trim_start_matches('/');
+    let access = match identify(state, headers, q.share.as_deref(), ip, rel_req) {
+        Ok(a) => a,
+        Err(Denied::Login) => return login_redirect(rel_req),
+        Err(Denied::NotFound) => return not_found(),
+    };
+    let Ok(norm) = paths::normalize(rel_req) else { return not_found() };
+    let is_dir = rel_req.is_empty() || rel_req.ends_with('/');
+    if let Access::Share { rec, .. } = &access {
+        if !paths::covers(&rec.target, &norm) {
+            return not_found();
+        }
+        audit::record(
+            &state.data_dir,
+            &audit::Event {
+                action: "share.use",
+                actor: &rec.created_by,
+                via: &format!("share:{}", rec.id),
+                path: Some(&norm),
+                result: "ok",
+                ip,
+            },
+        );
+    }
+    let raw = matches!(q.raw.as_deref(), Some("1") | Some("true"));
+    let store = &state.store;
+    let token = access.token();
+
+    if is_dir {
+        if raw {
+            return not_found();
+        }
+        return match store.list(token, &norm) {
+            Ok(list) => folder_page(headers, &access, &list),
+            Err(_) => not_found(),
+        };
+    }
+
+    if raw {
+        return match store.read(token, &norm) {
+            Ok(r) => respond_bytes(StatusCode::OK, "text/plain; charset=utf-8", r.content.into_bytes(), &[]),
+            Err(_) => not_found(),
+        };
+    }
+    match store.read(token, &norm) {
+        Ok(r) => note_page(state, headers, &access, &r),
+        Err(e) if matches!(e.kind, crate::error::Kind::NotFound | crate::error::Kind::Forbidden) => {
+            match store.list(token, &norm) {
+                Ok(list) => folder_page(headers, &access, &list),
+                Err(_) => not_found(),
+            }
+        }
+        Err(e) => respond(StatusCode::BAD_REQUEST, text_page("Cannot show this note", &e.message), &[]),
+    }
+}
+
+/// CSRF token for the page's logout form, plus a Set-Cookie when the browser has none yet.
+fn csrf_for(headers: &HeaderMap) -> (String, Option<String>) {
+    match util::cookie_value(headers, CSRF_COOKIE).filter(|v| !v.is_empty()) {
+        Some(t) => (t, None),
+        None => {
+            let t = util::b64url(&util::random_bytes::<24>());
+            let c = format!("{CSRF_COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400");
+            (t, Some(c))
+        }
+    }
+}
+
+fn nav_for(access: &Access, csrf: &str) -> String {
+    match access {
+        Access::Session { user, .. } => format!(
+            "<form class=\"search\" method=\"get\" action=\"/search\"><input name=\"q\" type=\"search\" placeholder=\"Search\" aria-label=\"Search\"></form>\
+<span class=\"who\">{}</span>\
+<form method=\"post\" action=\"/logout\" class=\"logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Log out</button></form>",
+            esc(user),
+            esc(csrf)
+        ),
+        Access::Share { .. } => "<span class=\"who\">Shared view (read only)</span>".to_string(),
+    }
+}
+
+fn page_response(headers: &HeaderMap, access: &Access, title: &str, body: &str) -> Response {
+    let (csrf, set_cookie) = csrf_for(headers);
+    let html = shell(title, &nav_for(access, &csrf), body);
+    let mut extra = Vec::new();
+    if let Some(c) = set_cookie {
+        extra.push(("set-cookie", c));
+    }
+    respond(StatusCode::OK, html, &extra)
+}
+
+fn breadcrumbs(norm: &str, suffix: &str) -> String {
+    let mut out = format!("<a href=\"/view/{suffix_q}\">root</a>", suffix_q = suffix);
+    let mut acc = String::new();
+    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    for (i, p) in parts.iter().enumerate() {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(p);
+        let last = i + 1 == parts.len();
+        let href = if last && !norm.ends_with('/') {
+            format!("/view/{}{suffix}", render::encode_path(&acc))
+        } else {
+            format!("/view/{}/{suffix}", render::encode_path(&acc))
+        };
+        out.push_str(&format!(" / <a href=\"{}\">{}</a>", esc(&href), esc(p)));
+    }
+    format!("<nav class=\"crumbs\">{out}</nav>")
+}
+
+fn folder_page(headers: &HeaderMap, access: &Access, list: &ListResult) -> Response {
+    let suffix = access.link_suffix();
+    let mut rows = String::new();
+    for e in &list.entries {
+        let (href, label) = if e.kind == "dir" {
+            (format!("/view/{}/{}", render::encode_path(&e.path), suffix), format!("{}/", e.name))
+        } else {
+            (format!("/view/{}{}", render::encode_path(&e.path), suffix), e.name.clone())
+        };
+        rows.push_str(&format!("<li><a href=\"{}\">{}</a></li>", esc(&href), esc(&label)));
+    }
+    if rows.is_empty() {
+        rows.push_str("<li class=\"muted\">Nothing here yet.</li>");
+    }
+    let title = if list.folder.is_empty() { "Notes".to_string() } else { list.folder.clone() };
+    let body = format!(
+        "{crumbs}<h1>{title}</h1><ul class=\"listing\">{rows}</ul>",
+        crumbs = breadcrumbs(&list.folder, &suffix),
+        title = esc(&title),
+    );
+    page_response(headers, access, &title, &body)
+}
+
+fn note_page(state: &AppState, headers: &HeaderMap, access: &Access, r: &ReadResult) -> Response {
+    let suffix = access.link_suffix();
+    let token = access.token();
+    let index: Vec<IndexEntry> = match state.store.visible_index(token) {
+        Ok(i) => i,
+        Err(_) => return respond(StatusCode::INTERNAL_SERVER_ERROR, text_page("Error", "cannot load links"), &[]),
+    };
+    let resolver = |target: &str| {
+        let c = crate::store::resolve_in(&index, target);
+        if c.len() == 1 {
+            render::WikiTarget::Found(c[0].clone())
+        } else {
+            render::WikiTarget::Missing
+        }
+    };
+    let body_html = render::markdown(&r.body, &resolver, &suffix);
+
+    let mut fm = String::new();
+    if !r.frontmatter.is_empty() {
+        fm.push_str("<table class=\"frontmatter\">");
+        for (k, v) in &r.frontmatter {
+            fm.push_str(&format!("<tr><th>{}</th><td>{}</td></tr>", esc(k), esc(v)));
+        }
+        fm.push_str("</table>");
+    }
+
+    let mut backlinks = String::new();
+    if let Access::Session { .. } = access {
+        if let Ok(bl) = state.store.backlinks(token, &r.path) {
+            if !bl.backlinks.is_empty() {
+                backlinks.push_str("<aside class=\"backlinks\"><h2>Linked from</h2><ul>");
+                for b in &bl.backlinks {
+                    backlinks.push_str(&format!(
+                        "<li><a href=\"/view/{}\">{}</a>{}</li>",
+                        esc(&render::encode_path(&b.path)),
+                        esc(&b.path),
+                        if b.ambiguous { " <span class=\"muted\">(ambiguous name)</span>" } else { "" }
+                    ));
+                }
+                backlinks.push_str("</ul></aside>");
+            }
+        }
+    }
+
+    let title = r
+        .frontmatter
+        .get("title")
+        .cloned()
+        .unwrap_or_else(|| r.path.rsplit('/').next().unwrap_or(&r.path).trim_end_matches(".md").to_string());
+    let raw_href = format!("/view/{}?raw=1{}", render::encode_path(&r.path), suffix.replacen('?', "&", 1));
+    let body = format!(
+        "{crumbs}<article class=\"note\"><div class=\"note-head\"><h1>{title}</h1>\
+<a class=\"raw\" href=\"{raw}\">raw</a></div>{fm}<div class=\"md\">{body_html}</div></article>{backlinks}",
+        crumbs = breadcrumbs(
+            r.path.rsplit_once('/').map(|(d, _)| d).unwrap_or(""),
+            &suffix
+        ),
+        title = esc(&title),
+        raw = esc(&raw_href),
+    );
+    page_response(headers, access, &title, &body)
+}
+
+/// `GET /search?q=`: session users only. Share links have no search.
+pub async fn search_page(
+    State(state): State<Arc<AppState>>,
+    peer: Peer,
+    headers: HeaderMap,
+    Query(q): Query<SearchQuery>,
+) -> Response {
+    let ip = state.client_ip(&headers, peer.0);
+    blocking(move || {
+        let access = match identify(&state, &headers, None, &ip, "search") {
+            Ok(a @ Access::Session { .. }) => a,
+            Ok(_) | Err(_) => return login_redirect("search"),
+        };
+        let query = q.q.unwrap_or_default();
+        let mut body = String::from("<h1>Search</h1>");
+        if !query.trim().is_empty() {
+            match access.token().grants.is_empty() {
+                true => body.push_str("<p class=\"muted\">No folders are granted to you.</p>"),
+                false => match state.store.search(access.token(), &query, None) {
+                    Ok(res) => body.push_str(&search_results(&res)),
+                    Err(e) => body.push_str(&format!("<p class=\"error\">{}</p>", esc(&e.message))),
+                },
+            }
+        }
+        page_response(&headers, &access, "Search", &body)
+    })
+    .await
+}
+
+fn search_results(res: &SearchResult) -> String {
+    let mut out = format!("<p class=\"muted\">{} hit(s) for &quot;{}&quot;{}</p><ul class=\"hits\">",
+        res.hits.len(),
+        esc(&res.query),
+        if res.truncated { " (truncated)" } else { "" }
+    );
+    for h in &res.hits {
+        out.push_str(&format!(
+            "<li><a href=\"/view/{}\">{}</a>:{} <span class=\"snippet\">{}</span></li>",
+            esc(&render::encode_path(&h.path)),
+            esc(&h.path),
+            h.line,
+            esc(&h.text)
+        ));
+    }
+    out.push_str("</ul>");
+    out
+}
+
+/// `GET /static/shelf.css`.
+pub async fn stylesheet() -> Response {
+    respond_bytes(StatusCode::OK, "text/css; charset=utf-8", CSS.as_bytes().to_vec(), &[])
+}
+
+const CSS: &str = r#":root{--bg:#fbfaf7;--fg:#1d1d1b;--muted:#6b6a63;--line:#e2dfd6;--accent:#2e5e8c;--code:#f0eee8;--err:#a32020}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#17181a;--fg:#e8e6df;--muted:#9a988f;--line:#33353a;--accent:#8ab4e0;--code:#222428;--err:#ff8a8a}}
+:root[data-theme="dark"]{--bg:#17181a;--fg:#e8e6df;--muted:#9a988f;--line:#33353a;--accent:#8ab4e0;--code:#222428;--err:#ff8a8a}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:var(--accent)}
+.top{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem;padding:.6rem 16px;border-bottom:1px solid var(--line)}
+.brand{font-weight:700;text-decoration:none;color:var(--fg);margin-right:auto}
+.search input{font:inherit;padding:.3rem .5rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);width:12rem;max-width:45vw}
+.who{color:var(--muted);font-size:.9rem}
+.logout button,.login button{font:inherit;padding:.35rem .8rem;border-radius:6px;border:1px solid var(--line);background:var(--code);color:var(--fg);cursor:pointer}
+main{max-width:52rem;margin:0 auto;padding:1rem 16px 3rem}
+h1{font-size:1.6rem;margin:.4rem 0 .6rem}
+h2{font-size:1.15rem}
+.crumbs{font-size:.9rem;color:var(--muted);margin-bottom:.4rem;word-break:break-word}
+.crumbs a{color:var(--muted)}
+.note-head{display:flex;justify-content:space-between;align-items:baseline;gap:1rem}
+.raw{font-size:.85rem}
+.muted{color:var(--muted)}
+.error{color:var(--err)}
+.listing{list-style:none;padding:0}
+.listing li{padding:.35rem 0;border-bottom:1px solid var(--line)}
+.hits li{padding:.4rem 0;border-bottom:1px solid var(--line)}
+.snippet{color:var(--muted);font-size:.92rem;word-break:break-word}
+.frontmatter{border-collapse:collapse;margin:.5rem 0 1rem;font-size:.92rem}
+.frontmatter th,.frontmatter td{border:1px solid var(--line);padding:.25rem .6rem;text-align:left;vertical-align:top}
+.frontmatter th{color:var(--muted);font-weight:600}
+.md{overflow-wrap:anywhere}
+.md img{max-width:100%}
+.md table{border-collapse:collapse;display:block;overflow-x:auto;max-width:100%}
+.md th,.md td{border:1px solid var(--line);padding:.3rem .6rem}
+.md th{background:var(--code)}
+.md pre{background:var(--code);padding:.8rem;border-radius:6px;overflow-x:auto;font-size:.88rem;line-height:1.45}
+.md code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.92em}
+.md :not(pre)>code{background:var(--code);padding:.05rem .3rem;border-radius:4px}
+.md blockquote{margin:.8rem 0;padding:.1rem 1rem;border-left:3px solid var(--line);color:var(--muted)}
+.md hr{border:0;border-top:1px solid var(--line)}
+.md .footnote-definition{font-size:.9rem;color:var(--muted)}
+.wiki-missing{color:var(--muted);text-decoration:underline dotted}
+.backlinks{margin-top:2rem;border-top:1px solid var(--line);padding-top:.5rem}
+.login{display:flex;flex-direction:column;gap:.8rem;max-width:22rem}
+.login label{display:flex;flex-direction:column;gap:.25rem;color:var(--muted)}
+.login input{font:inherit;padding:.5rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+@media (max-width:600px){main{padding:.8rem 16px 2rem}h1{font-size:1.35rem}.who{display:none}}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esc_covers_html_metacharacters() {
+        assert_eq!(esc("<a href=\"x\">'&'</a>"), "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;");
+    }
+}

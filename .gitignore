@@ -1,0 +1,10 @@
+/target
+**/target/
+*.log
+*.orig
+*.rej
+.env
+data/
+state/
+shelf.toml
+shares.toml

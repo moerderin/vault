@@ -1,0 +1,212 @@
+//! Operation layer shared by the HTTP API (`/api/<op>`) and the MCP facade (`/mcp`).
+//! Grant checks live in `store`; this module only parses arguments and routes.
+
+use std::path::Path;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{
+    audit,
+    config::Token,
+    error::{Result, ShelfError},
+    share,
+    store::Store,
+};
+
+/// Forgiving argument set. `path` also accepts `identifier`; a few aliases are accepted.
+/// `project` is accepted and ignored (single default project in v1).
+#[allow(dead_code)]
+#[derive(Deserialize, Default)]
+pub struct Args {
+    #[serde(alias = "identifier")]
+    pub path: Option<String>,
+    pub project: Option<String>,
+    pub folder: Option<String>,
+    #[serde(alias = "query")]
+    pub q: Option<String>,
+    #[serde(alias = "text")]
+    pub content: Option<String>,
+    pub append: Option<bool>,
+    #[serde(alias = "checksum")]
+    pub expected_checksum: Option<String>,
+    #[serde(alias = "old_str")]
+    pub old: Option<String>,
+    #[serde(alias = "new_str")]
+    pub new: Option<String>,
+    /// Destination for `move`.
+    #[serde(alias = "destination", alias = "target")]
+    pub to: Option<String>,
+    pub overwrite: Option<bool>,
+    /// Share links: lifetime in days (default 14, max 90).
+    pub expires_in_days: Option<u64>,
+    /// Share links: id of the link to revoke.
+    pub id: Option<String>,
+    /// `share` only: create (default), revoke or list.
+    pub action: Option<String>,
+}
+
+/// Parse an HTTP body. An empty body means no arguments.
+pub fn parse_body(body: &[u8]) -> Result<Args> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Args::default());
+    }
+    serde_json::from_slice(body).map_err(|e| ShelfError::bad_request(format!("invalid JSON body: {e}")))
+}
+
+/// Parse MCP tool arguments. Missing or null arguments mean none.
+pub fn parse_value(v: Value) -> Result<Args> {
+    if v.is_null() {
+        return Ok(Args::default());
+    }
+    serde_json::from_value(v).map_err(|e| ShelfError::bad_request(format!("invalid arguments: {e}")))
+}
+
+fn need_path(a: &Args) -> Result<&str> {
+    a.path
+        .as_deref()
+        .ok_or_else(|| ShelfError::bad_request("path (or identifier) is required"))
+}
+
+/// Run one operation for an authenticated token. Operation names match tool names.
+pub fn dispatch(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Value> {
+    if matches!(op, "share" | "share_create" | "share_revoke" | "share_list") {
+        return share_op(store, token, op, a);
+    }
+    let out = match op {
+        "whoami" => serde_json::to_value(store.whoami(token)),
+        "list" => serde_json::to_value(store.list(token, a.folder.as_deref().unwrap_or(""))?),
+        "read" => serde_json::to_value(store.read(token, need_path(a)?)?),
+        "search" => {
+            let q = a
+                .q
+                .as_deref()
+                .ok_or_else(|| ShelfError::bad_request("q (query) is required"))?;
+            serde_json::to_value(store.search(token, q, a.folder.as_deref())?)
+        }
+        "write" => {
+            let content = a
+                .content
+                .as_deref()
+                .ok_or_else(|| ShelfError::bad_request("content is required"))?;
+            serde_json::to_value(store.write(
+                token,
+                need_path(a)?,
+                content,
+                a.append.unwrap_or(false),
+                a.expected_checksum.as_deref(),
+            )?)
+        }
+        "edit" => {
+            let old = a
+                .old
+                .as_deref()
+                .ok_or_else(|| ShelfError::bad_request("old is required"))?;
+            let new = a.new.as_deref().unwrap_or("");
+            serde_json::to_value(store.edit(
+                token,
+                need_path(a)?,
+                old,
+                new,
+                a.expected_checksum.as_deref(),
+            )?)
+        }
+        "delete" => serde_json::to_value(store.delete(token, need_path(a)?)?),
+        "backlinks" => serde_json::to_value(store.backlinks(token, need_path(a)?)?),
+        "move" => {
+            let to = a
+                .to
+                .as_deref()
+                .ok_or_else(|| ShelfError::bad_request("to (destination) is required"))?;
+            serde_json::to_value(store.move_note(
+                token,
+                need_path(a)?,
+                to,
+                a.overwrite.unwrap_or(false),
+            )?)
+        }
+        other => return Err(ShelfError::bad_request(format!("unknown operation '{other}'"))),
+    };
+    out.map_err(|e| ShelfError::internal(format!("serialize: {e}")))
+}
+
+fn share_op(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Value> {
+    let action = match op {
+        "share_create" => "create",
+        "share_revoke" => "revoke",
+        "share_list" => "list",
+        _ => a.action.as_deref().unwrap_or("create"),
+    };
+    match action {
+        "create" => {
+            let path = need_path(a)?;
+            share::create(store, token, path, a.expires_in_days)
+        }
+        "revoke" => {
+            let id = a.id.as_deref().ok_or_else(|| ShelfError::bad_request("id is required"))?;
+            share::revoke(store, token, id)
+        }
+        "list" => share::list(store, token),
+        other => Err(ShelfError::bad_request(format!("unknown share action '{other}'"))),
+    }
+}
+
+/// Tool names exposed over MCP. Each is also a valid `/api/<op>` name.
+pub const OPS: [&str; 12] = [
+    "list",
+    "read",
+    "search",
+    "write",
+    "edit",
+    "delete",
+    "move",
+    "backlinks",
+    "whoami",
+    "share_create",
+    "share_revoke",
+    "share_list",
+];
+
+/// Operations that change data or links, plus every share operation. They go to the audit log,
+/// with their result (also on failure).
+pub fn is_audited(op: &str) -> bool {
+    matches!(
+        op,
+        "write" | "edit" | "delete" | "move" | "share" | "share_create" | "share_revoke"
+    )
+}
+
+/// Record one operation in the audit log if it is audited. `via` is `token:<label>`.
+pub fn audit(
+    data_dir: &Path,
+    token: &Token,
+    via: &str,
+    op: &str,
+    a: &Args,
+    result: &Result<Value>,
+    ip: &str,
+) {
+    if !is_audited(op) {
+        return;
+    }
+    let code = match result {
+        Ok(_) => "ok",
+        Err(e) => e.code(),
+    };
+    let path = match (&a.path, &a.to) {
+        (Some(from), Some(to)) if op == "move" => format!("{from} -> {to}"),
+        (Some(p), _) => p.clone(),
+        _ => a.id.clone().unwrap_or_default(),
+    };
+    audit::record(
+        data_dir,
+        &audit::Event {
+            action: op,
+            actor: &token.user,
+            via,
+            path: Some(&path),
+            result: code,
+            ip,
+        },
+    );
+}
