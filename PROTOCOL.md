@@ -128,7 +128,7 @@ Common rules:
 - `grants` `{}` to `{"grants":[{"folder":"projects/demo/","access":"read","id":"..."}]}`. Returns only the acting user's own grants.
 - `list` `{"path":"projects/demo/","depth":1,"cursor":null,"limit":100}` to `{"entries":[{"path":"...","kind":"file"|"dir","size":123,"mtime":"2026-12-13T10:00:00Z","checksum":"sha256:..."}],"next_cursor":null}`. `checksum` is null for dirs.
 - `read` `{"path":"projects/demo/a.md"}` to `{"path":"...","content":"...","checksum":"sha256:...","mtime":"...","size":123,"author":"bob@example.net"}`. Content is raw file text including frontmatter.
-- `search` `{"query":"...","scope":"projects/demo/" | null,"limit":20,"cursor":null}` to `{"results":[{"path":"...","line":12,"snippet":"...","score":0.82,"checksum":"sha256:...","mtime":"..."}],"next_cursor":null}`. Owner searches only its granted folders. `limit` max 100. Section 10 covers fan-out.
+- `search` `{"query":"...","scope":"projects/demo/" | null,"limit":20,"cursor":null}` to `{"results":[{"path":"...","line":12,"snippet":"...","score":0.82,"checksum":"sha256:...","mtime":"..."}],"next_cursor":null}`. Owner searches only its granted folders. `limit` max 100. Section 10 covers fan-out. Notes the owner could not search (over the size limit `max_note_kb`, default 2048 KiB, or not valid UTF-8) are reported in the same reply as `"skipped_count": N` and `"skipped": [{"path":"...","reason":"too_large"|"not_utf8"}]` (first 20 only; both fields absent when nothing was skipped). The local `search` tool, the MCP `search` tool and the viewer's `/search` page report the same two fields.
 - `write` `{"path":"...","content":"...","if_checksum":"sha256:..." | "absent" | null,"idempotency_key":"..."}` to `{"path":"...","checksum":"sha256:...","mtime":"...","author":"..."}`. Creates or overwrites. `if_checksum: null` means unconditional overwrite and is allowed only where the admin allows it. ASSUMPTION: the default for agents is `absent` for new notes and an explicit checksum for existing notes.
 - `edit` `{"path":"...","checksum":"sha256:...","old_text":"...","new_text":"...","replace_all":false,"idempotency_key":"..."}` to the same shape as `write`. `old_text` must occur exactly once unless `replace_all` is true. Errors: `conflict` on a stale checksum, `invalid` with `"reason":"old_text_not_found"` or `"old_text_ambiguous"`.
 - `append` `{"path":"...","content":"...","create":false,"idempotency_key":"..."}` to the same shape as `write`. With `create:false` a missing note returns `not_found`. With `create:true` the note is created. ASSUMPTION: `append` is listed here because requirement 5 asks for it. It was missing from the earlier sketch.
@@ -179,7 +179,7 @@ Agents see the owner's error code and `peer`, unchanged. The grantee's server ne
 
 **Share links (viewer).** Humans log in to the viewer with a session (passkey or password, cookie `HttpOnly; Secure; SameSite=Lax`, CSRF token on writes). Share links are the other way into a note or folder without a login.
 
-- A share link targets one note or one folder. It is read-only, has `expires_at` (max 90 days, default 14) and can be revoked.
+- A share link targets one note or one folder. It is read-only, has `expires_at` (default 14 days, any number of days of 1 or more, no maximum; `never` is allowed and then `expires_at` is null) and can be revoked.
 - Creator must have `read` or `readwrite` on the target. A grantee can create a link inside their grant. The owner records the creator.
 - Create call: `share.create` `{"path":"...","expires_in_days":14}` to `{"id":"shl_...","url":"https://<owner-host>/view/<path>?share=shl_...","expires_at":"...","target":"..."}`. Revoke: `share.revoke` `{"id":"..."}`.
 - The secret is 256 random bits, stored hashed. It is shown once. It is part of the URL, after the id.
@@ -331,7 +331,7 @@ Each item of section 15 is answered below, in order. All are ASSUMPTIONs and can
 
 **16.6 Share links for mounted paths.** ASSUMPTION: a share link on a mounted path is created on, and served by, the owner's server (section 8). The grantee calls `share.create` for a path like `@bob/projects/demo/plan`; their server forwards it as a signed request, the owner checks the grantee's grant, records the creator, and returns a URL on the owner's host. The link is read-only and targets exactly that note or folder (no listing beyond a folder target, no search, no wikilink following). The grantee's server stores nothing about it. Revoking the grant or peer does not by itself delete links; the owner can list and revoke them, and links created by a revoked grantee are revoked together with the grant. Expiry rules are unchanged.
 
-**16.7 Relation to `bm_*` alias tools.** ASSUMPTION: the `bm_*` alias tools (Basic Memory compatible names on the MCP surface) operate on the local tree only. They are not federated. To reach a mount, an agent addresses `@alias/...` paths through the same tools, which take the peer path of section 6; they never accept a bare peer name or fan out on their own. Search fan-out is a separate, explicit option (section 10).
+**16.7 Tool names.** ASSUMPTION: the MCP tools carry only the Shelf names (`list`, `read`, `write`, `find`, ...); there are no `bm_*` aliases. Tools operate on the local tree only. To reach a mount, an agent addresses `@alias/...` paths through the same tools, which take the peer path of section 6; they never accept a bare peer name or fan out on their own. `find` is not forwarded to peers. Search fan-out is a separate, explicit option (section 10).
 
 **Summary of assumptions**
 
@@ -343,4 +343,4 @@ Each item of section 15 is answered below, in order. All are ASSUMPTIONs and can
 | A16.4 | Only `/.well-known/shelf` and `/v1/peer/*` bypass Access; exposure is the owner's choice, never automatic | high |
 | A16.5 | `peer.allow_http_loopback` default false; refused for non-loopback hosts | high |
 | A16.6 | Share links on mounts are created and served by the owner's server, read-only, exact target | high |
-| A16.7 | `bm_*` alias tools are local only, not federated | high |
+| A16.7 | Tools are local only, no `bm_*` aliases; `find` is not forwarded | high |

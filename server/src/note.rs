@@ -35,6 +35,10 @@ pub fn split_frontmatter(content: &str) -> (BTreeMap<String, String>, &str) {
     (BTreeMap::new(), content)
 }
 
+/// Most wikilinks taken from one text (SR6 #7). A 2 MiB note of `[[a]]` would otherwise give
+/// about 350,000 links, in the link cache and in every `read` answer. Later links are ignored.
+pub const MAX_LINKS_PER_NOTE: usize = 2000;
+
 /// One `[[...]]` link as written: `[[target#heading|alias]]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WikiLink {
@@ -65,6 +69,9 @@ pub fn wikilinks(text: &str) -> Vec<WikiLink> {
         None
     };
     while let Some(start) = next_open(i) {
+        if out.len() >= MAX_LINKS_PER_NOTE {
+            break;
+        }
         let inner_start = start + 2;
         let mut p = inner_start;
         let mut close = None;

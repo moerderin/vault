@@ -2,6 +2,8 @@
 //! Methods: initialize, notifications/*, ping, tools/list, tools/call.
 //! Tool calls go through the same `api::dispatch` as `/api/<op>`, so grants are enforced once.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 
 use crate::{
@@ -14,15 +16,27 @@ use crate::{
 
 const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_VERSION: &str = "2025-03-26";
+/// Most messages in one JSON-RPC batch (SR6 #6).
+pub const MAX_BATCH: usize = 20;
+/// Time one POST may spend running tools; messages after it are answered with an error.
+pub const BATCH_BUDGET: Duration = Duration::from_secs(20);
 
-/// Handle one POST body. `Ok(None)` means only notifications were sent: reply 202, no body.
+/// Handle one POST body, authenticating `bearer` first. `Ok(None)` means only notifications
+/// were sent: reply 202, no body.
 pub fn handle(state: &AppState, bearer: &str, body: &[u8], ip: &str) -> Result<Option<Value>> {
     let cfg = state.config();
     let Some(token) = cfg.authenticate(bearer) else {
         crate::http::auth_failed(state, ip);
         return Err(ShelfError::unauthorized("invalid bearer token"));
     };
-    let ctx = Ctx { store: &state.store, token: &token, ip };
+    handle_authed(state, &token, body, ip, BATCH_BUDGET)
+}
+
+/// Handle one POST body for an already authenticated token (the HTTP layer checks the token
+/// before it reads the body). `budget` bounds the time spent on tool calls.
+pub fn handle_authed(state: &AppState, token: &Token, body: &[u8], ip: &str, budget: Duration) -> Result<Option<Value>> {
+    let reads = state.config().audit_reads;
+    let ctx = Ctx { store: &state.store, token, ip, gate: &state.token_gate, reads, deadline: Instant::now() + budget };
     let msg: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(Some(rpc_error(Value::Null, -32700, &format!("parse error: {e}")))),
@@ -31,6 +45,13 @@ pub fn handle(state: &AppState, bearer: &str, body: &[u8], ip: &str) -> Result<O
         Value::Array(items) => {
             if items.is_empty() {
                 return Ok(Some(rpc_error(Value::Null, -32600, "empty batch")));
+            }
+            if items.len() > MAX_BATCH {
+                return Ok(Some(rpc_error(
+                    Value::Null,
+                    -32600,
+                    &format!("batch too large: {} messages, at most {MAX_BATCH} are accepted", items.len()),
+                )));
             }
             let replies: Vec<Value> = items.iter().filter_map(|m| process(&ctx, m)).collect();
             Ok(if replies.is_empty() { None } else { Some(Value::Array(replies)) })
@@ -44,6 +65,9 @@ struct Ctx<'a> {
     store: &'a Store,
     token: &'a Token,
     ip: &'a str,
+    gate: &'a crate::peer::limits::IpGate,
+    reads: crate::config::AuditReads,
+    deadline: Instant,
 }
 
 /// One JSON-RPC message. `None` when no reply is due (notifications).
@@ -104,15 +128,21 @@ fn tools_call(ctx: &Ctx<'_>, params: &Value) -> std::result::Result<Value, (i64,
     if !api::OPS.contains(&name) {
         return Err((-32602, format!("unknown tool '{name}'")));
     }
+    if Instant::now() >= ctx.deadline {
+        return Err((-32000, "time budget for this request is used up; send the remaining calls in a new request".to_string()));
+    }
     let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-    let outcome = match api::parse_value(args) {
-        Ok(a) => {
-            let r = api::dispatch(ctx.store, ctx.token, name, &a);
-            let via = format!("token:{}", ctx.token.label);
-            api::audit(ctx.store.data_dir(), ctx.token, &via, name, &a, &r, ctx.ip);
-            r
-        }
+    let outcome = match ctx.gate.admit(&format!("{}/{}", ctx.token.user, ctx.token.label)) {
         Err(e) => Err(e),
+        Ok(()) => match api::parse_value(args) {
+            Ok(a) => {
+                let r = api::dispatch(ctx.store, ctx.token, name, &a);
+                let via = format!("token:{}", ctx.token.label);
+                api::audit(ctx.store.data_dir(), ctx.token, &via, name, &a, &r, ctx.ip, ctx.reads);
+                r
+            }
+            Err(e) => Err(e),
+        },
     };
     Ok(match outcome {
         Ok(v) => json!({
@@ -120,7 +150,7 @@ fn tools_call(ctx: &Ctx<'_>, params: &Value) -> std::result::Result<Value, (i64,
             "isError": false
         }),
         Err(e) => json!({
-            "content": [{ "type": "text", "text": json!({ "error": e.code(), "message": e.message }).to_string() }],
+            "content": [{ "type": "text", "text": e.to_json().to_string() }],
             "isError": true
         }),
     })
@@ -150,6 +180,21 @@ pub fn tool_defs() -> Value {
             &[]
         ),
         tool(
+            "find",
+            "Recursive listing of notes and folders you can read, by name pattern and frontmatter (the whole tree below folder, not just one level). Combine any of: type (note, folder or all), prefix (path starts with it), glob (* any characters except /, ** any characters including /, ? one character; a glob without / matches the name at any depth, e.g. *.md or 2026-*), fm (frontmatter filters: an object {\"status\": \"open\"} or a list [\"status=open\"]; a [a, b] list value matches when one item equals; {\"key\": null} only needs the key; folders have no frontmatter so fm leaves them out). Results are sorted by path; pass next_cursor as cursor for the next page. Only grant-covered notes appear.",
+            json!({
+                "folder": prop("Folder to search in (default: the root)."),
+                "type": { "type": "string", "enum": ["note", "folder", "all"], "description": "What to return. Default all." },
+                "prefix": prop("Paths (with .md, from the root) starting with this text, e.g. projects/2026-."),
+                "glob": prop("Path pattern, e.g. projects/**/*.md or *-plan.md."),
+                "fm": { "type": "object", "description": "Frontmatter filters, e.g. {\"status\": \"open\", \"type\": \"todo\"}. Values compare exactly; null means the key only has to exist." },
+                "with_frontmatter": { "type": "boolean", "description": "Include each note's frontmatter (always on when fm is given)." },
+                "limit": { "type": "integer", "description": "Page size, 1 to 500. Default 100." },
+                "cursor": prop("next_cursor of the previous page.")
+            }),
+            &[]
+        ),
+        tool(
             "read",
             "Read one note. Returns content, checksum (sha256 hex: pass it as expected_checksum to edit or write), frontmatter (best-effort key/values), body (content without the frontmatter block) and links. Each link is resolved among notes you can read: status resolved, ambiguous (candidates listed) or unresolved (missing or not visible to you).",
             json!({ "path": prop(path) }),
@@ -157,7 +202,7 @@ pub fn tool_defs() -> Value {
         ),
         tool(
             "search",
-            "Case-insensitive substring search over lines of notes you can read. Optional folder narrows it. At most 200 hits; truncated=true when there are more. Only grant-covered notes are searched.",
+            "Case-insensitive substring search over lines of notes you can read. Optional folder narrows it. At most 200 hits; truncated=true when there are more. Notes over the size limit (or not UTF-8) are not searched: they are counted in skipped_count and the first 20 are listed in skipped (path, reason). Only grant-covered notes are searched.",
             json!({ "q": prop("Text to find."), "folder": prop("Optional folder to search in.") }),
             &["q"]
         ),

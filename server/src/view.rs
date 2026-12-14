@@ -112,8 +112,65 @@ pub fn login_html(next: &str, csrf: &str, error: Option<&str>) -> String {
     shell("Log in", "", &body)
 }
 
-/// Who is looking, and what they may see.
-enum Access {
+/// The account page: change own password. `message` is `(ok, text)`.
+pub(crate) fn account_response(headers: &HeaderMap, user: &str, status: StatusCode, message: Option<(bool, &str)>) -> Response {
+    let (csrf, set_cookie) = csrf_for(headers, util::is_https(headers));
+    let note = message
+        .map(|(ok, m)| format!("<p class=\"{}\" role=\"{}\">{}</p>", if ok { "ok" } else { "error" }, if ok { "status" } else { "alert" }, esc(m)))
+        .unwrap_or_default();
+    let body = format!(
+        "<h1>Account</h1><p class=\"muted\">Logged in as {user}.</p><h2>Change password</h2>{note}\
+<form class=\"login\" method=\"post\" action=\"/account/password\">\
+<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+<label>Current password <input name=\"current_password\" type=\"password\" autocomplete=\"current-password\" required></label>\
+<label>New password (at least {min} characters) <input name=\"new_password\" type=\"password\" autocomplete=\"new-password\" minlength=\"{min}\" required></label>\
+<label>New password again <input name=\"confirm_password\" type=\"password\" autocomplete=\"new-password\" minlength=\"{min}\" required></label>\
+<button type=\"submit\">Change password</button></form>\
+<p class=\"muted\">Your other logins end when you change it. Agent tokens are not affected.</p>",
+        user = esc(user),
+        csrf = esc(&csrf),
+        min = auth::MIN_PASSWORD_LEN,
+    );
+    let access = Access::Session {
+        token: crate::config::Token { label: format!("session:{user}"), user: user.to_string(), sha256: String::new(), grants: Vec::new() },
+        user: user.to_string(),
+    };
+    let html = shell_with_head("Account", "", &nav_for(&access, &csrf), &body);
+    let mut extra = Vec::new();
+    if let Some(c) = set_cookie {
+        extra.push(("set-cookie", c));
+    }
+    respond(status, html, &extra)
+}
+
+#[derive(Deserialize, Default)]
+pub struct AccountQuery {
+    #[serde(default)]
+    pub changed: Option<String>,
+}
+
+/// `GET /account`: session users only.
+pub async fn account_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AccountQuery>,
+) -> Response {
+    blocking(move || match auth::session_user(&state, &headers) {
+        Some(user) => {
+            let msg = q.changed.is_some().then_some((true, "Password changed."));
+            account_response(&headers, &user, StatusCode::OK, msg)
+        }
+        None => {
+            let mut resp = respond(StatusCode::SEE_OTHER, String::new(), &[]);
+            resp.headers_mut().insert(header::LOCATION, header::HeaderValue::from_static("/login?next=%2Faccount"));
+            resp
+        }
+    })
+    .await
+}
+
+/// Who is looking, and what they may see. `pub(crate)` for `peer::viewer` (F13).
+pub(crate) enum Access {
     Session { token: Token, user: String },
     Share { token: Token, rec: ShareRecord, secret: String },
 }
@@ -143,13 +200,21 @@ impl Access {
 
 fn identify(state: &AppState, headers: &HeaderMap, share_param: Option<&str>, ip: &str, path: &str) -> std::result::Result<Access, Denied> {
     if let Some(secret) = share_param.filter(|s| !s.is_empty()) {
-        let shares = share::load(&state.data_dir).unwrap_or_default();
+        let shares = share::load_cached(&state.data_dir).unwrap_or_default();
         // Checked against the creator's CURRENT grants on every use (never cached), so a link
         // dies the moment its creator, its creating token, or the creator's read access to
         // the target goes away, expiry or not.
         let cfg = state.config();
-        let found = share::find_active(&shares, secret, now_secs())
-            .and_then(|rec| share::principal(&rec, &cfg).map(|token| (rec, token)));
+        let found = share::find_active(&shares, secret, now_secs()).and_then(|rec| {
+            // F13: a link made by a peer user (`name@host`) is judged by that user's grants on
+            // this server; local users cannot contain `@`.
+            let principal = if rec.created_by.contains('@') {
+                crate::peer::viewer::peer_share_principal(state, &rec)
+            } else {
+                share::principal(&rec, &cfg)
+            };
+            principal.map(|token| (rec, token))
+        });
         return match found {
             Some((rec, token)) => Ok(Access::Share {
                 token,
@@ -161,6 +226,7 @@ fn identify(state: &AppState, headers: &HeaderMap, share_param: Option<&str>, ip
                     &state.data_dir,
                     &audit::Event { action: "share.use", actor: "-", via: "anonymous", path: Some(path), result: "invalid", ip },
                 );
+                state.web_gate.failed(ip);
                 Err(Denied::NotFound)
             }
         };
@@ -178,7 +244,7 @@ fn login_redirect(path: &str) -> Response {
     resp
 }
 
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     respond(StatusCode::NOT_FOUND, text_page("Not found", "No such note or folder."), &[])
 }
 
@@ -233,6 +299,10 @@ fn render_path(state: &AppState, headers: &HeaderMap, ip: &str, raw_path: &str, 
         Err(Denied::Login) => return login_redirect(rel_req),
         Err(Denied::NotFound) => return not_found(),
     };
+    // F13: `/view/@alias/...` is rendered by the peer layer (fetched with the acting user).
+    if rel_req.starts_with('@') {
+        return crate::peer::viewer::render_mount(state, headers, &access, rel_req, q);
+    }
     let Ok(norm) = paths::normalize(rel_req) else { return not_found() };
     let is_dir = rel_req.is_empty() || rel_req.ends_with('/');
     if let Access::Share { rec, .. } = &access {
@@ -302,7 +372,7 @@ fn nav_for(access: &Access, csrf: &str) -> String {
     match access {
         Access::Session { user, .. } => format!(
             "<form class=\"search\" method=\"get\" action=\"/search\"><input name=\"q\" type=\"search\" placeholder=\"Search\" aria-label=\"Search\"></form>\
-<span class=\"who\">{}</span>\
+<a class=\"who\" href=\"/account\">{}</a>\
 <form method=\"post\" action=\"/logout\" class=\"logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Log out</button></form>",
             esc(user),
             esc(csrf)
@@ -311,7 +381,7 @@ fn nav_for(access: &Access, csrf: &str) -> String {
     }
 }
 
-fn page_response(headers: &HeaderMap, access: &Access, title: &str, body: &str) -> Response {
+pub(crate) fn page_response(headers: &HeaderMap, access: &Access, title: &str, body: &str) -> Response {
     page_response_with_head(headers, access, title, "", body)
 }
 
@@ -489,6 +559,13 @@ fn search_results(res: &SearchResult) -> String {
         ));
     }
     out.push_str("</ul>");
+    if res.skipped_count > 0 {
+        out.push_str(&format!(
+            "<p class=\"muted\">{} note(s) were not searched because they are too large or not valid UTF-8: {}</p>",
+            res.skipped_count,
+            res.skipped.iter().map(|s| esc(&s.path)).collect::<Vec<_>>().join(", ")
+        ));
+    }
     out
 }
 
@@ -507,6 +584,7 @@ a{color:var(--accent)}
 .brand{font-weight:700;text-decoration:none;color:var(--fg);margin-right:auto}
 .search input{font:inherit;padding:.3rem .5rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);width:12rem;max-width:45vw}
 .who{color:var(--muted);font-size:.9rem}
+.ok{color:#2a7a3a}
 .logout button,.login button{font:inherit;padding:.35rem .8rem;border-radius:6px;border:1px solid var(--line);background:var(--code);color:var(--fg);cursor:pointer}
 main{max-width:52rem;margin:0 auto;padding:1rem 16px 3rem}
 h1{font-size:1.6rem;margin:.4rem 0 .6rem}

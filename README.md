@@ -3,10 +3,10 @@
 Shelf is a self-hostable, multi-user markdown notes server. Notes are plain files on disk. Each
 user sees only the folders granted to them, agents reach the notes through an MCP and HTTP API with
 scoped tokens, and humans use a built-in viewer with login and share links. Federation between
-servers (granting a folder to a user on another Shelf server) is planned.
+servers (granting a folder to a user on another Shelf server) is built but young; see the federation notes in [PROTOCOL.md](PROTOCOL.md).
 
-**Status: ALPHA. Not security-audited.** Phases 1 and 2 are implemented. Federation is a design
-only, described in [PROTOCOL.md](PROTOCOL.md). Do not expose it to the internet without reading
+**Status: ALPHA. Not security-audited.** The single-server features and the first federation phases are implemented
+(federation is described in [PROTOCOL.md](PROTOCOL.md)). Do not expose it to the internet without reading
 [docs/PUBLIC-HARDENING.md](docs/PUBLIC-HARDENING.md), and expect breaking changes.
 
 ## Features
@@ -16,11 +16,13 @@ only, described in [PROTOCOL.md](PROTOCOL.md). Do not expose it to the internet 
   (`read` or `readwrite`).
 - Agent tokens (`shelf_at_...`, only the SHA-256 is stored). A token never exceeds its user's grants.
 - MCP endpoint (`POST /mcp`, streamable HTTP with JSON responses) and an HTTP API (`POST /api/<tool>`)
-  with the tools `list`, `read`, `search`, `write`, `edit`, `delete`, `move`, `backlinks`, `whoami`,
+  with the tools `list`, `read`, `find`, `search`, `write`, `edit`, `delete`, `move`, `backlinks`, `whoami`,
   `share_create`, `share_revoke`, `share_list`. Writes use checksums for optimistic concurrency.
 - Human viewer at `/view/` with login, CSRF protection, server-side sessions, markdown rendering
   (raw HTML is escaped), search and backlinks.
-- Share links for a note or folder: unguessable secret, 1 to 90 day expiry, revocable, read-only.
+- Share links for a note or folder: unguessable secret, default 14 day expiry (any number of days, or `never`), revocable, read-only.
+- `find`: recursive search by glob or prefix, type (`note`, `folder`, `all`) and `fm.key=value` frontmatter filters, limited to the folders you may read.
+- Users change their own password at `/account` (current password required; their other sessions end).
 - `/llms.txt` and `/skill.md` are generated from the real tool definitions, so agents can discover the API.
 - Login rate limits, strict CSP and security headers, append-only JSON audit log.
 - Path hardening: normalized paths, no symlink escapes, and "not found" is indistinguishable from "forbidden".
@@ -35,7 +37,7 @@ cargo build --release
 cargo test
 
 export SHELF_DATA=./data            # or pass --data DIR to each command
-mkdir -p "$SHELF_DATA"
+./target/release/shelf init            # creates the data folder, shelf.toml and the server key; never overwrites
 ./target/release/shelf add-user alice --admin     # prompts for a password
 ./target/release/shelf grant alice projects/ readwrite
 ./target/release/shelf add-token alice my-agent --grant projects/:readwrite   # prints the token once
@@ -58,8 +60,9 @@ itself at `/llms.txt`.
 ## Security notes
 
 - Alpha software, no external audit. Review the code before trusting it with private notes.
-- Run behind a TLS reverse proxy; set `trust_proxy = true` in `shelf.toml` only when the proxy is the
-  sole way to reach Shelf.
+- Run behind a TLS reverse proxy; list the proxy's address in `shelf.toml`, for example `trust_proxy = ["192.0.2.5/32"]`. A plain
+  `trust_proxy = true` is refused. Set it only when the proxy is the sole way to reach Shelf.
+- The listen address comes from `--bind`, then `SHELF_BIND`, then `bind` in `shelf.toml`, else `127.0.0.1:8787`.
 - Keep the data folder, `shelf.toml`, `shares.toml`, `audit.log` and any backups private. See
   [docs/BACKUP.md](docs/BACKUP.md) and [docs/DEPLOY.md](docs/DEPLOY.md).
 - Share links are bearer secrets in the URL; treat proxy logs accordingly.

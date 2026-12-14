@@ -12,6 +12,12 @@
 //! - Repeated non-`ok` login, token-auth and share-use events from one source are aggregated: the first event of a kind per
 //!   source per minute is written in full, later ones only count, and one summary line with
 //!   `count` follows when the minute is over (on the next event or `flush`).
+//! - Share-link views (`share.use` / `ok`) and token reads (`list`, `find`, `read`, `search`,
+//!   `backlinks`, when `audit_reads = "aggregate"`) are aggregated the same way, keyed by the
+//!   link or token as well, so a valid link or token cannot flood the log (SR6 #5).
+//! - Security records (logins, auth failures, anything not `ok`, share and password changes)
+//!   are also written to `security.log`, which has its own size budget and rotation, so noisy
+//!   `ok` traffic in `audit.log` can never rotate them out.
 //! - Size-based rotation: at 10 MiB `audit.log` becomes `audit.log.1`, older files shift up,
 //!   and only 5 rotated files are kept. The log files are created with mode 0600.
 
@@ -33,6 +39,13 @@ pub const KEEP_FILES: usize = 5;
 /// Length of the aggregation window for repeated failures.
 pub const AGG_WINDOW_SECS: u64 = 60;
 const AGG_CAP: usize = 10_000;
+/// Operations that only read. Aggregated per token and address unless `audit_reads = "all"`.
+pub const READ_ACTIONS: &[&str] = &["list", "find", "read", "search", "backlinks"];
+
+/// True for events that must survive: they are copied to `security.log`.
+pub fn is_security(action: &str, result: &str) -> bool {
+    result != "ok" || matches!(action, "login" | "auth" | "share" | "share_create" | "share_revoke" | "password.change")
+}
 
 pub struct Event<'a> {
     pub action: &'a str,
@@ -53,8 +66,11 @@ struct Agg {
 
 /// Serializes appends and holds the aggregation windows, keyed by (data dir, action, result, ip).
 struct State {
-    windows: HashMap<(PathBuf, String, String, String), Agg>,
+    windows: HashMap<Key, Agg>,
 }
+
+/// (data dir, action, result, ip, via)
+type Key = (PathBuf, String, String, String, String);
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -65,6 +81,15 @@ pub fn record(data_dir: &Path, ev: &Event<'_>) {
 
 /// Like `record`, with explicit rotation settings (tests use small ones).
 pub fn record_with(data_dir: &Path, ev: &Event<'_>, max_bytes: u64, keep: usize) {
+    record_inner(data_dir, ev, max_bytes, keep, true);
+}
+
+/// Write one event as its own line even if it is a read or a share view (`audit_reads = "all"`).
+pub fn record_full(data_dir: &Path, ev: &Event<'_>) {
+    record_inner(data_dir, ev, MAX_LOG_BYTES, KEEP_FILES, false);
+}
+
+fn record_inner(data_dir: &Path, ev: &Event<'_>, max_bytes: u64, keep: usize, aggregate_reads: bool) {
     let action = clean_field(ev.action, 32);
     let result = clean_field(ev.result, 32);
     let ip = clean_field(ev.ip, 64);
@@ -76,11 +101,12 @@ pub fn record_with(data_dir: &Path, ev: &Event<'_>, max_bytes: u64, keep: usize)
     let mut lines = flush_expired(st, data_dir, now);
     // Only events an anonymous caller can trigger are aggregated; failures of authenticated
     // operations stay one line each (still truncated and rotated).
-    let noisy = result != "ok" && matches!(action.as_str(), "login" | "auth" | "share.use");
+    let noisy = (result != "ok" && matches!(action.as_str(), "login" | "auth" | "share.use"))
+        || (aggregate_reads && (action == "share.use" || READ_ACTIONS.contains(&action.as_str())));
     let first = if !noisy {
         true
     } else {
-        let key = (data_dir.to_path_buf(), action.clone(), result.clone(), ip.clone());
+        let key: Key = (data_dir.to_path_buf(), action.clone(), result.clone(), ip.clone(), via.clone());
         if st.windows.len() >= AGG_CAP && !st.windows.contains_key(&key) {
             // Full: emit and drop every window of this data dir, then start over.
             lines.extend(drain_dir(st, data_dir, now));
@@ -128,7 +154,7 @@ pub fn flush(data_dir: &Path) {
     }
 }
 
-fn summary(key: &(PathBuf, String, String, String), a: &Agg, now: u64) -> String {
+fn summary(key: &Key, a: &Agg, now: u64) -> String {
     json!({
         "ts": rfc3339(now),
         "action": key.1,
@@ -195,11 +221,26 @@ fn rotate(base: &Path, keep: usize) {
     let _ = fs::rename(base, rotated(base, 1));
 }
 
+/// Write lines to `audit.log`, and the security ones also to `security.log`.
 fn append(data_dir: &Path, lines: &[String], max_bytes: u64, keep: usize) {
+    append_to(data_dir, "audit.log", lines, max_bytes, keep);
+    let sec: Vec<String> = lines
+        .iter()
+        .filter(|l| {
+            serde_json::from_str::<serde_json::Value>(l)
+                .map(|v| is_security(v["action"].as_str().unwrap_or(""), v["result"].as_str().unwrap_or("")))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    append_to(data_dir, "security.log", &sec, max_bytes, keep);
+}
+
+fn append_to(data_dir: &Path, file: &str, lines: &[String], max_bytes: u64, keep: usize) {
     if lines.is_empty() {
         return;
     }
-    let path = data_dir.join("audit.log");
+    let path = data_dir.join(file);
     let mut text = String::new();
     for l in lines {
         text.push_str(l);

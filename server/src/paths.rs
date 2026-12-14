@@ -29,6 +29,21 @@ pub fn normalize(input: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Folder of a grant (CLI and peer grants). The whole notes tree may be written as `""`, `.` or
+/// `/` (also `./`); everything else goes through `normalize`.
+pub fn grant_folder(input: &str) -> Result<String> {
+    let t = input.trim();
+    if matches!(t, "" | "." | "/" | "./") {
+        return Ok(String::new());
+    }
+    normalize(t)
+}
+
+/// How a grant folder is shown to people: the whole tree reads `/ (the whole tree)`.
+pub fn show_folder(folder: &str) -> String {
+    if folder.is_empty() { "/ (the whole tree)".to_string() } else { folder.to_string() }
+}
+
 /// Longest note file name (with `.md`) in bytes; leaves room for our temp and trash suffixes.
 pub const MAX_BASENAME_BYTES: usize = 200;
 

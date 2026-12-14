@@ -1,0 +1,13 @@
+.git
+.github
+target
+server/target
+server/testdata
+server/toolchain
+tools
+deploy
+docs
+*.md
+!README.md
+.tools
+*.log

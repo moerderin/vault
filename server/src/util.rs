@@ -295,3 +295,36 @@ mod tests {
         assert_eq!(b64url(&[0xfb, 0xff]), "-_8");
     }
 }
+
+/// Identity of a file's current state: used to cache a parsed file and notice that it changed
+/// (X6a, SR6 #2). Includes ctime and inode, so an atomic replace is always seen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FileStamp {
+    pub mtime: (i64, i64),
+    pub ctime: (i64, i64),
+    pub size: u64,
+    pub ino: u64,
+}
+
+/// Stamp of `path`, `None` when it does not exist or cannot be read.
+pub fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path).ok()?;
+    Some(FileStamp { mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()), size: m.size(), ino: m.ino() })
+}
+
+/// Seconds after a modification during which a cached parse is not trusted (file timestamps
+/// are coarse, so a second write in the same tick would keep the same stamp).
+pub const STAMP_RACY_SECS: u64 = 2;
+
+/// True when a value parsed at `loaded_at` (unix seconds) from a file stamped `cached` is still
+/// the current content of a file now stamped `current`.
+pub fn stamp_trusted(cached: Option<FileStamp>, current: Option<FileStamp>, loaded_at: u64) -> bool {
+    if cached != current {
+        return false;
+    }
+    match cached {
+        None => true,
+        Some(s) => (s.mtime.0.max(s.ctime.0).max(0) as u64).saturating_add(STAMP_RACY_SECS) <= loaded_at,
+    }
+}

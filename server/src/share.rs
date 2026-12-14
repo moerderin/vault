@@ -7,16 +7,18 @@
 //!   create links. At every use the link is clamped to the creator's CURRENT grants.
 //! - Lifetime: `expires_in_days` (1 or more, no maximum), default 14 when nothing is said, or
 //!   `never: true` for a link with no expiry. Revocation is checked on every use.
-//! - Only the creator (same user name) can revoke or list their links.
+//! - Only the creator (same user name) can revoke or list their links, and only through a token
+//!   that covers the target (list: read; revoke: readwrite), so tokens never exceed their scope.
 //! - Updates take `SHARES_LOCK` and write through a unique temp file (mode 0600).
 
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 
@@ -27,10 +29,14 @@ use crate::{
     config::{ct_eq, intersect, sha256_hex, Access, Config, Grant, Token},
     error::{Result, ShelfError},
     store::Store,
-    util::{b64url, now_secs, random_bytes, rfc3339},
+    util::{b64url, file_stamp, now_secs, random_bytes, rfc3339, stamp_trusted, FileStamp},
 };
 
 pub const DEFAULT_DAYS: u64 = 14;
+/// Most links one user may hold (active or not yet pruned), SR6 #14.
+pub const MAX_SHARES_PER_USER: usize = 500;
+/// Expired and revoked records are dropped this long after they ended, when a link is created.
+const PRUNE_AFTER_SECS: u64 = 30 * 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShareRecord {
@@ -62,16 +68,54 @@ struct ShareFile {
     shares: Vec<ShareRecord>,
 }
 
-pub fn load(data_dir: &Path) -> Result<Vec<ShareRecord>> {
-    match fs::read_to_string(data_dir.join("shares.toml")) {
+type CacheEntry = (Option<FileStamp>, u64, Arc<Vec<ShareRecord>>);
+
+/// Parsed `shares.toml` per data dir, valid while the file's stamp is unchanged (SR6 #2): a
+/// flood of `?share=` requests no longer reads and parses the file each time.
+static CACHE: Mutex<Option<HashMap<PathBuf, CacheEntry>>> = Mutex::new(None);
+
+/// The records, from the cache when `shares.toml` has not changed.
+pub fn load_cached(data_dir: &Path) -> Result<Arc<Vec<ShareRecord>>> {
+    let path = data_dir.join("shares.toml");
+    let stamp = file_stamp(&path);
+    let now = now_secs();
+    {
+        let g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((st, at, recs)) = g.as_ref().and_then(|m| m.get(&path)) {
+            if stamp_trusted(*st, stamp, *at) {
+                return Ok(recs.clone());
+            }
+        }
+    }
+    let recs = Arc::new(parse_file(&path)?);
+    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= 64 {
+        m.clear();
+    }
+    m.insert(path, (stamp, now, recs.clone()));
+    Ok(recs)
+}
+
+fn parse_file(path: &Path) -> Result<Vec<ShareRecord>> {
+    match fs::read_to_string(path) {
         Ok(text) => {
-            let f: ShareFile = toml::from_str(&text)
-                .map_err(|e| ShelfError::internal(format!("invalid shares.toml: {e}")))?;
+            let f: ShareFile = toml::from_str(&text).map_err(|e| {
+                // The toml error quotes the offending line, which can hold a secret hash: only
+                // the position is logged, and the caller gets a generic error (SR6 #14).
+                let line = e.span().map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1).unwrap_or(0);
+                eprintln!("shelf: shares.toml is invalid near line {line}: {}", e.message());
+                ShelfError::internal("share storage is unavailable")
+            })?;
             Ok(f.shares)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
+}
+
+pub fn load(data_dir: &Path) -> Result<Vec<ShareRecord>> {
+    Ok(load_cached(data_dir)?.as_ref().clone())
 }
 
 /// Held across every read-modify-write of `shares.toml`, so a concurrent create and revoke
@@ -194,6 +238,22 @@ pub fn create(store: &Store, token: &Token, path: &str, days: Option<u64>, never
     {
         let _guard = SHARES_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut all = load(store.data_dir())?;
+        // Old dead records go first, so the cap counts only what still matters.
+        all.retain(|s| {
+            let ended = if let Some(r) = s.revoked_at {
+                Some(r)
+            } else if !s.never_expires {
+                Some(s.expires_at)
+            } else {
+                None
+            };
+            ended.is_none_or(|e| now < e.saturating_add(PRUNE_AFTER_SECS))
+        });
+        if all.iter().filter(|s| s.created_by == token.user).count() >= MAX_SHARES_PER_USER {
+            return Err(ShelfError::too_large(format!(
+                "share link limit reached ({MAX_SHARES_PER_USER} per user): revoke links you no longer need"
+            )));
+        }
         all.push(rec.clone());
         save(store.data_dir(), &all)?;
     }
@@ -201,7 +261,7 @@ pub fn create(store: &Store, token: &Token, path: &str, days: Option<u64>, never
         "id": id,
         "target": target,
         "kind": kind,
-        "url": format!("/view/{target}?share={secret}"),
+        "url": format!("/view/{}?share={secret}", crate::render::encode_path(&target)),
         "expires_at": if never { Value::Null } else { json!(rfc3339(rec.expires_at)) },
         "never_expires": never,
         "created_by": token.user,
@@ -215,7 +275,10 @@ pub fn revoke(store: &Store, token: &Token, id: &str) -> Result<Value> {
         .iter_mut()
         .find(|s| s.id == id)
         .ok_or_else(|| ShelfError::not_found(format!("no share '{id}'")))?;
-    if rec.created_by != token.user {
+    // The link must be the caller's own AND inside what this token may write (SR6 #4), so a
+    // read-only or folder-scoped token cannot cut off links it could not have made. The
+    // refusal looks like an unknown id.
+    if rec.created_by != token.user || !can_share(token, &rec.target) {
         return Err(ShelfError::not_found(format!("no share '{id}'")));
     }
     if rec.revoked_at.is_none() {
@@ -230,7 +293,7 @@ pub fn list(store: &Store, token: &Token) -> Result<Value> {
     let now = now_secs();
     let rows: Vec<Value> = load(store.data_dir())?
         .into_iter()
-        .filter(|s| s.created_by == token.user)
+        .filter(|s| s.created_by == token.user && crate::store::access_for(&token.grants, &s.target).is_some())
         .map(|s| {
             let state = if s.revoked_at.is_some() {
                 "revoked"

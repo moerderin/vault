@@ -8,9 +8,9 @@ use serde_json::Value;
 
 use crate::{
     audit,
-    config::Token,
+    config::{AuditReads, Token},
     error::{Result, ShelfError},
-    share,
+    peer, share,
     store::Store,
 };
 
@@ -46,6 +46,21 @@ pub struct Args {
     pub id: Option<String>,
     /// `share` only: create (default), revoke or list.
     pub action: Option<String>,
+    /// `search` with peers (PROTOCOL 10): page size (default 20, max 100).
+    pub limit: Option<usize>,
+    /// `search` with peers: the opaque `next_cursor` of the previous page.
+    pub cursor: Option<String>,
+    /// `find`: `note`, `folder` or `all`.
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    /// `find`: path pattern (`*`, `**`, `?`).
+    pub glob: Option<String>,
+    /// `find`: path starts with this text.
+    pub prefix: Option<String>,
+    /// `find`: frontmatter filters, `{"key": "value"}` or `["key=value"]`.
+    pub fm: Option<Value>,
+    /// `find`: include each note's frontmatter.
+    pub with_frontmatter: Option<bool>,
 }
 
 /// Parse an HTTP body. An empty body means no arguments.
@@ -75,10 +90,54 @@ pub fn dispatch(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Valu
     if matches!(op, "share" | "share_create" | "share_revoke" | "share_list") {
         return share_op(store, token, op, a);
     }
+    // Federation hook (F10b): `search` fans out to the active peers (local first), or goes to one
+    // peer when the folder is a mount path. `None`: no peer is involved, search stays local.
+    if op == "search" {
+        if let Some(v) = peer::fanout::search(store, token, a)? {
+            return Ok(v);
+        }
+    }
+    // Federation hook: a path or folder under a peer mount is served by the peer layer. A
+    // `move` whose destination is a mount counts too (it is refused as cross-server there).
+    let mounted = a.path.as_deref().or(a.folder.as_deref()).and_then(peer::mounts::resolve).or_else(|| {
+        if op == "move" {
+            a.to.as_deref().and_then(peer::mounts::resolve)
+        } else {
+            None
+        }
+    });
+    if let Some(mount) = mounted {
+        return peer::mounts::handle(store, token, op, a, &mount);
+    }
     let out = match op {
         "whoami" => serde_json::to_value(store.whoami(token)),
-        "list" => serde_json::to_value(store.list(token, a.folder.as_deref().unwrap_or(""))?),
-        "read" => serde_json::to_value(store.read(token, need_path(a)?)?),
+        "list" => {
+            let mut v = serde_json::to_value(store.list(token, a.folder.as_deref().unwrap_or(""))?)
+                .map_err(|e| ShelfError::internal(format!("serialize: {e}")))?;
+            // The root listing also shows the caller's mounts with their status.
+            peer::mounts::decorate_root_list(store, token, a, &mut v);
+            Ok(v)
+        }
+        "find" => Ok(store.find(
+            token,
+            &crate::find::FindQuery {
+                folder: a.folder.clone().unwrap_or_default(),
+                kind: a.kind.clone(),
+                prefix: a.prefix.clone(),
+                glob: a.glob.clone(),
+                fm: crate::find::parse_fm(a.fm.as_ref())?,
+                limit: a.limit,
+                cursor: a.cursor.clone(),
+                with_frontmatter: a.with_frontmatter.unwrap_or(false),
+            },
+        )?),
+        "read" => {
+            let mut v = serde_json::to_value(store.read(token, need_path(a)?)?)
+                .map_err(|e| ShelfError::internal(format!("serialize: {e}")))?;
+            // `[[alias:note]]` links are resolved now, never stored (PROTOCOL 14).
+            peer::links::decorate_read(store, token, a, &mut v);
+            Ok(v)
+        }
         "search" => {
             let q = a
                 .q
@@ -142,10 +201,18 @@ fn share_op(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Value> {
     match action {
         "create" => {
             let path = need_path(a)?;
+            // F13: a link on a mounted path is made by the owner, which returns its own URL.
+            if peer::mounts::resolve(path).is_some() {
+                return peer::viewer::share_create_on_mount(store, token, a);
+            }
             share::create(store, token, path, a.expires_in_days, a.never.unwrap_or(false))
         }
         "revoke" => {
             let id = a.id.as_deref().ok_or_else(|| ShelfError::bad_request("id is required"))?;
+            // F13: `{id, path: "@alias/..."}` revokes a link that lives on the owner.
+            if a.path.as_deref().and_then(peer::mounts::resolve).is_some() {
+                return peer::viewer::share_revoke_on_mount(store, token, a);
+            }
             share::revoke(store, token, id)
         }
         "list" => share::list(store, token),
@@ -154,8 +221,9 @@ fn share_op(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Value> {
 }
 
 /// Tool names exposed over MCP. Each is also a valid `/api/<op>` name.
-pub const OPS: [&str; 12] = [
+pub const OPS: [&str; 13] = [
     "list",
+    "find",
     "read",
     "search",
     "write",
@@ -178,7 +246,10 @@ pub fn is_audited(op: &str) -> bool {
     )
 }
 
-/// Record one operation in the audit log if it is audited. `via` is `token:<label>`.
+/// Record one operation in the audit log if it is audited. `via` is `token:<label>`. Reads
+/// are logged according to `reads` (`audit_reads` in the config): not at all, aggregated per
+/// token and address and minute, or one line each.
+#[allow(clippy::too_many_arguments)]
 pub fn audit(
     data_dir: &Path,
     token: &Token,
@@ -187,8 +258,10 @@ pub fn audit(
     a: &Args,
     result: &Result<Value>,
     ip: &str,
+    reads: AuditReads,
 ) {
-    if !is_audited(op) {
+    let read_op = audit::READ_ACTIONS.contains(&op);
+    if !is_audited(op) && !(read_op && reads != AuditReads::Off) {
         return;
     }
     let code = match result {
@@ -203,15 +276,10 @@ pub fn audit(
         (Some(p), _) => p.clone(),
         _ => a.id.clone().unwrap_or_default(),
     };
-    audit::record(
-        data_dir,
-        &audit::Event {
-            action: op,
-            actor: &token.user,
-            via,
-            path: Some(&path),
-            result: code,
-            ip,
-        },
-    );
+    let ev = audit::Event { action: op, actor: &token.user, via, path: Some(&path), result: code, ip };
+    if read_op && reads == AuditReads::All {
+        audit::record_full(data_dir, &ev);
+    } else {
+        audit::record(data_dir, &ev);
+    }
 }

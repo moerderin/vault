@@ -90,7 +90,7 @@ fn real_socket_serves_health_api_and_mcp() {
 
     let (s, body) = request(p, "GET", "/healthz", None, "");
     assert_eq!(s, 200);
-    assert_eq!(body, "ok");
+    assert!(body.contains("\"ok\":true"), "{body}");
 
     let (s, body) = request(
         p,

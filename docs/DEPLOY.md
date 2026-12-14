@@ -51,3 +51,23 @@ Take a backup first (`docs/BACKUP.md`).
 - All backups of the data folder.
 
 `read_only: true` in the compose file means any write outside `/data` and `/tmp` fails. This is intended.
+
+## Container image (alternative to the binary)
+
+The repository builds a container image, `ghcr.io/selbereth/shelf`, with `.github/workflows/image.yml`
+(tests, then a container smoke test, then push). Status: **untested until the first CI run**.
+
+```bash
+cp docker-compose.example.yml compose.yaml        # edit SHELF_HOST (and SHELF_TRUST_PROXY) first
+docker compose up -d
+docker compose exec shelf shelf add-user alice --admin
+docker compose exec shelf shelf grant alice / readwrite --as alice
+docker compose exec shelf shelf add-token alice my-agent --grant projects/:readwrite --as alice
+```
+
+- First start: if `/data/shelf.toml` does not exist and `SHELF_HOST` is set, the entrypoint runs
+  `shelf init --data /data --host "$SHELF_HOST" --public` (`SHELF_PUBLIC=0` omits `--public`).
+- `SHELF_TRUST_PROXY` (comma-separated addresses or CIDRs) is written into `shelf.toml` at that first
+  init only. Later, edit `trust_proxy` in `shelf.toml` by hand (copy it out with `docker compose cp`).
+- The image runs as uid 10001 with state in `/data` (a volume); for a bind mount, `chown -R 10001:10001` it.
+- Upgrade: `docker compose pull && docker compose up -d`.

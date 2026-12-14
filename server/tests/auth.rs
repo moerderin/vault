@@ -173,9 +173,12 @@ async fn login_per_user_delay_refuses_even_the_right_password_for_a_while() {
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     }
     let body = format!("username=alice&password={PW}&csrf={CSRF}");
-    let r = send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.1.0.2".into())]), &body).await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the delay must apply from any IP");
+    let r = send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.1.0.1".into())]), &body).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the delay applies to the failing address");
     assert_eq!(r.header("retry-after"), "1", "first delay is 1 s, not a 15 minute lock");
+    // SR6 #3: the owner on another address is not locked out by someone else's guesses.
+    let r = send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.1.0.2".into())]), &body).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "another address is not delayed");
 
     // Other users are not affected.
     let other = format!("username=bob&password={PW}&csrf={CSRF}");

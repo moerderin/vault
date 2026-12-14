@@ -345,7 +345,7 @@ async fn account_delay_refuses_the_right_password_briefly_but_never_for_good() {
     let app = shelf::http::app(&dir).unwrap();
     for i in 0..5 {
         let body = format!("username=alice&password=wrong{i}&csrf={CSRF}");
-        let r = send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", format!("10.30.0.{i}"))]), &body).await;
+        let r = send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.30.1.1".into())]), &body).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     }
     let right = format!("username=alice&password={PW}&csrf={CSRF}");

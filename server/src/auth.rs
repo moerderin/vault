@@ -9,13 +9,17 @@
 //! - Session cookie: `shelf_session`, HttpOnly, SameSite=Lax, Secure when https. A session ends
 //!   after 8 h without use or 14 days after login (both configurable), when the user's password
 //!   hash changes, when the user is removed, and at logout (deleted server-side).
-//! - Throttling (X2a/PH1), in memory: an attempt slot is RESERVED under one lock before any
+//! - Throttling (X2a/PH1, X6a), in memory: an attempt slot is RESERVED under one lock before any
 //!   password work, so a parallel burst cannot exceed a limit. Per client IP (an IPv6 /64 counts
-//!   as one): 20 attempts per minute. Per account name (known or not, so names are not
-//!   revealed): the first 5 failures in 15 minutes are free, after that every failure sets a
-//!   delay of 1 s, doubling to 15 min. During a delay even the right password is refused (429
-//!   with Retry-After), but nothing is ever blocked for good. At most 4 password hashes run at
-//!   once; more get 429 at once, without work.
+//!   as one): 20 attempts per minute. Per (account name, client IP): the first 5 failures in 15
+//!   minutes are free, after that every failure sets a delay of 1 s, doubling to 15 min. The
+//!   delay belongs to the pair, so an anonymous client failing on `alice` from its own address
+//!   delays only itself, never the owner on another address (SR6 #3). During a pair's delay even
+//!   the right password is refused (429 with Retry-After), but nothing is ever blocked for good.
+//!   Across all addresses, 40 failures in 15 minutes on one account add a short global delay
+//!   (at most 30 s) for addresses that never logged in to that account successfully; an address
+//!   that did (the owner's known devices, at most 8 per account, in memory) is never held by it.
+//!   At most 4 password hashes run at once; more get 429 at once, without work.
 //! - Unknown user, user without a password, and wrong password all run one argon2 verify and
 //!   give the same response.
 //! - Argon2id is pinned to m=19456 KiB, t=2, p=1. Parameters live inside each PHC hash, so
@@ -60,6 +64,12 @@ pub const MIN_PASSWORD_LEN: usize = 8;
 pub const USER_FREE_FAILURES: usize = 5;
 pub const FAILURE_WINDOW_MS: u64 = 15 * 60_000;
 pub const MAX_DELAY_MS: u64 = 15 * 60_000;
+/// Failures on one account, from all addresses together, in the window before the global delay starts.
+pub const GLOBAL_FREE_FAILURES: usize = 40;
+/// Longest global per-account delay.
+pub const GLOBAL_MAX_DELAY_MS: u64 = 30_000;
+/// Addresses remembered per account as "known" (they logged in with the right password).
+pub const KNOWN_IPS_PER_ACCOUNT: usize = 8;
 pub const IP_MAX_ATTEMPTS: usize = 20;
 pub const IP_WINDOW_MS: u64 = 60_000;
 /// Password hashes running at the same time.
@@ -218,7 +228,30 @@ pub fn session_user(state: &AppState, headers: &HeaderMap) -> Option<String> {
 pub struct LoginGuard {
     /// Attempt times (ms) per IP bucket, inside the last `IP_WINDOW_MS`.
     ip: HashMap<String, Vec<u64>>,
+    /// Per (account, IP bucket): see `pair_key`.
     accounts: HashMap<String, Acct>,
+    /// Per account, all addresses together.
+    global: HashMap<String, Global>,
+    /// Addresses that logged in to an account with the right password, newest last.
+    known: HashMap<String, Vec<String>>,
+}
+
+#[derive(Default)]
+struct Global {
+    fails: Vec<u64>,
+    next_allowed_ms: u64,
+}
+
+fn pair_key(ip_key: &str, user_key: &str) -> String {
+    format!("{user_key}\u{1f}{ip_key}")
+}
+
+/// Global delay after `fails` failures on one account (all addresses).
+pub fn global_delay_ms(fails: usize) -> u64 {
+    if fails < GLOBAL_FREE_FAILURES {
+        return 0;
+    }
+    (1000u64 << ((fails - GLOBAL_FREE_FAILURES).min(10) as u32)).min(GLOBAL_MAX_DELAY_MS)
 }
 
 #[derive(Default, Clone)]
@@ -284,8 +317,17 @@ impl LoginGuard {
             let oldest = hits.first().copied().unwrap_or(now);
             return Err(Reject::Ip { retry_secs: secs_up((oldest + IP_WINDOW_MS).saturating_sub(now)) });
         }
-        // Per account.
-        let a = self.accounts.entry(user_key.to_string()).or_default();
+        // Per account, all addresses: a short delay, never for an address that is known to be the owner's.
+        if let Some(g) = self.global.get_mut(user_key) {
+            g.fails.retain(|t| now.saturating_sub(*t) < FAILURE_WINDOW_MS);
+            let known = self.known.get(user_key).is_some_and(|k| k.iter().any(|i| i == ip_key));
+            if !known && now < g.next_allowed_ms {
+                return Err(Reject::Delayed { retry_secs: secs_up(g.next_allowed_ms - now) });
+            }
+        }
+        // Per (account, address).
+        let pk = pair_key(ip_key, user_key);
+        let a = self.accounts.entry(pk).or_default();
         a.fails.retain(|t| now.saturating_sub(*t) < FAILURE_WINDOW_MS);
         let busy = a.inflight as usize;
         let refuse = if a.fails.len() < USER_FREE_FAILURES {
@@ -299,7 +341,7 @@ impl LoginGuard {
             None
         };
         if let Some(wait) = refuse {
-            self.prune_idle(ip_key, user_key);
+            self.prune_idle(ip_key, &pair_key(ip_key, user_key));
             return Err(Reject::Delayed { retry_secs: secs_up(wait) });
         }
         a.inflight += 1;
@@ -312,7 +354,27 @@ impl LoginGuard {
 
     /// End a reservation after the password check. A failure counts and may start a delay; a
     /// success clears the account's failures.
-    pub fn finish(&mut self, user_key: &str, success: bool, now: u64) {
+    pub fn finish(&mut self, ip_key: &str, user_key: &str, success: bool, now: u64) {
+        if success {
+            self.global.remove(user_key);
+            let k = self.known.entry(user_key.to_string()).or_default();
+            k.retain(|i| i != ip_key);
+            k.push(ip_key.to_string());
+            if k.len() > KNOWN_IPS_PER_ACCOUNT {
+                k.remove(0);
+            }
+        } else {
+            let g = self.global.entry(user_key.to_string()).or_default();
+            g.fails.retain(|t| now.saturating_sub(*t) < FAILURE_WINDOW_MS);
+            g.fails.push(now);
+            if g.fails.len() > 256 {
+                let drop = g.fails.len() - 256;
+                g.fails.drain(..drop);
+            }
+            g.next_allowed_ms = now + global_delay_ms(g.fails.len());
+        }
+        let pk = pair_key(ip_key, user_key);
+        let user_key = pk.as_str();
         let Some(a) = self.accounts.get_mut(user_key) else { return };
         a.inflight = a.inflight.saturating_sub(1);
         if success {
@@ -338,10 +400,11 @@ impl LoginGuard {
         if let Some(h) = self.ip.get_mut(ip_key) {
             h.pop();
         }
-        if let Some(a) = self.accounts.get_mut(user_key) {
+        let pk = pair_key(ip_key, user_key);
+        if let Some(a) = self.accounts.get_mut(&pk) {
             a.inflight = a.inflight.saturating_sub(1);
             if a.fails.is_empty() && a.inflight == 0 {
-                self.accounts.remove(user_key);
+                self.accounts.remove(&pk);
             }
         }
     }
@@ -367,6 +430,15 @@ impl LoginGuard {
                     None => break,
                 };
             }
+        }
+        if self.global.len() > MAP_CAP {
+            self.global.retain(|_, g| g.fails.last().is_some_and(|t| now.saturating_sub(*t) < FAILURE_WINDOW_MS));
+            if self.global.len() > MAP_CAP {
+                self.global.clear();
+            }
+        }
+        if self.known.len() > MAP_CAP {
+            self.known.clear();
         }
         if self.accounts.len() > MAP_CAP {
             self.accounts.retain(|_, a| a.inflight > 0 || a.fails.last().is_some_and(|t| now.saturating_sub(*t) < FAILURE_WINDOW_MS));
@@ -445,10 +517,11 @@ static CONFIG_REWRITE: Mutex<()> = Mutex::new(());
 
 /// Replace `old` by `new` as `user`'s password hash in `shelf.toml`, only if the file still
 /// holds `old` (a concurrent `set-password` wins). Failures are logged, never fatal.
-fn store_rehash(data_dir: &Path, user: &str, old: &str, new: &str) -> bool {
+pub(crate) fn store_rehash(data_dir: &Path, user: &str, old: &str, new: &str) -> bool {
     let _g = CONFIG_REWRITE.lock().unwrap_or_else(|p| p.into_inner());
     let path = data_dir.join("shelf.toml");
     let result = (|| -> Result<bool> {
+        let _lock = Config::lock(&path)?;
         let mut cfg = Config::load(&path)?;
         let Some(u) = cfg.users.iter_mut().find(|u| u.name == user) else { return Ok(false) };
         if u.password_hash.as_deref() != Some(old) {
@@ -638,7 +711,7 @@ pub async fn login_post(
         Err(_) => Outcome::Invalid,
     };
     let success = matches!(outcome, Outcome::Success { .. });
-    state.guard.lock().unwrap_or_else(|p| p.into_inner()).finish(&user_key, success, now_ms());
+    state.guard.lock().unwrap_or_else(|p| p.into_inner()).finish(&ip_key, &user_key, success, now_ms());
     match outcome {
         Outcome::Success { id, user, expires_at, max_age } => {
             login_audit(&state, &user, "ok", &ip);
@@ -712,6 +785,180 @@ pub async fn logout_post(
     )
 }
 
+/// Longest new password accepted (characters). Argon2 time does not depend on length, but the
+/// body is read and hashed, so it stays bounded.
+pub const MAX_PASSWORD_LEN: usize = 512;
+
+#[derive(Deserialize, Default)]
+pub struct PasswordIn {
+    #[serde(default)]
+    pub current_password: String,
+    #[serde(default)]
+    pub new_password: String,
+    /// Form only: must equal `new_password` when present.
+    #[serde(default)]
+    pub confirm_password: Option<String>,
+    #[serde(default)]
+    pub csrf: String,
+}
+
+/// What a password change did, for the response.
+enum PwOutcome {
+    Changed,
+    WrongCurrent,
+    Raced,
+}
+
+/// `POST /account/password`: a logged-in user changes their own password.
+///
+/// Form (`current_password`, `new_password`, `confirm_password`, `csrf`) or JSON
+/// (`current_password`, `new_password`; JSON needs no CSRF token, like login, because a
+/// cross-site page cannot send it without a preflight). Needs the session cookie. The current
+/// password must be right; the attempt is counted in the login throttle under its own key
+/// (`pwchange:<user>`), so a stolen session cannot be used to guess the password quickly, and
+/// the same per-IP limit and worker cap apply. The new hash is argon2id. Every other session of
+/// the user ends; the one that made the change stays valid. Tokens are not touched (they are
+/// not derived from the password).
+pub async fn password_post(
+    State(state): State<Arc<AppState>>,
+    peer: Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ip = state.client_ip(&headers, peer.0);
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    let fail = |status: StatusCode, code: &str, msg: &str, user: &str| -> Response {
+        if is_json {
+            json_error(status, code, msg)
+        } else {
+            view::account_response(&headers, user, status, Some((false, msg)))
+        }
+    };
+    let parsed: std::result::Result<PasswordIn, String> = if is_json {
+        serde_json::from_slice(&body).map_err(|e| format!("invalid JSON: {e}"))
+    } else {
+        serde_urlencoded::from_bytes(&body).map_err(|e| format!("invalid form: {e}"))
+    };
+    let Some(user) = session_user(&state, &headers) else {
+        return if is_json {
+            json_error(StatusCode::UNAUTHORIZED, "unauthorized", "log in first")
+        } else {
+            view::respond(StatusCode::SEE_OTHER, String::new(), &[("location", "/login?next=%2Faccount".to_string())])
+        };
+    };
+    let input = match parsed {
+        Ok(p) => p,
+        Err(msg) => return fail(StatusCode::BAD_REQUEST, "bad_request", &msg, &user),
+    };
+    if !is_json && !csrf_ok(&headers, &input.csrf) {
+        pw_audit(&state, &user, "csrf_failed", &ip);
+        return view::respond(StatusCode::FORBIDDEN, view::text_page("Forbidden", "The form expired. Reload the account page and try again."), &[]);
+    }
+    let n = input.new_password.chars().count();
+    if n < MIN_PASSWORD_LEN {
+        return fail(StatusCode::BAD_REQUEST, "bad_request", &format!("the new password must be at least {MIN_PASSWORD_LEN} characters"), &user);
+    }
+    if n > MAX_PASSWORD_LEN {
+        return fail(StatusCode::BAD_REQUEST, "bad_request", &format!("the new password may be at most {MAX_PASSWORD_LEN} characters"), &user);
+    }
+    if input.confirm_password.as_deref().is_some_and(|c| c != input.new_password) {
+        return fail(StatusCode::BAD_REQUEST, "bad_request", "the new password and its confirmation differ", &user);
+    }
+    if input.new_password == input.current_password {
+        return fail(StatusCode::BAD_REQUEST, "bad_request", "the new password must differ from the current one", &user);
+    }
+    // 1. Reserve a slot (own key), 2. get a worker permit, 3. only then run argon2.
+    let ip_key = ip_bucket(&ip);
+    let user_key = format!("pwchange:{user}");
+    let reserved = state.guard.lock().unwrap_or_else(|p| p.into_inner()).reserve(&ip_key, &user_key, now_ms());
+    if let Err(reject) = reserved {
+        pw_audit(&state, &user, reject.audit_result(), &ip);
+        let mut resp = fail(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many attempts. Try again later.", &user);
+        if let Ok(v) = header::HeaderValue::from_str(&reject.retry_secs().to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return resp;
+    }
+    let permit = match state.login_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            state.guard.lock().unwrap_or_else(|p| p.into_inner()).refund(&ip_key, &user_key);
+            pw_audit(&state, &user, "busy", &ip);
+            let mut resp = fail(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "The server is busy. Try again in a moment.", &user);
+            resp.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            return resp;
+        }
+    };
+    let session_id = cookie_value(&headers, SESSION_COOKIE).unwrap_or_default();
+    let (st, u, cur, new) = (state.clone(), user.clone(), input.current_password.clone(), input.new_password.clone());
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        change_password(&st, &u, &cur, &new, &session_id)
+    })
+    .await;
+    let outcome = outcome.unwrap_or_else(|_| Err(ShelfError::internal("request worker failed")));
+    let ok = matches!(outcome, Ok(PwOutcome::Changed));
+    state.guard.lock().unwrap_or_else(|p| p.into_inner()).finish(&ip_key, &user_key, ok, now_ms());
+    match outcome {
+        Ok(PwOutcome::Changed) => {
+            pw_audit(&state, &user, "ok", &ip);
+            if is_json {
+                Json(json!({ "ok": true, "user": user })).into_response()
+            } else {
+                view::respond(StatusCode::SEE_OTHER, String::new(), &[("location", "/account?changed=1".to_string())])
+            }
+        }
+        Ok(PwOutcome::WrongCurrent) => {
+            pw_audit(&state, &user, "failed", &ip);
+            fail(StatusCode::FORBIDDEN, "forbidden", "The current password is not right.", &user)
+        }
+        Ok(PwOutcome::Raced) => {
+            pw_audit(&state, &user, "conflict", &ip);
+            fail(StatusCode::CONFLICT, "conflict", "The password was changed at the same time. Try again.", &user)
+        }
+        Err(e) => {
+            pw_audit(&state, &user, "error", &ip);
+            fail(StatusCode::INTERNAL_SERVER_ERROR, "internal", &e.message, &user)
+        }
+    }
+}
+
+fn pw_audit(state: &AppState, user: &str, result: &str, ip: &str) {
+    audit::record(
+        &state.data_dir,
+        &audit::Event { action: "password.change", actor: user, via: "session", path: None, result, ip },
+    );
+}
+
+/// Blocking part: verify the current password, store the new hash (only if the file still holds
+/// the hash we checked), end the user's other sessions and keep this one.
+fn change_password(state: &AppState, user: &str, current: &str, new: &str, session_id: &str) -> Result<PwOutcome> {
+    let cfg = state.config();
+    let Some(old_hash) = cfg.user(user).and_then(|u| u.password_hash.clone()) else {
+        let _ = verify_password(&state.dummy_hash, current);
+        return Ok(PwOutcome::WrongCurrent);
+    };
+    if !verify_password(&old_hash, current) {
+        return Ok(PwOutcome::WrongCurrent);
+    }
+    let new_hash = hash_password(new)?;
+    if !store_rehash(&state.data_dir, user, &old_hash, &new_hash) {
+        return Ok(PwOutcome::Raced);
+    }
+    let new_fp = pw_fingerprint(Some(&new_hash));
+    let keep = sha256_hex(session_id.as_bytes());
+    let mut map = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
+    map.retain(|k, s| s.user != user || *k == keep);
+    if let Some(s) = map.get_mut(&keep) {
+        s.pw_fp = new_fp;
+    }
+    save_sessions(&state.data_dir, &map);
+    Ok(PwOutcome::Changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,23 +1009,26 @@ mod tests {
         }
         assert!(matches!(g.reserve("ip", "alice", t0), Err(Reject::Delayed { .. })));
         for _ in 0..5 {
-            g.finish("alice", false, t0);
+            g.finish("ip", "alice", false, t0);
         }
-        // 5 failures: a 1 s delay, even for a right password.
-        assert!(matches!(g.reserve("ip2", "alice", t0 + 500), Err(Reject::Delayed { retry_secs: 1 })));
-        assert!(g.reserve("ip2", "alice", t0 + 1000).is_ok());
-        g.finish("alice", false, t0 + 1000); // 6th failure: 2 s
-        assert!(g.reserve("ip2", "alice", t0 + 2500).is_err());
-        assert!(g.reserve("ip2", "alice", t0 + 3000).is_ok());
-        g.finish("alice", true, t0 + 3000); // right password after the delay: clean slate
-        assert!(g.reserve("ip2", "alice", t0 + 3001).is_ok());
+        // 5 failures from "ip": a 1 s delay for that pair, even for a right password.
+        assert!(matches!(g.reserve("ip", "alice", t0 + 500), Err(Reject::Delayed { retry_secs: 1 })));
+        // ... but another address is not held by it (SR6 #3).
+        assert!(g.reserve("ip2", "alice", t0 + 500).is_ok());
+        g.refund("ip2", "alice");
+        assert!(g.reserve("ip", "alice", t0 + 1000).is_ok());
+        g.finish("ip", "alice", false, t0 + 1000); // 6th failure: 2 s
+        assert!(g.reserve("ip", "alice", t0 + 2500).is_err());
+        assert!(g.reserve("ip", "alice", t0 + 3000).is_ok());
+        g.finish("ip", "alice", true, t0 + 3000); // right password after the delay: clean slate
+        assert!(g.reserve("ip", "alice", t0 + 3001).is_ok());
         // Failures age out of the 15 minute window.
         let mut g = LoginGuard::default();
         for _ in 0..5 {
             g.reserve("ip", "bob", t0).unwrap();
-            g.finish("bob", false, t0);
+            g.finish("ip", "bob", false, t0);
         }
-        assert!(g.reserve("ip3", "bob", t0 + FAILURE_WINDOW_MS + 1).is_ok());
+        assert!(g.reserve("ip", "bob", t0 + FAILURE_WINDOW_MS + 1).is_ok());
     }
 
     #[test]
@@ -786,14 +1036,14 @@ mod tests {
         let mut g = LoginGuard::default();
         for i in 0..20 {
             g.reserve("ip", &format!("n{i}"), 5_000).unwrap();
-            g.finish(&format!("n{i}"), false, 5_000);
+            g.finish("ip", &format!("n{i}"), false, 5_000);
         }
         assert!(matches!(g.reserve("ip", "x", 5_001), Err(Reject::Ip { .. })));
         assert!(g.reserve("ip", "x", 5_000 + IP_WINDOW_MS).is_ok());
         let mut g = LoginGuard::default();
         for i in 0..(MAP_CAP + 500) {
             let _ = g.reserve(&format!("ip{i}"), &format!("user{i}"), 10_000 + i as u64);
-            g.finish(&format!("user{i}"), false, 10_000 + i as u64);
+            g.finish(&format!("ip{i}"), &format!("user{i}"), false, 10_000 + i as u64);
         }
         let (ips, accts) = g.sizes();
         assert!(ips <= MAP_CAP && accts <= MAP_CAP, "{ips} {accts}");

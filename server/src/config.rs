@@ -6,7 +6,7 @@
 //! grants and its user's grants (see `intersect`). A token can therefore narrow its user but
 //! never widen it, whatever the file says. Creation (`shelf add-token`) also refuses a wider grant.
 
-use std::{collections::HashSet, fs, io::Write, path::Path};
+use std::{collections::{HashMap, HashSet}, fs, io::Write, path::Path};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,6 +29,108 @@ pub enum Access {
     ReadWrite,
 }
 
+/// Kind of one frontmatter field in an inbox schema. Named options, nothing else is accepted
+/// (a typo in the config file is refused with the list, because serde names the valid variants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldKind {
+    Text,
+    Date,
+    Bool,
+    Choice,
+}
+
+impl FieldKind {
+    pub const OPTIONS: &'static [&'static str] = &["text", "date", "bool", "choice"];
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// One frontmatter field of an inbox schema (`[[inbox_schema.field]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaField {
+    pub name: String,
+    pub kind: FieldKind,
+    /// Missing field is `invalid` unless a `default` fills it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
+    /// Allowed values of a `choice` field (the explicit options).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    /// Filled in when the field is missing. For `date`, the word `today` means the current
+    /// UTC date at write time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+/// Note-format rules for one folder (`[[inbox_schema]]`). Notes under `folder` (longest match
+/// wins) are checked and completed on write; notes elsewhere are never touched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxSchema {
+    /// Folder prefix the rules apply to ("" is the whole vault).
+    pub folder: String,
+    /// `false` turns the checks off for this folder (and for anything below it that has no
+    /// more specific entry).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub enforce: bool,
+    /// Frontmatter field the server stamps with the authenticated author; a different value
+    /// supplied by the writer is rejected. Absent: nothing is stamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp_author: Option<String>,
+    #[serde(default, rename = "field", skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<SchemaField>,
+}
+
+fn validate_schemas(list: &mut [InboxSchema]) -> std::result::Result<(), String> {
+    let mut seen = HashSet::new();
+    for s in list.iter_mut() {
+        s.folder = paths::normalize(&s.folder).map_err(|e| format!("inbox_schema folder: {}", e.message))?;
+        if !seen.insert(s.folder.clone()) {
+            return Err(format!("inbox_schema: folder '{}' is listed twice", s.folder));
+        }
+        let mut names = HashSet::new();
+        let bad_name = |n: &str| n.is_empty() || n.contains(|c: char| c.is_whitespace() || c == ':' || c == '#');
+        if let Some(a) = &s.stamp_author {
+            if bad_name(a) {
+                return Err(format!("inbox_schema '{}': stamp_author '{a}' is not a valid field name", s.folder));
+            }
+            names.insert(a.clone());
+        }
+        for f in &s.fields {
+            if bad_name(&f.name) {
+                return Err(format!("inbox_schema '{}': '{}' is not a valid field name", s.folder, f.name));
+            }
+            if !names.insert(f.name.clone()) {
+                return Err(format!("inbox_schema '{}': field '{}' is listed twice (or is the stamp_author field)", s.folder, f.name));
+            }
+            match f.kind {
+                FieldKind::Choice if f.values.is_empty() => {
+                    return Err(format!("inbox_schema '{}': choice field '{}' needs `values`", s.folder, f.name));
+                }
+                FieldKind::Choice => {}
+                _ if !f.values.is_empty() => {
+                    return Err(format!(
+                        "inbox_schema '{}': `values` only applies to kind = \"choice\" (field '{}' is {:?}); valid kinds: {}",
+                        s.folder, f.name, f.kind, FieldKind::OPTIONS.join(", ")
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(d) = &f.default {
+                crate::status::check_default(f, d)
+                    .map_err(|e| format!("inbox_schema '{}': default of '{}': {e}", s.folder, f.name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `admin` or `user`. The only effect: once any admin exists, the CLI user and grant
 /// management commands need `--as <admin>` (`Config::require_admin`). There is no web or API admin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -46,10 +148,84 @@ pub struct Grant {
     pub access: Access,
 }
 
+/// How token reads (`list`, `find`, `read`, `search`, `backlinks`) reach the audit log (SR6 #5).
+/// Named options only: `off`, `aggregate` (one line per token, address and minute, with a
+/// count) and `all` (one line per read). Anything else is refused with this list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditReads {
+    Off,
+    #[default]
+    Aggregate,
+    All,
+}
+
+impl AuditReads {
+    pub const OPTIONS: &'static [&'static str] = &["off", "aggregate", "all"];
+}
+
+/// Defaults for the disk limits (SR6 #8). `0` means "no limit" only for the quotas.
+pub const DEFAULT_TRASH_MAX_MB: u64 = 512;
+pub const DEFAULT_TRASH_KEEP_DAYS: u64 = 30;
+pub const DEFAULT_QUOTA_MB: u64 = 4096;
+/// Hard size limit of one note in KiB (default and maximum: 2 MiB; the request body limit is 4 MiB).
+pub const DEFAULT_MAX_NOTE_KB: u64 = 2048;
+
+/// Guard from `Config::lock`; unlocks on drop.
+#[derive(Debug)]
+pub struct ConfigLock(fs::File);
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Warnings for a server that listens beyond this machine with unsafe-looking settings (SR6 #10):
+/// no `trust_proxy` (every client looks like the proxy, so per-address limits collapse), or
+/// `public_https` off (session cookies without `Secure`). Empty for a loopback bind unless
+/// `public_https = true` (public mode), which is checked whatever the bind address: there an
+/// empty `trust_proxy` and an unset `[peer] host` are each reported as a loud WARNING (K).
+pub fn public_warnings(bind: &str, cfg: &Config) -> Vec<String> {
+    let host = bind.rsplit_once(':').map_or(bind, |(h, _)| h).trim_matches(['[', ']']);
+    let loopback = is_loopback_host(host);
+    let mut w = Vec::new();
+    if cfg.public_https {
+        if cfg.trust_proxy.is_empty() {
+            w.push(
+                "WARNING: public_https = true but trust_proxy is empty: behind a reverse proxy or tunnel every client shares ONE address, so one visitor can rate-limit or lock out everybody and the audit log names the proxy. Set trust_proxy = [\"<the proxy's address>/32\"] in shelf.toml (measure the address first; no wide ranges)"
+                    .to_string(),
+            );
+        }
+        if cfg.peer_host.is_none() {
+            w.push(
+                "WARNING: public_https = true but [peer] host is not set: /.well-known/shelf answers peer_host_unset and federation pairing is unsafe. Set [peer] host = \"<public name>\" in shelf.toml"
+                    .to_string(),
+            );
+        }
+    }
+    if loopback {
+        return w;
+    }
+    if cfg.trust_proxy.is_empty() && !cfg.public_https {
+        w.push(format!(
+            "listening on {bind} (not loopback) with trust_proxy empty: if a reverse proxy fronts this server, set trust_proxy = [\"<proxy address>\"] or every client shares one address and the per-address limits and the audit log lose their meaning"
+        ));
+    }
+    if !cfg.public_https {
+        w.push(format!(
+            "listening on {bind} (not loopback) with public_https = false: session cookies are sent without the Secure flag; set public_https = true when the site is served over https"
+        ));
+    }
+    w
+}
+
 #[derive(Debug, Clone)]
 pub struct User {
     pub name: String,
     pub role: Role,
+    /// Notes quota in MiB for this user; `None`: `Config::default_quota_mb`. `0`: no limit.
+    pub quota_mb: Option<u64>,
     /// Argon2id PHC string. `None` means the user cannot log in with a password.
     pub password_hash: Option<String>,
     pub grants: Vec<Grant>,
@@ -78,6 +254,90 @@ pub struct Config {
     pub session_max_secs: u64,
     pub users: Vec<User>,
     pub tokens: Vec<Token>,
+    /// Token label -> expiry (unix seconds). Absent: the token never expires. Kept beside
+    /// `tokens` so the `Token` struct (built in other modules) is unchanged.
+    pub token_expiry: HashMap<String, u64>,
+    /// `[peer] allow_http_loopback = true`: peers may talk plain http, but only over loopback
+    /// (test setups). Default false. Refused for any non-loopback bind or peer URL; see
+    /// `check_http_loopback`.
+    pub allow_http_loopback: bool,
+    /// `[peer] host = "host-b.example"`: this server's own public name as peers address it
+    /// (the authority they sign). Optional; without it the `Host` header of each request is used,
+    /// which gives no protection against replay of a signed pairing request to a third server.
+    pub peer_host: Option<String>,
+    /// `[[inbox_schema]]` entries. Empty: the built-in default (`status::default_schema`) applies.
+    pub inbox_schema: Vec<InboxSchema>,
+    /// `bind = "0.0.0.0:8787"`: the address `shelf serve` listens on when neither `--bind` nor
+    /// `SHELF_BIND` is given. Absent: 127.0.0.1:8787.
+    pub bind: Option<String>,
+    /// How token reads are audited (default `aggregate`).
+    pub audit_reads: AuditReads,
+    /// Trash is purged oldest first beyond this many MiB (default 512, at least 1).
+    pub trash_max_mb: u64,
+    /// Trash entries older than this many days are purged (default 30, at least 1).
+    pub trash_keep_days: u64,
+    /// Notes quota per user in MiB (default 4096); `0` means no limit. Overridden by a user's `quota_mb`.
+    pub default_quota_mb: u64,
+    /// Hard limit for one note in KiB (default 2048, range 1 to 2048). Larger notes are refused on
+    /// write and reported as `too_large` on read; search skips and reports them.
+    pub max_note_kb: u64,
+}
+
+/// True for `localhost`, `127.0.0.0/8` and `::1` (brackets allowed).
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+/// A listen address is `host:port` (host may be empty, `0.0.0.0`, a name or `[::1]`) with a
+/// numeric port.
+pub fn check_bind(addr: &str) -> std::result::Result<(), String> {
+    match addr.rsplit_once(':') {
+        Some((_, p)) if p.parse::<u16>().is_ok() => Ok(()),
+        _ => Err(format!("'{addr}' is not an address like 127.0.0.1:8787 or 0.0.0.0:8787")),
+    }
+}
+
+/// Address `shelf serve` and `shelf healthcheck` use. Precedence: `--bind`, then `SHELF_BIND`
+/// (when not empty), then the config's `bind`, then 127.0.0.1:8787.
+pub fn resolve_bind(flag: Option<&str>, env_value: Option<&str>, cfg: Option<&str>) -> String {
+    [flag, env_value, cfg]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_BIND)
+        .to_string()
+}
+
+pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
+
+/// Gate for `peer.allow_http_loopback`: with the flag set, `addr` (a `host:port` bind address
+/// or an `http://host:port/...` URL) must be loopback. With the flag unset, plain `http://`
+/// peer URLs are refused outright. `https://` URLs are always fine.
+pub fn check_http_loopback(allow: bool, addr: &str) -> Result<()> {
+    let (plain_http, rest) = match addr.strip_prefix("http://") {
+        Some(r) => (true, r),
+        None if addr.starts_with("https://") => return Ok(()),
+        None => (false, addr),
+    };
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match hostport.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => hostport,
+    };
+    if plain_http && !allow {
+        return Err(ShelfError::bad_request("plain http peer URLs need peer.allow_http_loopback = true (and loopback)"));
+    }
+    if allow && !is_loopback_host(host) {
+        return Err(ShelfError::bad_request(format!(
+            "peer.allow_http_loopback is only allowed for loopback addresses, not '{host}'"
+        )));
+    }
+    Ok(())
 }
 
 impl Default for Config {
@@ -89,6 +349,16 @@ impl Default for Config {
             session_max_secs: DEFAULT_SESSION_MAX_SECS,
             users: Vec::new(),
             tokens: Vec::new(),
+            token_expiry: HashMap::new(),
+            allow_http_loopback: false,
+            peer_host: None,
+            inbox_schema: Vec::new(),
+            bind: None,
+            audit_reads: AuditReads::default(),
+            trash_max_mb: DEFAULT_TRASH_MAX_MB,
+            trash_keep_days: DEFAULT_TRASH_KEEP_DAYS,
+            default_quota_mb: DEFAULT_QUOTA_MB,
+            max_note_kb: DEFAULT_MAX_NOTE_KB,
         }
     }
 }
@@ -117,6 +387,8 @@ fn de_trust_proxy<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result
 
 #[derive(Serialize, Deserialize, Default)]
 struct RawFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bind: Option<String>,
     #[serde(default, deserialize_with = "de_trust_proxy", skip_serializing_if = "Vec::is_empty")]
     trust_proxy: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -125,10 +397,32 @@ struct RawFile {
     session_idle_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_max_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit_reads: Option<AuditReads>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trash_max_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trash_keep_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_quota_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_note_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer: Option<RawPeer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     users: Vec<RawUser>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tokens: Vec<RawToken>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inbox_schema: Vec<InboxSchema>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct RawPeer {
+    #[serde(default)]
+    allow_http_loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,6 +432,8 @@ struct RawUser {
     role: Role,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     grants: Vec<RawGrant>,
 }
@@ -149,12 +445,21 @@ struct RawToken {
     sha256: String,
     #[serde(default)]
     grants: Vec<RawGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 struct RawGrant {
     folder: String,
     access: Access,
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Constant-time byte comparison (no early exit on the first mismatch).
@@ -228,6 +533,19 @@ fn to_raw(grants: &[Grant]) -> Vec<RawGrant> {
         .collect()
 }
 
+/// A local user name: 1 to 64 characters of letters, digits, `.`, `_` and `-`. `@` is out so a
+/// local name can never look like a peer user `name@host` (SR5 #21).
+pub fn check_user_name(name: &str) -> Result<()> {
+    let ok = (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(ShelfError::bad_request(format!(
+            "user name {name:?} is not allowed: use 1 to 64 letters, digits, '.', '_' or '-' (no '@', spaces or slashes)"
+        )))
+    }
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Config> {
         let invalid = |m: String| ShelfError::internal(format!("invalid config: {m}"));
@@ -247,6 +565,7 @@ impl Config {
         let mut names = HashSet::new();
         let mut users = Vec::new();
         for u in raw.users {
+            check_user_name(&u.name).map_err(|e| invalid(e.message))?;
             if !names.insert(u.name.clone()) {
                 return Err(invalid(format!("duplicate user '{}'", u.name)));
             }
@@ -255,10 +574,11 @@ impl Config {
                 let folder = paths::normalize(&g.folder).map_err(|e| invalid(e.message))?;
                 grants.push(Grant { folder, access: g.access });
             }
-            users.push(User { name: u.name, role: u.role, password_hash: u.password_hash, grants });
+            users.push(User { name: u.name, role: u.role, quota_mb: u.quota_mb, password_hash: u.password_hash, grants });
         }
         let mut labels = HashSet::new();
         let mut tokens = Vec::new();
+        let mut token_expiry = HashMap::new();
         for t in raw.tokens {
             if !labels.insert(t.label.clone()) {
                 return Err(invalid(format!("duplicate token label '{}'", t.label)));
@@ -276,15 +596,53 @@ impl Config {
                 let folder = paths::normalize(&g.folder).map_err(|e| invalid(e.message))?;
                 grants.push(Grant { folder, access: g.access });
             }
+            if let Some(e) = t.expires_at {
+                token_expiry.insert(t.label.clone(), e);
+            }
             tokens.push(Token { label: t.label, user: t.user, sha256: t.sha256, grants });
         }
+        let peer_host = match raw.peer.as_ref().and_then(|p| p.host.as_deref()) {
+            None => None,
+            Some(h) => {
+                let h = h.trim().to_ascii_lowercase();
+                if !crate::peer::registry::valid_peer_name(&h) {
+                    return Err(ShelfError::bad_request(format!("[peer] host '{h}' must be a lowercase DNS host (optional :port)")));
+                }
+                Some(h)
+            }
+        };
+        let bind = match raw.bind.as_deref().map(str::trim) {
+            None => None,
+            Some(b) => {
+                check_bind(b).map_err(|m| invalid(format!("bind: {m}")))?;
+                Some(b.to_string())
+            }
+        };
+        let mut inbox_schema = raw.inbox_schema;
+        validate_schemas(&mut inbox_schema).map_err(invalid)?;
+        let max_note_kb = raw.max_note_kb.unwrap_or(DEFAULT_MAX_NOTE_KB);
+        if !(1..=DEFAULT_MAX_NOTE_KB).contains(&max_note_kb) {
+            return Err(invalid(format!(
+                "max_note_kb must be between 1 and {DEFAULT_MAX_NOTE_KB} (KiB; default {DEFAULT_MAX_NOTE_KB}), got {max_note_kb}"
+            )));
+        }
         Ok(Config {
+            max_note_kb,
             trust_proxy,
             public_https: raw.public_https,
             session_idle_secs: raw.session_idle_secs.unwrap_or(DEFAULT_SESSION_IDLE_SECS).max(1),
             session_max_secs: raw.session_max_secs.unwrap_or(DEFAULT_SESSION_MAX_SECS).max(1),
             users,
             tokens,
+            token_expiry,
+            allow_http_loopback: raw.peer.as_ref().map(|p| p.allow_http_loopback).unwrap_or(false),
+            peer_host,
+            inbox_schema,
+            bind,
+            audit_reads: raw.audit_reads.unwrap_or_default(),
+            trash_max_mb: raw.trash_max_mb.unwrap_or(DEFAULT_TRASH_MAX_MB).max(1),
+            trash_keep_days: raw.trash_keep_days.unwrap_or(DEFAULT_TRASH_KEEP_DAYS).max(1),
+            default_quota_mb: raw.default_quota_mb.unwrap_or(DEFAULT_QUOTA_MB),
         })
     }
 
@@ -299,10 +657,18 @@ impl Config {
     /// Write the config back (atomic: temp file, fsync, rename). Comments in the old file are lost.
     pub fn save(&self, path: &Path) -> Result<()> {
         let raw = RawFile {
+            bind: self.bind.clone(),
             trust_proxy: self.trust_proxy.iter().map(|c| c.to_string()).collect(),
             public_https: self.public_https,
             session_idle_secs: Some(self.session_idle_secs).filter(|v| *v != DEFAULT_SESSION_IDLE_SECS),
             session_max_secs: Some(self.session_max_secs).filter(|v| *v != DEFAULT_SESSION_MAX_SECS),
+            audit_reads: Some(self.audit_reads).filter(|v| *v != AuditReads::default()),
+            trash_max_mb: Some(self.trash_max_mb).filter(|v| *v != DEFAULT_TRASH_MAX_MB),
+            trash_keep_days: Some(self.trash_keep_days).filter(|v| *v != DEFAULT_TRASH_KEEP_DAYS),
+            default_quota_mb: Some(self.default_quota_mb).filter(|v| *v != DEFAULT_QUOTA_MB),
+            max_note_kb: Some(self.max_note_kb).filter(|v| *v != DEFAULT_MAX_NOTE_KB),
+            peer: (self.allow_http_loopback || self.peer_host.is_some())
+                .then(|| RawPeer { allow_http_loopback: self.allow_http_loopback, host: self.peer_host.clone() }),
             users: self
                 .users
                 .iter()
@@ -310,6 +676,7 @@ impl Config {
                     name: u.name.clone(),
                     role: u.role,
                     password_hash: u.password_hash.clone(),
+                    quota_mb: u.quota_mb,
                     grants: to_raw(&u.grants),
                 })
                 .collect(),
@@ -321,19 +688,40 @@ impl Config {
                     user: t.user.clone(),
                     sha256: t.sha256.clone(),
                     grants: to_raw(&t.grants),
+                    expires_at: self.token_expiry.get(&t.label).copied(),
                 })
                 .collect(),
+            inbox_schema: self.inbox_schema.clone(),
         };
         let text = toml::to_string(&raw).map_err(|e| ShelfError::internal(format!("serialize config: {e}")))?;
-        let tmp = path.with_extension("toml.tmp");
-        {
+        // A uniquely named temp file (pid and counter), created new: two writers never share one.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.{}.{n}.tmp", std::process::id()));
+        let written = (|| -> std::io::Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
             f.write_all(text.as_bytes())?;
             f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, path)
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        fs::rename(&tmp, path)?;
         Ok(())
+    }
+
+    /// Exclusive advisory lock (`shelf.toml.lock`, flock) for a load-modify-save of the config,
+    /// across processes (the CLI and the running server). Hold it from before `load` until after
+    /// `save`; it is released when the guard drops. `save` itself does not lock.
+    pub fn lock(path: &Path) -> Result<ConfigLock> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let lock_path = path.with_extension("toml.lock");
+        let f = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&lock_path)?;
+        f.lock()?;
+        Ok(ConfigLock(f))
     }
 
     /// Gate for CLI user/grant management. With no admin in the config anyone with host access
@@ -377,6 +765,11 @@ impl Config {
             }
         }
         let t = found?;
+        if let Some(exp) = self.token_expiry.get(&t.label) {
+            if now_secs() >= *exp {
+                return None;
+            }
+        }
         let user = self.user(&t.user)?;
         let mut effective = t.clone();
         effective.grants = intersect(&t.grants, &user.grants);

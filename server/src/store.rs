@@ -22,7 +22,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
@@ -30,7 +30,7 @@ use serde::Serialize;
 use crate::{
     config::{sha256_hex, Access, Grant, Token},
     error::{Result, ShelfError},
-    note, paths,
+    note, paths, status,
 };
 
 /// Largest note Shelf will write or serve (2 MiB). Larger files made outside Shelf are
@@ -40,6 +40,88 @@ pub const MAX_NOTE_BYTES: usize = 2 * 1024 * 1024;
 /// caller cannot tell a missing target from an ungranted one (security review finding 3).
 const NOT_ACCESSIBLE: &str = "path is not accessible";
 const CACHE_LIMIT: usize = 100_000;
+/// Approximate heap the parsed link cache may hold (SR6 #7); the cache is cleared beyond it.
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// How long a measured per-user usage figure is reused (writes add their growth to it).
+const USAGE_TTL: Duration = Duration::from_secs(30);
+/// Entries looked at when measuring a user's usage.
+const USAGE_MAX_ENTRIES: usize = 500_000;
+
+/// Limits that depend on the config (`shelf.toml`), set by the server on every config load
+/// and defaulted for a bare `Store` (SR6 #6, #8).
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Trash is purged oldest first beyond this many bytes (the entry just trashed is kept).
+    pub trash_max_bytes: u64,
+    pub trash_keep_secs: u64,
+    pub trash_max_files: usize,
+    /// Per-user notes quota in bytes; 0 means no limit.
+    pub default_quota_bytes: u64,
+    pub quotas: HashMap<String, u64>,
+    /// A `search` or link-index build stops at these and says so (`limited_by`).
+    pub search_max_files: usize,
+    pub search_max_bytes: u64,
+    pub search_time: Duration,
+    /// Hard size limit of one note, bytes (`max_note_kb`).
+    pub max_note_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            trash_max_bytes: crate::config::DEFAULT_TRASH_MAX_MB * 1024 * 1024,
+            trash_keep_secs: crate::config::DEFAULT_TRASH_KEEP_DAYS * 86_400,
+            trash_max_files: 20_000,
+            default_quota_bytes: crate::config::DEFAULT_QUOTA_MB * 1024 * 1024,
+            quotas: HashMap::new(),
+            search_max_files: 50_000,
+            search_max_bytes: 512 * 1024 * 1024,
+            search_time: Duration::from_secs(10),
+            max_note_bytes: MAX_NOTE_BYTES,
+        }
+    }
+}
+
+impl Limits {
+    pub fn from_config(cfg: &crate::config::Config) -> Limits {
+        Limits {
+            trash_max_bytes: cfg.trash_max_mb.saturating_mul(1024 * 1024),
+            trash_keep_secs: cfg.trash_keep_days.saturating_mul(86_400),
+            default_quota_bytes: cfg.default_quota_mb.saturating_mul(1024 * 1024),
+            quotas: cfg
+                .users
+                .iter()
+                .filter_map(|u| u.quota_mb.map(|q| (u.name.clone(), q.saturating_mul(1024 * 1024))))
+                .collect(),
+            max_note_bytes: (cfg.max_note_kb as usize).saturating_mul(1024),
+            ..Limits::default()
+        }
+    }
+}
+
+/// Stops a directory walk that has run too long or found too many files.
+struct WalkBudget {
+    deadline: Instant,
+    max_files: usize,
+    files: usize,
+    reason: Option<&'static str>,
+}
+
+impl WalkBudget {
+    fn new(time: Duration, max_files: usize) -> WalkBudget {
+        WalkBudget { deadline: Instant::now() + time, max_files, files: 0, reason: None }
+    }
+    fn exhausted(&mut self) -> bool {
+        if self.reason.is_none() {
+            if self.files >= self.max_files {
+                self.reason = Some("files");
+            } else if Instant::now() >= self.deadline {
+                self.reason = Some("time");
+            }
+        }
+        self.reason.is_some()
+    }
+}
 const MAX_HITS: usize = 200;
 const MAX_SNIPPET_CHARS: usize = 300;
 
@@ -49,7 +131,28 @@ pub struct Store {
     trash_dir: PathBuf,
     write_lock: Mutex<()>,
     /// Parsed link data per file, keyed by absolute path and validated by (mtime, ctime, size, inode).
-    cache: Mutex<HashMap<PathBuf, Cached>>,
+    cache: Mutex<LinkCache>,
+    limits: Mutex<Arc<Limits>>,
+    /// Measured notes usage per user (when, bytes), see `Store::check_quota`.
+    usage: Mutex<HashMap<String, (Instant, u64)>>,
+}
+
+#[derive(Default)]
+struct LinkCache {
+    map: HashMap<PathBuf, Cached>,
+    /// Estimated heap of `map`.
+    bytes: usize,
+}
+
+fn cached_cost(path: &Path, c: &Cached) -> usize {
+    let links = c.parsed.as_ref().map_or(0, |(title, links)| {
+        title.as_ref().map_or(0, String::len)
+            + links
+                .iter()
+                .map(|l| 120 + l.target.len() + l.alias.as_ref().map_or(0, String::len) + l.heading.as_ref().map_or(0, String::len))
+                .sum::<usize>()
+    });
+    200 + path.as_os_str().len() + links
 }
 
 #[derive(Clone)]
@@ -63,19 +166,28 @@ fn file_key(m: &fs::Metadata) -> (i64, i64, i64, i64, u64, u64) {
     (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.size(), m.ino())
 }
 
-/// Read a note file, refusing anything over `MAX_NOTE_BYTES`.
-fn read_capped(abs: &Path, rel: &str) -> Result<Vec<u8>> {
+/// Read a note file, refusing anything over `max` bytes (`max_note_kb`).
+fn read_capped(max: usize, abs: &Path, rel: &str) -> Result<Vec<u8>> {
     let f = fs::File::open(abs)?;
     let mut buf = Vec::new();
-    f.take(MAX_NOTE_BYTES as u64 + 1).read_to_end(&mut buf)?;
-    if buf.len() > MAX_NOTE_BYTES {
-        return Err(too_large(rel));
+    f.take(max as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max {
+        return Err(too_large(max, rel));
     }
     Ok(buf)
 }
 
-fn too_large(rel: &str) -> ShelfError {
-    ShelfError::too_large(format!("note '{rel}' is larger than {} MiB", MAX_NOTE_BYTES / 1024 / 1024))
+fn too_large(max: usize, rel: &str) -> ShelfError {
+    ShelfError::too_large(format!("note '{rel}' is larger than {}", fmt_limit(max)))
+}
+
+/// `2 MiB` for whole MiB, else `N KiB`.
+fn fmt_limit(max: usize) -> String {
+    if max % (1024 * 1024) == 0 {
+        format!("{} MiB", max / 1024 / 1024)
+    } else {
+        format!("{} KiB", max / 1024)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -183,6 +295,9 @@ impl LinkIndex {
 
 #[derive(Debug, Serialize)]
 pub struct ReadResult {
+    /// True when the note has more wikilinks than `note::MAX_LINKS_PER_NOTE`; `links` holds the first ones.
+    #[serde(skip_serializing_if = "is_false")]
+    pub links_truncated: bool,
     pub path: String,
     /// Full stored text, exactly as written.
     pub content: String,
@@ -207,6 +322,42 @@ pub struct SearchResult {
     pub query: String,
     pub hits: Vec<Hit>,
     pub truncated: bool,
+    /// Why the scan stopped early (`time`, `files` or `bytes`): later notes were not searched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limited_by: Option<&'static str>,
+    /// How many readable notes were not searched because they are over `max_note_kb`
+    /// (`too_large`) or not valid UTF-8 (`not_utf8`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub skipped_count: usize,
+    /// The first `MAX_SKIPPED_LISTED` of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<Skipped>,
+}
+
+/// A note `search` could not look into.
+#[derive(Debug, Serialize, Clone)]
+pub struct Skipped {
+    pub path: String,
+    /// `too_large` or `not_utf8`.
+    pub reason: &'static str,
+}
+
+/// Most skipped notes named in one search result (the count is always exact).
+pub const MAX_SKIPPED_LISTED: usize = 20;
+
+fn skip(list: &mut Vec<Skipped>, count: &mut usize, rel: &str, reason: &'static str) {
+    *count += 1;
+    if list.len() < MAX_SKIPPED_LISTED {
+        list.push(Skipped { path: rel.to_string(), reason });
+    }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Serialize)]
@@ -245,7 +396,7 @@ pub struct WhoAmI {
 }
 
 /// Highest access any grant gives to `rel`, if any covers it.
-fn access_for(grants: &[Grant], rel: &str) -> Option<Access> {
+pub(crate) fn access_for(grants: &[Grant], rel: &str) -> Option<Access> {
     grants
         .iter()
         .filter(|g| paths::covers(&g.folder, rel))
@@ -268,8 +419,15 @@ fn require(token: &Token, rel: &str, need: Access) -> Result<()> {
 }
 
 /// A folder is visible if it is inside a grant or is an ancestor of one.
-fn visible_dir(token: &Token, rel: &str) -> bool {
+pub(crate) fn visible_dir(token: &Token, rel: &str) -> bool {
     token.grants.iter().any(|g| paths::related(rel, &g.folder))
+}
+
+/// `create_dir_all` with mode 0700 for every folder it creates (SR6 #12). Existing folders keep
+/// their mode.
+pub(crate) fn create_private_dirs(p: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(p)
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -280,7 +438,7 @@ fn write_atomic(abs: &Path, bytes: &[u8]) -> Result<()> {
     let parent = abs
         .parent()
         .ok_or_else(|| ShelfError::internal("note has no parent folder"))?;
-    fs::create_dir_all(parent)?;
+    create_private_dirs(parent)?;
     let name = abs
         .file_name()
         .and_then(|n| n.to_str())
@@ -288,7 +446,8 @@ fn write_atomic(abs: &Path, bytes: &[u8]) -> Result<()> {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{name}.{}.{n}.shelf-tmp", std::process::id()));
     let result = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -305,18 +464,115 @@ fn write_atomic(abs: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Total size of regular files under `dir` (no symlinks, no dot-names), looking at no more
+/// than `USAGE_MAX_ENTRIES` entries in all.
+fn dir_bytes(dir: &Path, seen: &mut usize) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    let mut total = 0;
+    for ent in rd.flatten() {
+        *seen += 1;
+        if *seen > USAGE_MAX_ENTRIES {
+            break;
+        }
+        if ent.file_name().to_str().is_none_or(|n| n.starts_with('.')) {
+            continue;
+        }
+        let Ok(ft) = ent.file_type() else { continue };
+        if ft.is_dir() {
+            total += dir_bytes(&ent.path(), seen);
+        } else if ft.is_file() {
+            total += ent.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    total
+}
+
 impl Store {
     /// Notes live in `<data_dir>/notes`; trash lives in `<data_dir>/.trash`.
     pub fn open(data_dir: &Path) -> Result<Store> {
         let root = data_dir.join("notes");
-        fs::create_dir_all(&root)?;
+        create_private_dirs(data_dir)?;
+        create_private_dirs(&root)?;
         Ok(Store {
             data_dir: data_dir.to_path_buf(),
             root: fs::canonicalize(&root)?,
             trash_dir: data_dir.join(".trash"),
             write_lock: Mutex::new(()),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(LinkCache::default()),
+            limits: Mutex::new(Arc::new(Limits::default())),
+            usage: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Replace the config-dependent limits (the server calls this after every config load).
+    pub fn set_limits(&self, l: Limits) {
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(l);
+    }
+
+    pub fn limits(&self) -> Arc<Limits> {
+        self.limits.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Bytes of notes under the readwrite grants of `token` (what its user can fill). Measured
+    /// from the files, and reused for `USAGE_TTL`; writes add their growth meanwhile.
+    fn usage_of(&self, token: &Token) -> u64 {
+        {
+            let g = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, n)) = g.get(&token.user) {
+                if at.elapsed() < USAGE_TTL {
+                    return *n;
+                }
+            }
+        }
+        let mut folders: Vec<&str> = token
+            .grants
+            .iter()
+            .filter(|g| g.access == Access::ReadWrite)
+            .map(|g| g.folder.as_str())
+            .collect();
+        folders.sort_unstable();
+        folders.dedup();
+        let roots = folders.clone();
+        folders.retain(|f| !roots.iter().any(|o| o != f && paths::covers(o, f)));
+        let mut seen = 0usize;
+        let total: u64 = folders
+            .iter()
+            .map(|f| dir_bytes(&if f.is_empty() { self.root.clone() } else { self.root.join(f) }, &mut seen))
+            .sum();
+        self.usage.lock().unwrap_or_else(|e| e.into_inner()).insert(token.user.clone(), (Instant::now(), total));
+        total
+    }
+
+    /// Refuse a write that grows the user's notes beyond the quota.
+    fn check_quota(&self, token: &Token, growth: u64) -> Result<()> {
+        if growth == 0 {
+            return Ok(());
+        }
+        let lim = self.limits();
+        let quota = lim.quotas.get(&token.user).copied().unwrap_or(lim.default_quota_bytes);
+        if quota == 0 {
+            return Ok(());
+        }
+        let used = self.usage_of(token);
+        if used.saturating_add(growth) > quota {
+            return Err(ShelfError::quota_exceeded(format!(
+                "storage quota reached for user '{}': {} KiB used of {} KiB; delete notes or ask the admin to raise quota_mb",
+                token.user,
+                used / 1024,
+                quota / 1024
+            )));
+        }
+        Ok(())
+    }
+
+    fn note_growth(&self, user: &str, growth: u64) {
+        if let Some(e) = self.usage.lock().unwrap_or_else(|e| e.into_inner()).get_mut(user) {
+            e.1 = e.1.saturating_add(growth);
+        }
+    }
+
+    fn forget_usage(&self, user: &str) {
+        self.usage.lock().unwrap_or_else(|e| e.into_inner()).remove(user);
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -384,7 +640,7 @@ impl Store {
     }
 
     /// Checked target for a folder operation (list, search).
-    fn dir_target(&self, token: &Token, rel: &str) -> Result<PathBuf> {
+    pub(crate) fn dir_target(&self, token: &Token, rel: &str) -> Result<PathBuf> {
         if !visible_dir(token, rel) {
             return Err(ShelfError::forbidden(format!(
                 "token '{}' has no grant covering folder '{rel}'",
@@ -404,7 +660,7 @@ impl Store {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| ShelfError::internal("note name is not UTF-8"))?;
-        fs::create_dir_all(&self.trash_dir)?;
+        create_private_dirs(&self.trash_dir)?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -416,7 +672,51 @@ impl Store {
             n += 1;
         }
         fs::rename(victim, &dest)?;
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        self.purge_trash_at(now_ms, Some(&dest));
         Ok(())
+    }
+
+    /// Enforce trash retention (SR6 #8): entries older than `trash_keep_secs` go, then the
+    /// oldest ones until the total is within `trash_max_bytes` and `trash_max_files`. The entry
+    /// named by `keep` (the one just trashed) is never removed. Names start with the unix time
+    /// in ms. Returns the number removed. `now_ms` is a parameter so tests need no sleeps.
+    pub fn purge_trash_at(&self, now_ms: u128, keep: Option<&Path>) -> usize {
+        let lim = self.limits();
+        let Ok(rd) = fs::read_dir(&self.trash_dir) else { return 0 };
+        let mut items: Vec<(u128, u64, PathBuf)> = Vec::new();
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            let stamp = ent
+                .file_name()
+                .to_str()
+                .and_then(|n| n.split('-').next())
+                .and_then(|d| d.parse::<u128>().ok())
+                .unwrap_or(0);
+            items.push((stamp, meta.len(), path));
+        }
+        items.sort();
+        let keep_age_ms = lim.trash_keep_secs as u128 * 1000;
+        let mut total: u64 = items.iter().map(|i| i.1).sum();
+        let mut count = items.len();
+        let mut removed = 0;
+        for (stamp, size, path) in &items {
+            if keep.is_some_and(|k| k == path) {
+                continue;
+            }
+            let too_old = now_ms.saturating_sub(*stamp) > keep_age_ms;
+            let too_big = total > lim.trash_max_bytes || count > lim.trash_max_files;
+            if !(too_old || too_big) {
+                break;
+            }
+            if fs::remove_file(path).is_ok() {
+                removed += 1;
+                total = total.saturating_sub(*size);
+                count -= 1;
+            }
+        }
+        removed
     }
 
     /// Share target check: a note (`.md` path, readable by the token) or a folder the token
@@ -490,14 +790,15 @@ impl Store {
         if !abs.is_file() {
             return Err(ShelfError::not_found(format!("no note '{rel}'")));
         }
-        let bytes = read_capped(&abs, &rel)?;
+        let bytes = read_capped(self.limits().max_note_bytes, &abs, &rel)?;
         let checksum = sha256_hex(&bytes);
         let content = String::from_utf8(bytes)
             .map_err(|_| ShelfError::bad_request(format!("note '{rel}' is not valid UTF-8")))?;
         let (frontmatter, body) = note::split_frontmatter(&content);
         let body = body.to_string();
         let links = self.resolve_links(token, &content)?;
-        Ok(ReadResult { path: rel, content, checksum, frontmatter, body, links })
+        let links_truncated = links.len() >= note::MAX_LINKS_PER_NOTE;
+        Ok(ReadResult { links_truncated, path: rel, content, checksum, frontmatter, body, links })
     }
 
     /// Readable notes, parsed for link resolution (maps built once per call). Notes that are
@@ -505,7 +806,10 @@ impl Store {
     /// and revalidated by (mtime, ctime, size, inode), so only changed files are re-read.
     pub fn visible_index(&self, token: &Token) -> Result<LinkIndex> {
         let mut files = Vec::new();
-        self.walk(token, "", &self.root, &mut files)?;
+        let lim = self.limits();
+        // Past the budget the index is partial (links to later notes show as unresolved).
+        let mut budget = WalkBudget::new(lim.search_time * 2, CACHE_LIMIT);
+        self.walk(token, "", &self.root, &mut files, &mut budget)?;
         let mut out = Vec::new();
         for (rel, abs) in files {
             let Ok(meta) = fs::metadata(&abs) else { continue };
@@ -514,13 +818,14 @@ impl Store {
                 .cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .map
                 .get(&abs)
                 .filter(|c| c.key == key)
                 .cloned();
             let cached = match hit {
                 Some(c) => c,
                 None => {
-                    let parsed = if meta.len() as usize > MAX_NOTE_BYTES {
+                    let parsed = if meta.len() as usize > self.limits().max_note_bytes {
                         None
                     } else {
                         fs::read(&abs).ok().and_then(|b| String::from_utf8(b).ok()).map(|content| {
@@ -532,11 +837,16 @@ impl Store {
                         })
                     };
                     let c = Cached { key, parsed };
+                    let cost = cached_cost(&abs, &c);
                     let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if cache.len() >= CACHE_LIMIT {
-                        cache.clear();
+                    if cache.map.len() >= CACHE_LIMIT || cache.bytes + cost > CACHE_BYTES {
+                        cache.map.clear();
+                        cache.bytes = 0;
                     }
-                    cache.insert(abs.clone(), c.clone());
+                    if let Some(old) = cache.map.insert(abs.clone(), c.clone()) {
+                        cache.bytes = cache.bytes.saturating_sub(cached_cost(&abs, &old));
+                    }
+                    cache.bytes += cost;
                     c
                 }
             };
@@ -582,7 +892,7 @@ impl Store {
         if !abs.is_file() {
             return Err(ShelfError::not_found(format!("no note '{rel}'")));
         }
-        let bytes = read_capped(&abs, &rel)?;
+        let bytes = read_capped(self.limits().max_note_bytes, &abs, &rel)?;
         if std::str::from_utf8(&bytes).is_err() {
             return Err(ShelfError::bad_request(format!("note '{rel}' is not valid UTF-8")));
         }
@@ -615,10 +925,14 @@ impl Store {
         rel_dir: &str,
         abs_dir: &Path,
         out: &mut Vec<(String, PathBuf)>,
+        budget: &mut WalkBudget,
     ) -> Result<()> {
         let mut ents: Vec<fs::DirEntry> = fs::read_dir(abs_dir)?.collect::<std::io::Result<_>>()?;
         ents.sort_by_key(|e| e.file_name());
         for ent in ents {
+            if budget.exhausted() {
+                return Ok(());
+            }
             let Ok(name) = ent.file_name().into_string() else { continue };
             if name.starts_with('.') {
                 continue;
@@ -627,10 +941,11 @@ impl Store {
             let rel = paths::join(rel_dir, &name);
             if ft.is_dir() {
                 if visible_dir(token, &rel) {
-                    self.walk(token, &rel, &ent.path(), out)?;
+                    self.walk(token, &rel, &ent.path(), out, budget)?;
                 }
             } else if ft.is_file() && name.ends_with(".md") && access_for(&token.grants, &rel).is_some()
             {
+                budget.files += 1;
                 out.push((rel, ent.path()));
             }
         }
@@ -648,15 +963,41 @@ impl Store {
             return Err(ShelfError::not_found(format!("no folder '{folder}'")));
         }
         let mut files = Vec::new();
-        self.walk(token, &folder, &base, &mut files)?;
+        let lim = self.limits();
+        let started = Instant::now();
+        let mut budget = WalkBudget::new(lim.search_time, lim.search_max_files);
+        self.walk(token, &folder, &base, &mut files, &mut budget)?;
+        let mut limited_by = budget.reason;
 
         let needle = q.to_lowercase();
         let mut hits = Vec::new();
         let mut truncated = false;
+        let mut scanned: u64 = 0;
+        let mut skipped: Vec<Skipped> = Vec::new();
+        let mut skipped_count = 0usize;
         'files: for (rel, abs) in files {
-            let Ok(bytes) = read_capped(&abs, &rel) else { continue };
-            // Non-UTF-8 and oversized notes are skipped by search (read reports them).
-            let Ok(text) = String::from_utf8(bytes) else { continue };
+            if scanned >= lim.search_max_bytes {
+                limited_by = Some("bytes");
+                break;
+            }
+            if started.elapsed() >= lim.search_time {
+                limited_by = Some("time");
+                break;
+            }
+            let bytes = match read_capped(self.limits().max_note_bytes, &abs, &rel) {
+                Ok(b) => b,
+                Err(e) if e.kind == crate::error::Kind::TooLarge => {
+                    skip(&mut skipped, &mut skipped_count, &rel, "too_large");
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            scanned += bytes.len() as u64;
+            // Non-UTF-8 and oversized notes are skipped by search, and counted in the result.
+            let Ok(text) = String::from_utf8(bytes) else {
+                skip(&mut skipped, &mut skipped_count, &rel, "not_utf8");
+                continue;
+            };
             for (i, line) in text.lines().enumerate() {
                 if line.to_lowercase().contains(&needle) {
                     if hits.len() == MAX_HITS {
@@ -671,7 +1012,8 @@ impl Store {
                 }
             }
         }
-        Ok(SearchResult { query: q.to_string(), hits, truncated })
+        let truncated = truncated || limited_by.is_some();
+        Ok(SearchResult { query: q.to_string(), hits, truncated, limited_by, skipped_count, skipped })
     }
 
     pub fn write(
@@ -682,9 +1024,23 @@ impl Store {
         append: bool,
         expected: Option<&str>,
     ) -> Result<WriteResult> {
+        self.write_cond(token, path, content, append, expected, false)
+    }
+
+    /// Like `write`, with `must_be_absent` checked under the same lock as the write itself: a
+    /// note that exists (even one created a moment ago) is a conflict (SR5 #7).
+    pub fn write_cond(
+        &self,
+        token: &Token,
+        path: &str,
+        content: &str,
+        append: bool,
+        expected: Option<&str>,
+        must_be_absent: bool,
+    ) -> Result<WriteResult> {
         let rel = paths::note_path(path)?;
-        if content.len() > MAX_NOTE_BYTES {
-            return Err(too_large(&rel));
+        if content.len() > self.limits().max_note_bytes {
+            return Err(too_large(self.limits().max_note_bytes, &rel));
         }
         let _guard = self.lock();
         let abs = self.file_target(token, &rel, Access::ReadWrite)?;
@@ -692,9 +1048,12 @@ impl Store {
             return Err(ShelfError::bad_request(format!("'{rel}' is a folder")));
         }
         let exists = abs.is_file();
+        if must_be_absent && (exists || abs.symlink_metadata().is_ok()) {
+            return Err(ShelfError::conflict(format!("the note '{rel}' already exists")));
+        }
         // The old content is only needed to append or to check a checksum.
         let existing = if exists && (append || expected.is_some()) {
-            Some(read_capped(&abs, &rel)?)
+            Some(read_capped(self.limits().max_note_bytes, &abs, &rel)?)
         } else {
             None
         };
@@ -715,12 +1074,21 @@ impl Store {
             }
         }
         let created = !exists;
+        let old_len = if exists { abs.metadata().map(|m| m.len()).unwrap_or(0) } else { 0 };
         let mut bytes = if append { existing.unwrap_or_default() } else { Vec::new() };
         bytes.extend_from_slice(content.as_bytes());
-        if bytes.len() > MAX_NOTE_BYTES {
-            return Err(too_large(&rel));
+        if bytes.len() > self.limits().max_note_bytes {
+            return Err(too_large(self.limits().max_note_bytes, &rel));
+        }
+        let growth = (bytes.len() as u64).saturating_sub(old_len);
+        self.check_quota(token, growth)?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Some(replaced) = status::check_write_in(&self.data_dir, &rel, text, &token.user)? {
+                bytes = replaced.into_bytes();
+            }
         }
         write_atomic(&abs, &bytes)?;
+        self.note_growth(&token.user, growth);
         Ok(WriteResult { path: rel, checksum: sha256_hex(&bytes), created, appended: append })
     }
 
@@ -738,7 +1106,7 @@ impl Store {
         if !abs.is_file() {
             return Err(ShelfError::not_found(format!("no note '{rel}'")));
         }
-        let bytes = read_capped(&abs, &rel)?;
+        let bytes = read_capped(self.limits().max_note_bytes, &abs, &rel)?;
         if let Some(exp) = expected {
             let current = sha256_hex(&bytes);
             if current != exp {
@@ -762,10 +1130,14 @@ impl Store {
             )));
         }
         let updated = text.replacen(old, new, 1);
-        if updated.len() > MAX_NOTE_BYTES {
-            return Err(too_large(&rel));
+        if updated.len() > self.limits().max_note_bytes {
+            return Err(too_large(self.limits().max_note_bytes, &rel));
         }
+        let updated = status::check_write_in(&self.data_dir, &rel, &updated, &token.user)?.unwrap_or(updated);
+        let growth = (updated.len() as u64).saturating_sub(text.len() as u64);
+        self.check_quota(token, growth)?;
         write_atomic(&abs, updated.as_bytes())?;
+        self.note_growth(&token.user, growth);
         Ok(EditResult {
             path: rel,
             checksum: sha256_hex(updated.as_bytes()),
@@ -775,21 +1147,39 @@ impl Store {
 
     /// Soft delete: the note moves to `.trash/`. Needs a readwrite grant on the note.
     pub fn delete(&self, token: &Token, path: &str) -> Result<DeleteResult> {
+        self.delete_if(token, path, None)
+    }
+
+    /// `delete` with an optional checksum compared under the lock, so a change between the
+    /// caller's check and the delete cannot be lost (SR5 #7).
+    pub fn delete_if(&self, token: &Token, path: &str, expected: Option<&str>) -> Result<DeleteResult> {
         let rel = paths::note_path(path)?;
         let _guard = self.lock();
         let abs = self.file_target(token, &rel, Access::ReadWrite)?;
         if !abs.is_file() {
             return Err(ShelfError::not_found(format!("no note '{rel}'")));
         }
+        if let Some(exp) = expected {
+            let cur = sha256_hex(&read_capped(self.limits().max_note_bytes, &abs, &rel)?);
+            if cur != exp {
+                return Err(ShelfError::conflict(format!("checksum mismatch for '{rel}': current is {cur}")));
+            }
+        }
         // A symlinked note: trash the link itself, not its (granted) target.
         let victim = if self.is_symlink(&rel) { self.root.join(&rel) } else { abs };
         self.move_to_trash(&victim)?;
+        self.forget_usage(&token.user);
         Ok(DeleteResult { path: rel, deleted: true })
     }
 
     /// Move (rename) a note. Needs readwrite on source and destination. Content is kept as-is.
     /// An existing destination is refused unless `overwrite`; the old destination goes to trash.
     pub fn move_note(&self, token: &Token, from: &str, to: &str, overwrite: bool) -> Result<MoveResult> {
+        self.move_note_if(token, from, to, overwrite, None)
+    }
+
+    /// `move_note` with an optional source checksum compared under the lock (SR5 #7).
+    pub fn move_note_if(&self, token: &Token, from: &str, to: &str, overwrite: bool, expected: Option<&str>) -> Result<MoveResult> {
         let from_rel = paths::note_path(from)?;
         let to_rel = paths::note_path(to)?;
         if from_rel == to_rel {
@@ -802,6 +1192,12 @@ impl Store {
         }
         if self.is_symlink(&from_rel) {
             return Err(ShelfError::bad_request("cannot move a symlink"));
+        }
+        if let Some(exp) = expected {
+            let cur = sha256_hex(&read_capped(self.limits().max_note_bytes, &src, &from_rel)?);
+            if cur != exp {
+                return Err(ShelfError::conflict(format!("checksum mismatch for '{from_rel}': current is {cur}")));
+            }
         }
         let dst = self.file_target(token, &to_rel, Access::ReadWrite)?;
         if dst.is_dir() {
@@ -818,9 +1214,10 @@ impl Store {
                 )));
             }
             self.move_to_trash(&dst)?;
+            self.forget_usage(&token.user);
         }
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+            create_private_dirs(parent)?;
         }
         fs::rename(&src, &dst)?;
         Ok(MoveResult { from: from_rel, to: to_rel, overwritten })
