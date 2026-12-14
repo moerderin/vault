@@ -202,7 +202,7 @@ pub fn tool_defs() -> Value {
         ),
         tool(
             "search",
-            "Case-insensitive substring search over lines of notes you can read. Optional folder narrows it. At most 200 hits; truncated=true when there are more. Notes over the size limit (or not UTF-8) are not searched: they are counted in skipped_count and the first 20 are listed in skipped (path, reason). Only grant-covered notes are searched.",
+            "Keyword search over the lines of notes you can read (case-insensitive substring; not a natural-language question, so use one to three distinctive words). The whole query is first matched as one phrase on a line; if a multi-word query finds nothing, it falls back to lines with any of the words (match_mode says which: phrase, all_words, any_word). Empty hits come with a hint. Optional folder narrows it. At most 200 hits; truncated=true when there are more. Notes over the size limit (or not UTF-8) are not searched: they are counted in skipped_count and the first 20 are listed in skipped (path, reason). Only grant-covered notes are searched.",
             json!({ "q": prop("Text to find."), "folder": prop("Optional folder to search in.") }),
             &["q"]
         ),

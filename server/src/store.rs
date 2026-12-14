@@ -323,6 +323,13 @@ pub struct SearchResult {
     pub query: String,
     pub hits: Vec<Hit>,
     pub truncated: bool,
+    /// How the hits matched: `phrase` (the whole query as one substring), or, when that found
+    /// nothing for a multi-word query, `all_words` (lines with any query word, from notes that
+    /// contain every word) or `any_word` (lines with any query word).
+    pub match_mode: &'static str,
+    /// Set when there are no hits: what to try next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<&'static str>,
     /// Why the scan stopped early (`time`, `files` or `bytes`): later notes were not searched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limited_by: Option<&'static str>,
@@ -1022,8 +1029,13 @@ impl Store {
         let mut limited_by = budget.reason;
 
         let needle = q.to_lowercase();
+        let words: Vec<String> = needle.split_whitespace().map(str::to_string).collect();
+        let multi = words.len() > 1;
         let mut hits = Vec::new();
         let mut truncated = false;
+        let mut all_hits: Vec<Hit> = Vec::new();
+        let mut any_hits: Vec<Hit> = Vec::new();
+        let (mut all_trunc, mut any_trunc) = (false, false);
         let mut scanned: u64 = 0;
         let mut skipped: Vec<Skipped> = Vec::new();
         let mut skipped_count = 0usize;
@@ -1050,8 +1062,11 @@ impl Store {
                 skip(&mut skipped, &mut skipped_count, &rel, "not_utf8");
                 continue;
             };
+            let lower_note = if multi { text.to_lowercase() } else { String::new() };
+            let has_all = multi && words.iter().all(|w| lower_note.contains(w.as_str()));
             for (i, line) in text.lines().enumerate() {
-                if line.to_lowercase().contains(&needle) {
+                let lower = line.to_lowercase();
+                if lower.contains(&needle) {
                     if hits.len() == MAX_HITS {
                         truncated = true;
                         break 'files;
@@ -1061,11 +1076,38 @@ impl Store {
                         line: i + 1,
                         text: line.chars().take(MAX_SNIPPET_CHARS).collect(),
                     });
+                } else if multi && words.iter().any(|w| lower.contains(w.as_str())) {
+                    let hit = || Hit {
+                        path: rel.clone(),
+                        line: i + 1,
+                        text: line.chars().take(MAX_SNIPPET_CHARS).collect(),
+                    };
+                    if has_all {
+                        if all_hits.len() < MAX_HITS { all_hits.push(hit()); } else { all_trunc = true; }
+                    }
+                    if any_hits.len() < MAX_HITS { any_hits.push(hit()); } else { any_trunc = true; }
                 }
             }
         }
+        let mut match_mode = "phrase";
+        if hits.is_empty() && multi {
+            if !all_hits.is_empty() {
+                hits = all_hits;
+                truncated = all_trunc;
+                match_mode = "all_words";
+            } else if !any_hits.is_empty() {
+                hits = any_hits;
+                truncated = any_trunc;
+                match_mode = "any_word";
+            }
+        }
+        let hint = if hits.is_empty() {
+            Some("No matches. search is keyword text matching, not a question: try one or two distinctive words (not a sentence), or use find for names and frontmatter. Check skipped_count for notes that could not be searched.")
+        } else {
+            None
+        };
         let truncated = truncated || limited_by.is_some();
-        Ok(SearchResult { query: q.to_string(), hits, truncated, limited_by, skipped_count, skipped })
+        Ok(SearchResult { query: q.to_string(), hits, truncated, match_mode, hint, limited_by, skipped_count, skipped })
     }
 
     pub fn write(

@@ -10,9 +10,8 @@ Shelf is a self-hosted notes server (Markdown files, one tree). Notes are addres
 ## Tools
 
 - `whoami`: user, token label and grants. Call first when unsure what you may do.
-- `whoami`: user, token label and grants. Call first when unsure what you may do.
 - `list` (`folder`, optional): one folder, not recursive. `find` (`folder`, `type` note|folder|all, `prefix`, `glob`, `fm` frontmatter filters such as `{"status":"open"}`, `with_frontmatter`, `limit` 1-500, `cursor`): recursive; pass `next_cursor` as `cursor` for the next page.
-- `read` (`path`): content, `checksum`, frontmatter, body, links. `search` (`q`, `folder`): case-insensitive line match, max 200 hits (`truncated`). `backlinks` (`path`).
+- `read` (`path`): content, `checksum`, frontmatter, body, links. `search` (`q`, `folder`): keyword line match, not a question: use 1 to 3 distinctive words, never a sentence. A multi-word query is tried as one phrase first, then falls back to lines with any word (`match_mode`). Max 200 hits (`truncated`). Empty result: retry with fewer or different words, or use `find`. `backlinks` (`path`).
 - `write` (`path`, `content`, `append`, `expected_checksum`), `edit` (`path`, `old`, `new`, `expected_checksum`), `move` (`path`, `to`, `overwrite`), `delete` (`path`). Writes need a readwrite grant.
 - `share_create` (`path`, `expires_in_days` default 14, or `never: true`), `share_list`, `share_revoke` (`id`). The relative `url` is shown once. Ask the user for the lifetime; offer 1, 7, 14 (default), 30 days or never.
 

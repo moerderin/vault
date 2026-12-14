@@ -676,6 +676,12 @@ fn search_results(res: &SearchResult) -> String {
         ));
     }
     out.push_str("</ul>");
+    if res.match_mode != "phrase" {
+        out.push_str("<p class=\"muted\">The exact phrase was not found, so these lines match some of the words.</p>");
+    }
+    if let Some(h) = res.hint {
+        out.push_str(&format!("<p class=\"muted\">{}</p>", esc(h)));
+    }
     if res.skipped_count > 0 {
         out.push_str(&format!(
             "<p class=\"muted\">{} note(s) were not searched because they are too large or not valid UTF-8: {}</p>",

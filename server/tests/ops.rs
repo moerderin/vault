@@ -222,3 +222,32 @@ fn search_and_list_only_cover_granted_folders() {
     assert_eq!(names(store.list(bob, "shared").unwrap()), vec!["s.md"]);
     assert_eq!(store.list(alice, "secret").unwrap_err().kind, Kind::Forbidden);
 }
+
+// --- multi-word search falls back instead of returning nothing ----------------
+
+#[test]
+fn multi_word_search_falls_back_to_words() {
+    let dir = setup("search_fallback");
+    seed(&dir, "projects/p.md", "Projects I work on\nsecond line about shelf");
+    seed(&dir, "shared/s.md", "unrelated");
+    let (store, cfg) = open(&dir);
+    let alice = token(&cfg, "alice-rw");
+
+    let r = store.search(alice, "work on", None).unwrap();
+    assert_eq!(r.match_mode, "phrase");
+    assert_eq!(r.hits.len(), 1);
+
+    // Not a phrase anywhere; all words are in the note, so its lines with any word come back.
+    let r = store.search(alice, "what shelf WORK", None).unwrap();
+    assert_eq!(r.match_mode, "any_word");
+    let r = store.search(alice, "shelf work", None).unwrap();
+    assert_eq!(r.match_mode, "all_words");
+    assert_eq!(r.hits.len(), 2);
+
+    let r = store.search(alice, "second zzzz", None).unwrap();
+    assert_eq!(r.match_mode, "any_word");
+    assert_eq!(r.hits[0].path, "projects/p.md");
+
+    let r = store.search(alice, "qqq zzzz", None).unwrap();
+    assert!(r.hits.is_empty() && r.hint.is_some());
+}
