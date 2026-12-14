@@ -65,7 +65,10 @@ fn hash_token_reads_stdin_and_prints_sha256() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"abc123-abc123-abc123-abc123-abc123\n").unwrap();
+    if let Err(e) = child.stdin.take().unwrap().write_all(b"abc123-abc123-abc123-abc123-abc123\n") {
+        // child may exit before reading stdin: tolerate BrokenPipe, assert on exit status/output below
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), sha256_hex(b"abc123-abc123-abc123-abc123-abc123"));

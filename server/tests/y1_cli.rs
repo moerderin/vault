@@ -33,7 +33,9 @@ fn cli(args: &[&str], stdin: Option<&str>) -> (bool, String, String) {
     {
         let mut si = child.stdin.take().unwrap();
         if let Some(t) = stdin {
-            si.write_all(t.as_bytes()).unwrap();
+            if let Err(e) = si.write_all(t.as_bytes()) {
+                assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+            }
         }
     }
     let out = child.wait_with_output().unwrap();
