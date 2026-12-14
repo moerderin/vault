@@ -86,7 +86,7 @@ jobs:
           [ "$(docker exec shelf-ci id -u)" = 10001 ]
           docker exec shelf-ci grep -q '^trust_proxy = \["172.18.0.1/32"\]' /data/shelf.toml
           docker exec shelf-ci grep -q 'host = "shelf.example.org"' /data/shelf.toml
-          docker exec shelf-ci test "$(stat -c %a /data/shelf.toml)" = 600
+          docker exec shelf-ci sh -c '[ "$(stat -c %a /data/shelf.toml)" = 600 ]'
           # first user over stdin, through docker exec (no tty)
           printf 'ci-password-123\n' | docker exec -i shelf-ci shelf add-user ci --admin
           # restart keeps the config: a second start must not re-init
