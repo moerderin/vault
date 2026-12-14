@@ -1,14 +1,13 @@
 use std::{
     env, fs,
     io::{self, BufRead, IsTerminal, Read, Write},
-    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 use shelf::{
     auth,
-    config::{allows, hash_token, sha256_hex, Access, Config, Grant, Role, Token, User},
+    config::{allows, check_token_strength, hash_token, sha256_hex, Access, Config, Grant, Role, Token, User},
     http,
     paths,
     util::{b64url, random_bytes},
@@ -16,11 +15,12 @@ use shelf::{
 
 const USAGE: &str = "usage:
   shelf serve --data DIR [--bind ADDR]          (default 127.0.0.1:8787, or SHELF_DATA)
-  shelf add-user NAME [--admin] [--data DIR]    (password: prompt, or one line on stdin)
-  shelf set-password NAME [--data DIR]          (password: prompt, or one line on stdin)
-  shelf grant NAME FOLDER read|readwrite [--data DIR]
-  shelf add-token USER LABEL [--grant FOLDER:read|readwrite]... [--data DIR]
-  shelf hash-token                              (token on stdin, prints sha256)
+  shelf add-user NAME [--admin] [--as ADMIN] [--data DIR]   (password: prompt, or one line on stdin)
+  shelf set-password NAME [--as ADMIN] [--data DIR]         (password: prompt, or one line on stdin)
+  shelf grant NAME FOLDER read|readwrite [--as ADMIN] [--data DIR]
+  shelf add-token USER LABEL [--grant FOLDER:read|readwrite]... [--as ADMIN] [--data DIR]
+  shelf hash-token                              (token on stdin, min 32 chars, prints sha256)
+  Once any admin user exists, user/grant commands need --as <admin>. There is no web admin.
   shelf new-token                               (prints a fresh token and its sha256)";
 
 #[tokio::main]
@@ -47,6 +47,7 @@ struct Opts {
     data: Option<PathBuf>,
     positional: Vec<String>,
     admin: bool,
+    acting: Option<String>,
     grants: Vec<String>,
     bind: Option<String>,
 }
@@ -56,6 +57,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         data: env::var("SHELF_DATA").ok().map(PathBuf::from),
         positional: Vec::new(),
         admin: false,
+        acting: None,
         grants: Vec::new(),
         bind: None,
     };
@@ -67,6 +69,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 i += 1;
             }
             "--admin" => o.admin = true,
+            "--as" => {
+                o.acting = Some(args.get(i + 1).ok_or("--as needs an admin name")?.clone());
+                i += 1;
+            }
             "--bind" => {
                 o.bind = Some(args.get(i + 1).ok_or("--bind needs ADDR")?.clone());
                 i += 1;
@@ -121,6 +127,10 @@ fn with_config(args: &[String], f: fn(&mut Config, &Opts, &Path) -> Result<Strin
             return 1;
         }
     };
+    if let Err(e) = cfg.require_admin(opts.acting.as_deref()) {
+        eprintln!("{e}");
+        return 1;
+    }
     match f(&mut cfg, &opts, &data) {
         Ok(msg) => {
             if let Err(e) = cfg.save(&path) {
@@ -209,7 +219,8 @@ fn cmd_set_password(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, 
     if let Some(u) = cfg.users.iter_mut().find(|u| u.name == name) {
         u.password_hash = Some(hash);
     }
-    // Sessions live in the server process; restart it to end them (ASSUMPTIONS.md).
+    // The running server ends this user's sessions on its own: a session carries a fingerprint
+    // of the password hash it was made under.
     Ok(format!("password set for {name}"))
 }
 
@@ -287,7 +298,7 @@ async fn serve(args: &[String]) -> i32 {
     };
     let addr = listener.local_addr().map(|a| a.to_string()).unwrap_or(bind);
     println!("shelf listening on {addr}, data dir {}", data.display());
-    match axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
+    match http::serve(listener, app).await {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("server error: {e}");
@@ -302,7 +313,12 @@ fn hash_token_cmd() -> i32 {
         eprintln!("cannot read stdin: {e}");
         return 1;
     }
-    println!("{}", hash_token(input.trim()));
+    let token = input.trim();
+    if let Err(e) = check_token_strength(token) {
+        eprintln!("{e}");
+        return 1;
+    }
+    println!("{}", hash_token(token));
     0
 }
 

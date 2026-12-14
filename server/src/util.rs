@@ -4,7 +4,7 @@
 use std::{
     fs,
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -68,21 +68,129 @@ pub fn rfc3339(secs: u64) -> String {
     )
 }
 
-/// Client IP for audit and rate limits. With `trust_proxy`, the first hop of
-/// `X-Forwarded-For` wins; otherwise the socket peer. "unknown" when neither is known.
-pub fn client_ip(trust_proxy: bool, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    if trust_proxy {
-        if let Some(first) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return first.to_string();
+/// One trusted proxy range: an address plus a prefix length (`10.0.0.0/8`, `::1`, `192.0.2.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    pub addr: IpAddr,
+    pub prefix: u8,
+}
+
+/// IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4`) are treated as their IPv4 form.
+pub fn unmap(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+impl Cidr {
+    pub fn parse(text: &str) -> std::result::Result<Cidr, String> {
+        let t = text.trim();
+        let (addr, prefix) = match t.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (t, None),
+        };
+        let addr: IpAddr = addr.parse().map_err(|_| format!("'{t}' is not an IP address or CIDR range"))?;
+        let addr = unmap(addr);
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(p) => p.parse::<u8>().ok().filter(|p| *p <= max).ok_or_else(|| format!("'{t}' has a bad prefix length"))?,
+            None => max,
+        };
+        Ok(Cidr { addr, prefix })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, unmap(ip)) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => {
+                let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(self.prefix)) };
+                u32::from(n) & mask == u32::from(i) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(i)) => {
+                let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(self.prefix)) };
+                u128::from(n) & mask == u128::from(i) & mask
+            }
+            _ => false,
         }
     }
-    peer.map(|p| p.ip().to_string()).unwrap_or_else(|| "unknown".to_string())
+}
+
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+fn is_trusted(trusted: &[Cidr], ip: IpAddr) -> bool {
+    trusted.iter().any(|c| c.contains(ip))
+}
+
+/// True when the TCP peer is one of the configured trusted proxies. No peer, or an empty list,
+/// means not trusted.
+pub fn peer_trusted(trusted: &[Cidr], peer: Option<SocketAddr>) -> bool {
+    peer.is_some_and(|p| is_trusted(trusted, p.ip()))
+}
+
+fn parse_ip(text: &str) -> Option<IpAddr> {
+    let t = text.trim().trim_matches('"');
+    if let Ok(ip) = t.parse::<IpAddr>() {
+        return Some(unmap(ip));
+    }
+    if let Ok(sa) = t.parse::<SocketAddr>() {
+        return Some(unmap(sa.ip()));
+    }
+    // "[::1]" without a port.
+    t.strip_prefix('[').and_then(|r| r.strip_suffix(']')).and_then(|r| r.parse::<IpAddr>().ok()).map(unmap)
+}
+
+/// Client IP for audit and rate limits.
+///
+/// Forwarded headers count only when the TCP peer is in `trusted` (default: empty list, trust
+/// nothing). Then `CF-Connecting-IP` wins; otherwise `X-Forwarded-For` is read from the right:
+/// each trusted proxy appends the address it saw, so the right-most entry that is not itself a
+/// trusted proxy is the client, and anything further left is client-controlled and ignored.
+/// Unparseable header values fall back to the peer address. "unknown" when there is no peer.
+pub fn client_ip(trusted: &[Cidr], headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    let Some(peer) = peer else { return "unknown".to_string() };
+    let peer_ip = unmap(peer.ip());
+    if is_trusted(trusted, peer_ip) {
+        if let Some(ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_ip)
+        {
+            return ip.to_string();
+        }
+        for value in headers.get_all("x-forwarded-for").iter().rev() {
+            let Ok(text) = value.to_str() else { continue };
+            for hop in text.rsplit(',') {
+                match parse_ip(hop) {
+                    Some(ip) if is_trusted(trusted, ip) => continue,
+                    Some(ip) => return ip.to_string(),
+                    None => return peer_ip.to_string(),
+                }
+            }
+        }
+    }
+    peer_ip.to_string()
+}
+
+/// Rate-limit bucket for an IP string: IPv6 addresses share a bucket per /64 (a host owns
+/// the whole range), IPv4 addresses are their own bucket.
+pub fn ip_bucket(ip: &str) -> String {
+    match ip.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => {
+            let seg = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", seg[0], seg[1], seg[2], seg[3])
+        }
+        _ => ip.chars().take(64).collect(),
+    }
+}
+
+/// Make attacker-controlled text safe for a log line: control characters removed, at most
+/// `max` characters.
+pub fn clean_field(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
 /// Value of one cookie from the `Cookie` header.
@@ -117,15 +225,65 @@ mod tests {
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
     }
 
-    #[test]
-    fn forwarded_for_is_only_trusted_when_configured() {
+    fn cidrs(list: &[&str]) -> Vec<Cidr> {
+        list.iter().map(|c| Cidr::parse(c).unwrap()).collect()
+    }
+
+    fn hdr(pairs: &[(&'static str, &str)]) -> HeaderMap {
         use axum::http::HeaderValue;
         let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7, 10.0.0.1"));
-        let peer: SocketAddr = "192.0.2.1:5555".parse().unwrap();
-        assert_eq!(client_ip(true, &h, Some(peer)), "203.0.113.7");
-        assert_eq!(client_ip(false, &h, Some(peer)), "192.0.2.1");
-        assert_eq!(client_ip(false, &HeaderMap::new(), None), "unknown");
+        for (k, v) in pairs {
+            h.append(*k, HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn forwarded_headers_count_only_from_a_trusted_peer() {
+        let h = hdr(&[("x-forwarded-for", "203.0.113.7")]);
+        let proxy: SocketAddr = "10.0.0.1:5555".parse().unwrap();
+        let other: SocketAddr = "192.0.2.1:5555".parse().unwrap();
+        // Default: trust nothing.
+        assert_eq!(client_ip(&[], &h, Some(proxy)), "10.0.0.1");
+        let t = cidrs(&["10.0.0.0/8"]);
+        assert_eq!(client_ip(&t, &h, Some(proxy)), "203.0.113.7");
+        // Spoofed header from an untrusted peer is ignored.
+        assert_eq!(client_ip(&t, &h, Some(other)), "192.0.2.1");
+        assert_eq!(client_ip(&t, &HeaderMap::new(), None), "unknown");
+    }
+
+    #[test]
+    fn cf_connecting_ip_wins_and_xff_is_read_from_the_right() {
+        let t = cidrs(&["10.0.0.1/32"]);
+        let proxy: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        let h = hdr(&[("cf-connecting-ip", "198.51.100.9"), ("x-forwarded-for", "1.1.1.1")]);
+        assert_eq!(client_ip(&t, &h, Some(proxy)), "198.51.100.9");
+        // A client-forged first hop is ignored; the hop the proxy appended wins.
+        let h = hdr(&[("x-forwarded-for", "6.6.6.6, 203.0.113.7")]);
+        assert_eq!(client_ip(&t, &h, Some(proxy)), "203.0.113.7");
+        // Trusted hops on the right are skipped.
+        let h = hdr(&[("x-forwarded-for", "203.0.113.7, 10.0.0.1")]);
+        assert_eq!(client_ip(&t, &h, Some(proxy)), "203.0.113.7");
+        // Garbage falls back to the peer.
+        let h = hdr(&[("x-forwarded-for", "not-an-ip")]);
+        assert_eq!(client_ip(&t, &h, Some(proxy)), "10.0.0.1");
+    }
+
+    #[test]
+    fn ipv6_peers_ranges_and_buckets() {
+        let t = cidrs(&["fd00::/8", "::1"]);
+        let proxy: SocketAddr = "[fd00::5]:1".parse().unwrap();
+        let h = hdr(&[("x-forwarded-for", "2001:db8::1234")]);
+        assert_eq!(client_ip(&t, &h, Some(proxy)), "2001:db8::1234");
+        let lo: SocketAddr = "[::1]:1".parse().unwrap();
+        assert_eq!(client_ip(&t, &h, Some(lo)), "2001:db8::1234");
+        let mapped: SocketAddr = "[::ffff:10.0.0.1]:1".parse().unwrap();
+        assert_eq!(client_ip(&cidrs(&["10.0.0.0/8"]), &h, Some(mapped)), "2001:db8::1234");
+        assert_eq!(ip_bucket("2001:db8:1:2:aaaa::1"), ip_bucket("2001:db8:1:2:bbbb::9"));
+        assert_ne!(ip_bucket("2001:db8:1:3::1"), ip_bucket("2001:db8:1:2::1"));
+        assert_eq!(ip_bucket("10.1.2.3"), "10.1.2.3");
+        assert!(Cidr::parse("10.0.0.0/33").is_err());
+        assert!(Cidr::parse("nope").is_err());
     }
 
     #[test]

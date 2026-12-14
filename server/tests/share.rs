@@ -139,7 +139,10 @@ async fn read_only_principals_cannot_create_links_and_bounds_are_checked() {
     assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = api(&app, ALICE, "share_create", r#"{"path":"projects/a.md","expires_in_days":0}"#).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, _) = api(&app, ALICE, "share_create", r#"{"path":"projects/a.md","expires_in_days":91}"#).await;
+    // The old 90-day maximum is gone.
+    let (s, _) = api(&app, ALICE, "share_create", r#"{"path":"projects/a.md","expires_in_days":3650}"#).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = api(&app, ALICE, "share_create", r#"{"path":"projects/a.md","expires_in_days":5,"never":true}"#).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, v) = api(&app, ALICE, "share_create", r#"{"path":"projects/a.md","expires_in_days":90}"#).await;
     assert_eq!(s, StatusCode::OK);
@@ -245,4 +248,45 @@ async fn odd_multibyte_wikilink_targets_do_not_panic() {
     assert_eq!(r.status, StatusCode::OK);
     let (s, _) = api(&app, ALICE, "read", r#"{"path":"projects/odd.md"}"#).await;
     assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn never_expiring_link_survives_a_ten_year_clock_jump_and_can_still_be_revoked() {
+    let dir = web_setup("share_never");
+    let app = shelf::http::app(&dir).unwrap();
+    let (s, v) = api(&app, ALICE, "share_create", r#"{"path":"projects/a.md","never":true}"#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["expires_at"].is_null() && v["never_expires"] == true, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let url = v["url"].as_str().unwrap().to_string();
+    let secret = url.split("?share=").nth(1).unwrap();
+
+    // Simulated clock: ask the lookup what it says ten years from now.
+    let shares = shelf::share::load(&dir).unwrap();
+    let now = shelf::util::now_secs();
+    let ten_years = now + 10 * 365 * 86_400;
+    assert!(shelf::share::find_active(&shares, secret, ten_years).is_some(), "never-expiring link must stay valid");
+    // A default link does not.
+    let (_, dv) = api(&app, ALICE, "share_create", r#"{"path":"projects/a.md"}"#).await;
+    let dsecret = dv["url"].as_str().unwrap().split("?share=").nth(1).unwrap().to_string();
+    let shares = shelf::share::load(&dir).unwrap();
+    assert!(shelf::share::find_active(&shares, &dsecret, ten_years).is_none());
+    assert!(shelf::share::find_active(&shares, &dsecret, now + 13 * 86_400).is_some());
+    assert!(shelf::share::find_active(&shares, &dsecret, now + 15 * 86_400).is_none(), "default is 14 days");
+
+    assert_eq!(send(&app, "GET", &url, &[], "").await.status, StatusCode::OK);
+    let (_, list) = api(&app, ALICE, "share_list", "{}").await;
+    assert_eq!(list["shares"][0]["state"], "active");
+    assert!(list["shares"][0]["expires_at"].is_null());
+
+    // Audit says so.
+    let log = std::fs::read_to_string(dir.join("audit.log")).unwrap();
+    assert!(log.contains("never expires"), "{log}");
+
+    // Revocation still works at once.
+    let (s, _) = api(&app, ALICE, "share_revoke", &format!(r#"{{"id":"{id}"}}"#)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(send(&app, "GET", &url, &[], "").await.status, StatusCode::NOT_FOUND);
+    let shares = shelf::share::load(&dir).unwrap();
+    assert!(shelf::share::find_active(&shares, secret, now + 1).is_none());
 }

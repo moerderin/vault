@@ -12,12 +12,19 @@ pub const ALICE: &str = "alice-test-token-rw";
 pub const BOB: &str = "bob-test-token-ro";
 pub const CAROL: &str = "carol-test-token-none";
 
-/// Fresh data dir under `server/testdata/<name>` with three tokens:
+/// Root for throwaway data dirs: `$TMPDIR/shelf-tests` (default: the system temp dir), never the
+/// source tree.
+pub fn test_root() -> PathBuf {
+    let base = std::env::temp_dir();
+    base.join("shelf-tests")
+}
+
+/// Fresh data dir under `<test_root>/<name>` with three tokens:
 /// - alice (readwrite on `projects/`)
 /// - bob (read on `shared/`)
 /// - carol (no grants)
 pub fn setup(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata").join(name);
+    let dir = test_root().join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes")).unwrap();
     let cfg = format!(
@@ -93,15 +100,15 @@ pub const PW: &str = "correct-horse-battery";
 pub const CSRF: &str = "test-csrf-token-0123456789";
 
 /// Data dir with users alice (projects rw), bob (shared read), carol (no grants), all with
-/// password `PW`, `trust_proxy = true` (so tests can pick client IPs with X-Forwarded-For),
+/// password `PW`, `trust_proxy = ["127.0.0.1"]` (so tests can pick client IPs with X-Forwarded-For),
 /// and the Phase 1 tokens for alice and bob.
 pub fn web_setup(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata").join(name);
+    let dir = test_root().join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes")).unwrap();
     let h = shelf::auth::hash_password(PW).unwrap();
     let cfg = format!(
-        r#"trust_proxy = true
+        r#"trust_proxy = ["127.0.0.1"]
 
 [[users]]
 name = "alice"
@@ -163,15 +170,24 @@ impl Resp {
     }
 }
 
-/// Send one request. `headers` may include Cookie, Authorization, etc.
+/// Send one request from the TCP peer 127.0.0.1 (the trusted proxy in `web_setup`).
+/// `headers` may include Cookie, Authorization, etc.
 pub async fn send(app: &Router, method: &str, uri: &str, headers: &[(&str, String)], body: &str) -> Resp {
+    send_from(app, "127.0.0.1:40000", method, uri, headers, body).await
+}
+
+/// Like `send`, with an explicit TCP peer address.
+pub async fn send_from(app: &Router, peer: &str, method: &str, uri: &str, headers: &[(&str, String)], body: &str) -> Resp {
     let mut req = Request::builder().method(method).uri(uri);
     for (k, v) in headers {
         req = req.header(*k, v.as_str());
     }
+    let mut req = req.body(Body::from(body.to_string())).unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
     let resp = app
         .clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .oneshot(req)
         .await
         .unwrap();
     let status = resp.status();

@@ -1,13 +1,14 @@
 use std::fmt;
 
 /// Typed error kinds. `code()` is the wire value; `status()` the HTTP status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Unauthorized,
     Forbidden,
     NotFound,
     Conflict,
     BadRequest,
+    TooLarge,
     Internal,
 }
 
@@ -36,6 +37,9 @@ impl ShelfError {
     pub fn bad_request(m: impl Into<String>) -> Self {
         Self::new(Kind::BadRequest, m)
     }
+    pub fn too_large(m: impl Into<String>) -> Self {
+        Self::new(Kind::TooLarge, m)
+    }
     pub fn internal(m: impl Into<String>) -> Self {
         Self::new(Kind::Internal, m)
     }
@@ -47,6 +51,7 @@ impl ShelfError {
             Kind::NotFound => "not_found",
             Kind::Conflict => "conflict",
             Kind::BadRequest => "bad_request",
+            Kind::TooLarge => "too_large",
             Kind::Internal => "internal",
         }
     }
@@ -58,6 +63,7 @@ impl ShelfError {
             Kind::NotFound => 404,
             Kind::Conflict => 409,
             Kind::BadRequest => 400,
+            Kind::TooLarge => 413,
             Kind::Internal => 500,
         }
     }
@@ -73,7 +79,10 @@ impl std::error::Error for ShelfError {}
 
 impl From<std::io::Error> for ShelfError {
     fn from(e: std::io::Error) -> Self {
-        Self::internal(format!("io error: {e}"))
+        // The detail (which may name absolute paths) stays in the server log; clients get a
+        // generic message (security review finding 9).
+        eprintln!("shelf: io error: {e}");
+        Self::internal("storage error")
     }
 }
 

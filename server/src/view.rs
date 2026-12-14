@@ -28,7 +28,7 @@ use crate::{
     http::{AppState, Peer},
     paths, render,
     share::{self, ShareRecord},
-    store::{IndexEntry, ListResult, ReadResult, SearchResult},
+    store::{ListResult, ReadResult, SearchResult},
     util::{self, now_secs},
 };
 
@@ -73,15 +73,20 @@ pub fn esc(s: &str) -> String {
 }
 
 fn shell(title: &str, nav: &str, body: &str) -> String {
+    shell_with_head(title, "", nav, body)
+}
+
+fn shell_with_head(title: &str, head_extra: &str, nav: &str, body: &str) -> String {
     format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
 <meta name=\"robots\" content=\"noindex\">\
 <title>{title} - Shelf</title>\
-<link rel=\"stylesheet\" href=\"/static/shelf.css\"></head>\
+<link rel=\"stylesheet\" href=\"/static/shelf.css\">{head_extra}</head>\
 <body><header class=\"top\"><a class=\"brand\" href=\"/view/\">Shelf</a>{nav}</header>\
 <main>{body}</main></body></html>\n",
         title = esc(title),
+        head_extra = head_extra,
     )
 }
 
@@ -139,11 +144,15 @@ impl Access {
 fn identify(state: &AppState, headers: &HeaderMap, share_param: Option<&str>, ip: &str, path: &str) -> std::result::Result<Access, Denied> {
     if let Some(secret) = share_param.filter(|s| !s.is_empty()) {
         let shares = share::load(&state.data_dir).unwrap_or_default();
+        // Checked against the creator's CURRENT grants on every use (never cached), so a link
+        // dies the moment its creator, its creating token, or the creator's read access to
+        // the target goes away, expiry or not.
+        let cfg = state.config();
         let found = share::find_active(&shares, secret, now_secs())
-            .filter(|rec| state.config().user(&rec.created_by).is_some());
+            .and_then(|rec| share::principal(&rec, &cfg).map(|token| (rec, token)));
         return match found {
-            Some(rec) => Ok(Access::Share {
-                token: share::principal(&rec),
+            Some((rec, token)) => Ok(Access::Share {
+                token,
                 secret: secret.to_string(),
                 rec,
             }),
@@ -275,12 +284,15 @@ fn render_path(state: &AppState, headers: &HeaderMap, ip: &str, raw_path: &str, 
 }
 
 /// CSRF token for the page's logout form, plus a Set-Cookie when the browser has none yet.
-fn csrf_for(headers: &HeaderMap) -> (String, Option<String>) {
+fn csrf_for(headers: &HeaderMap, secure: bool) -> (String, Option<String>) {
     match util::cookie_value(headers, CSRF_COOKIE).filter(|v| !v.is_empty()) {
         Some(t) => (t, None),
         None => {
             let t = util::b64url(&util::random_bytes::<24>());
-            let c = format!("{CSRF_COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400");
+            let c = format!(
+                "{CSRF_COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
+                if secure { "; Secure" } else { "" }
+            );
             (t, Some(c))
         }
     }
@@ -300,8 +312,12 @@ fn nav_for(access: &Access, csrf: &str) -> String {
 }
 
 fn page_response(headers: &HeaderMap, access: &Access, title: &str, body: &str) -> Response {
-    let (csrf, set_cookie) = csrf_for(headers);
-    let html = shell(title, &nav_for(access, &csrf), body);
+    page_response_with_head(headers, access, title, "", body)
+}
+
+fn page_response_with_head(headers: &HeaderMap, access: &Access, title: &str, head_extra: &str, body: &str) -> Response {
+    let (csrf, set_cookie) = csrf_for(headers, util::is_https(headers));
+    let html = shell_with_head(title, head_extra, &nav_for(access, &csrf), body);
     let mut extra = Vec::new();
     if let Some(c) = set_cookie {
         extra.push(("set-cookie", c));
@@ -355,12 +371,12 @@ fn folder_page(headers: &HeaderMap, access: &Access, list: &ListResult) -> Respo
 fn note_page(state: &AppState, headers: &HeaderMap, access: &Access, r: &ReadResult) -> Response {
     let suffix = access.link_suffix();
     let token = access.token();
-    let index: Vec<IndexEntry> = match state.store.visible_index(token) {
+    let index = match state.store.visible_index(token) {
         Ok(i) => i,
         Err(_) => return respond(StatusCode::INTERNAL_SERVER_ERROR, text_page("Error", "cannot load links"), &[]),
     };
     let resolver = |target: &str| {
-        let c = crate::store::resolve_in(&index, target);
+        let c = index.resolve(target);
         if c.len() == 1 {
             render::WikiTarget::Found(c[0].clone())
         } else {
@@ -402,9 +418,22 @@ fn note_page(state: &AppState, headers: &HeaderMap, access: &Access, r: &ReadRes
         .cloned()
         .unwrap_or_else(|| r.path.rsplit('/').next().unwrap_or(&r.path).trim_end_matches(".md").to_string());
     let raw_href = format!("/view/{}?raw=1{}", render::encode_path(&r.path), suffix.replacen('?', "&", 1));
+    // Absolute when the request names its host, so an agent that is pasted this page can reuse it.
+    let agent_url = match headers.get(header::HOST).and_then(|h| h.to_str().ok()).filter(|h| {
+        !h.is_empty() && h.len() <= 255 && h.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+    }) {
+        Some(host) => format!("{}://{host}{raw_href}", if util::is_https(headers) { "https" } else { "http" }),
+        None => raw_href.clone(),
+    };
+    let head_extra = format!(
+        "<link rel=\"alternate\" type=\"text/markdown\" href=\"{}\">",
+        esc(&agent_url)
+    );
     let body = format!(
         "{crumbs}<article class=\"note\"><div class=\"note-head\"><h1>{title}</h1>\
-<a class=\"raw\" href=\"{raw}\">raw</a></div>{fm}<div class=\"md\">{body_html}</div></article>{backlinks}",
+<a class=\"raw\" href=\"{raw}\">raw</a></div>{fm}<div class=\"md\">{body_html}</div></article>\
+<p class=\"agent-hint muted\">Agents: raw markdown at {agent}</p>{backlinks}",
+        agent = esc(&agent_url),
         crumbs = breadcrumbs(
             r.path.rsplit_once('/').map(|(d, _)| d).unwrap_or(""),
             &suffix
@@ -412,7 +441,7 @@ fn note_page(state: &AppState, headers: &HeaderMap, access: &Access, r: &ReadRes
         title = esc(&title),
         raw = esc(&raw_href),
     );
-    page_response(headers, access, &title, &body)
+    page_response_with_head(headers, access, &title, &head_extra, &body)
 }
 
 /// `GET /search?q=`: session users only. Share links have no search.
@@ -486,6 +515,7 @@ h2{font-size:1.15rem}
 .crumbs a{color:var(--muted)}
 .note-head{display:flex;justify-content:space-between;align-items:baseline;gap:1rem}
 .raw{font-size:.85rem}
+.agent-hint{font-size:.8rem;word-break:break-all}
 .muted{color:var(--muted)}
 .error{color:var(--err)}
 .listing{list-style:none;padding:0}

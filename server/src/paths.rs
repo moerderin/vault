@@ -29,6 +29,9 @@ pub fn normalize(input: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Longest note file name (with `.md`) in bytes; leaves room for our temp and trash suffixes.
+pub const MAX_BASENAME_BYTES: usize = 200;
+
 /// Normalize a note path. A missing `.md` extension is added (forgiving args).
 pub fn note_path(input: &str) -> Result<String> {
     let mut p = normalize(input)?;
@@ -37,6 +40,12 @@ pub fn note_path(input: &str) -> Result<String> {
     }
     if !p.ends_with(".md") {
         p.push_str(".md");
+    }
+    let base = p.rsplit('/').next().unwrap_or("");
+    if base.len() > MAX_BASENAME_BYTES {
+        return Err(ShelfError::bad_request(format!(
+            "note file names are limited to {MAX_BASENAME_BYTES} bytes"
+        )));
     }
     Ok(p)
 }

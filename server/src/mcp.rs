@@ -61,7 +61,12 @@ fn process(ctx: &Ctx<'_>, msg: &Value) -> Option<Value> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_defs() })),
         "tools/call" => tools_call(ctx, &params),
-        m if m.starts_with("notifications/") => return None,
+        m if m.starts_with("notifications/") => {
+            if id.is_none() {
+                return None;
+            }
+            Err((-32600, "notifications must not carry an id".to_string()))
+        }
         other => Err((-32601, format!("method not found: {other}"))),
     };
     // A message without an id is a notification: it gets no reply.
@@ -208,10 +213,11 @@ pub fn tool_defs() -> Value {
         ),
         tool(
             "share_create",
-            "Create a read-only share link for one note (path ending in .md) or one folder you fully cover. Returns a relative url (/view/<path>?share=...) once; the secret is not shown again. Lifetime 1 to 90 days (default 14). Needs a readwrite grant; read-only tokens are refused.",
+            "Create a read-only share link for one note (path ending in .md) or one folder you fully cover. Returns a relative url (/view/<path>?share=...) once; the secret is not shown again. Lifetime: expires_in_days (1 or more, default 14) or never=true for no expiry; revoke with share_revoke at any time. Needs a readwrite grant; read-only tokens are refused.",
             json!({
                 "path": prop("Note path (.md) or folder path to share."),
-                "expires_in_days": { "type": "integer", "description": "1 to 90. Default 14." }
+                "expires_in_days": { "type": "integer", "description": "1 or more days (no maximum). Default 14 when you say nothing." },
+                "never": { "type": "boolean", "description": "true makes a link with NO expiry (it stays valid until revoked). Do not combine with expires_in_days." }
             }),
             &["path"]
         ),

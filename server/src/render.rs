@@ -46,7 +46,8 @@ fn safe_dest(dest: &str, allow_web: bool) -> String {
     let has_scheme = d.split(['/', '?', '#']).next().is_some_and(|head| head.contains(':'));
     if !has_scheme {
         // Relative reference: no scheme, no backslashes, no control characters.
-        if d.chars().any(|c| c.is_control() || c == '\\') {
+        // A leading `//` is a protocol-relative URL (another host), not a relative path.
+        if d.starts_with("//") || d.chars().any(|c| c.is_control() || c == '\\') {
             return "#".to_string();
         }
         return d.to_string();
@@ -211,6 +212,13 @@ mod tests {
         assert!(!out.contains("javascript:"), "{out}");
         assert!(out.contains("href=\"#\""), "{out}");
         assert!(out.contains("https://example.org/a"), "{out}");
+    }
+
+    #[test]
+    fn protocol_relative_destinations_are_neutralized() {
+        let out = markdown("[x](//evil.example/a) ![i](//evil.example/x.png) [ok](/local/a.md)", &no_wiki, "");
+        assert!(!out.contains("evil.example"), "{out}");
+        assert!(out.contains("/local/a.md"), "{out}");
     }
 
     #[test]

@@ -22,5 +22,6 @@ serde_urlencoded = "0.7"
 argon2 = "0.5"
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 
-[dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server"] }

@@ -38,8 +38,10 @@ pub struct Args {
     #[serde(alias = "destination", alias = "target")]
     pub to: Option<String>,
     pub overwrite: Option<bool>,
-    /// Share links: lifetime in days (default 14, max 90).
+    /// Share links: lifetime in days (1 or more, default 14).
     pub expires_in_days: Option<u64>,
+    /// Share links: `true` creates a link that never expires (do not combine with `expires_in_days`).
+    pub never: Option<bool>,
     /// Share links: id of the link to revoke.
     pub id: Option<String>,
     /// `share` only: create (default), revoke or list.
@@ -140,7 +142,7 @@ fn share_op(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Value> {
     match action {
         "create" => {
             let path = need_path(a)?;
-            share::create(store, token, path, a.expires_in_days)
+            share::create(store, token, path, a.expires_in_days, a.never.unwrap_or(false))
         }
         "revoke" => {
             let id = a.id.as_deref().ok_or_else(|| ShelfError::bad_request("id is required"))?;
@@ -195,6 +197,9 @@ pub fn audit(
     };
     let path = match (&a.path, &a.to) {
         (Some(from), Some(to)) if op == "move" => format!("{from} -> {to}"),
+        (Some(p), _) if a.never == Some(true) && matches!(op, "share" | "share_create") => {
+            format!("{p} [never expires]")
+        }
         (Some(p), _) => p.clone(),
         _ => a.id.clone().unwrap_or_default(),
     };

@@ -121,7 +121,7 @@ fn non_utf8_note_gives_typed_error_everywhere() {
 }
 
 #[test]
-fn broken_config_reload_keeps_last_good_config() {
+fn broken_or_missing_config_denies_everything_and_recovers() {
     let dir = setup("hard_config_reload");
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -141,12 +141,18 @@ fn broken_config_reload_keeps_last_good_config() {
         };
         assert_eq!(call(app.clone()).await, StatusCode::OK);
 
-        // Broken TOML: the server keeps running with the last good config.
-        fs::write(dir.join("shelf.toml"), "this is = = not toml [[").unwrap();
-        assert_eq!(call(app.clone()).await, StatusCode::OK);
+        let good = fs::read_to_string(dir.join("shelf.toml")).unwrap();
 
-        // Config file removed: also keeps the last good config.
+        // Broken TOML: fail closed (security review finding 1), never the last good config.
+        fs::write(dir.join("shelf.toml"), "this is = = not toml [[").unwrap();
+        assert_eq!(call(app.clone()).await, StatusCode::UNAUTHORIZED);
+
+        // Config file removed: deny-all too.
         fs::remove_file(dir.join("shelf.toml")).unwrap();
+        assert_eq!(call(app.clone()).await, StatusCode::UNAUTHORIZED);
+
+        // Recovery: a valid file works again.
+        fs::write(dir.join("shelf.toml"), &good).unwrap();
         assert_eq!(call(app.clone()).await, StatusCode::OK);
 
         // A valid config without alice revokes her token at once.

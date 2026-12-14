@@ -164,7 +164,7 @@ async fn form_post_without_matching_csrf_is_forbidden() {
 }
 
 #[tokio::test]
-async fn login_rate_limit_per_user_blocks_even_the_right_password() {
+async fn login_per_user_delay_refuses_even_the_right_password_for_a_while() {
     let dir = web_setup("auth_rate_user");
     let app = shelf::http::app(&dir).unwrap();
     for _ in 0..5 {
@@ -174,8 +174,8 @@ async fn login_rate_limit_per_user_blocks_even_the_right_password() {
     }
     let body = format!("username=alice&password={PW}&csrf={CSRF}");
     let r = send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.1.0.2".into())]), &body).await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "user limit must apply from any IP");
-    assert_eq!(r.header("retry-after"), "900");
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the delay must apply from any IP");
+    assert_eq!(r.header("retry-after"), "1", "first delay is 1 s, not a 15 minute lock");
 
     // Other users are not affected.
     let other = format!("username=bob&password={PW}&csrf={CSRF}");
@@ -275,7 +275,7 @@ fn run_shelf(args: &[&str], stdin: &str) -> (bool, String, String) {
 
 #[tokio::test]
 async fn cli_add_user_and_token_store_hashes_and_refuse_widening() {
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata").join("cli_users");
+    let dir = common::test_root().join("cli_users");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let d = dir.to_str().unwrap();

@@ -1,20 +1,37 @@
-//! Human login: argon2id password hashes, server-side sessions, CSRF, and login rate limits.
+//! Human login: argon2id password hashes, server-side sessions, CSRF, and login throttling.
 //!
 //! - `POST /login` accepts a form (`username`, `password`, `csrf`, optional `next`) or JSON
 //!   (`username`, `password`). Form posts need the CSRF cookie and matching `csrf` field.
 //!   JSON posts are not form-submittable cross-site without a CORS preflight, so they skip CSRF.
+//!   The body is capped at 8 KiB.
 //! - Every successful login gets a new random session id (no fixation): any session cookie the
 //!   request carried is dropped first. Only sha256(id) is stored.
-//! - Session cookie: `shelf_session`, HttpOnly, SameSite=Lax, Max-Age 14 days, Secure when
-//!   `X-Forwarded-Proto: https`.
-//! - Rate limits (in memory, sliding 15 min): 5 failed attempts per user name and 20 per client
-//!   IP. A blocked attempt gets 429 and is not checked against the password.
+//! - Session cookie: `shelf_session`, HttpOnly, SameSite=Lax, Secure when https. A session ends
+//!   after 8 h without use or 14 days after login (both configurable), when the user's password
+//!   hash changes, when the user is removed, and at logout (deleted server-side).
+//! - Throttling (X2a/PH1), in memory: an attempt slot is RESERVED under one lock before any
+//!   password work, so a parallel burst cannot exceed a limit. Per client IP (an IPv6 /64 counts
+//!   as one): 20 attempts per minute. Per account name (known or not, so names are not
+//!   revealed): the first 5 failures in 15 minutes are free, after that every failure sets a
+//!   delay of 1 s, doubling to 15 min. During a delay even the right password is refused (429
+//!   with Retry-After), but nothing is ever blocked for good. At most 4 password hashes run at
+//!   once; more get 429 at once, without work.
+//! - Unknown user, user without a password, and wrong password all run one argon2 verify and
+//!   give the same response.
+//! - Argon2id is pinned to m=19456 KiB, t=2, p=1. Parameters live inside each PHC hash, so
+//!   older or stronger hashes still verify, and a weaker hash is rehashed on the next login.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Argon2,
+    Algorithm, Argon2, Params, Version,
 };
 use axum::{
     body::Bytes,
@@ -28,36 +45,76 @@ use serde_json::json;
 
 use crate::{
     audit,
-    config::{ct_eq, sha256_hex},
+    config::{ct_eq, sha256_hex, Config},
     error::{Result, ShelfError},
-    http::{AppState, Peer, Session},
-    util::{b64url, cookie_value, is_https, now_secs, random_bytes, rfc3339},
+    http::{AppState, Peer, Session, MAP_CAP},
+    util::{b64url, cookie_value, ip_bucket, is_https, now_secs, random_bytes, rfc3339},
     view,
 };
 
 pub const SESSION_COOKIE: &str = "shelf_session";
 pub const CSRF_COOKIE: &str = "shelf_csrf";
 pub const SESSION_TTL: u64 = 14 * 86_400;
-pub const WINDOW: u64 = 900;
-pub const USER_MAX_FAILURES: usize = 5;
-pub const IP_MAX_FAILURES: usize = 20;
 pub const MIN_PASSWORD_LEN: usize = 8;
+/// Failures in the window that are free; the next one starts the delay.
+pub const USER_FREE_FAILURES: usize = 5;
+pub const FAILURE_WINDOW_MS: u64 = 15 * 60_000;
+pub const MAX_DELAY_MS: u64 = 15 * 60_000;
+pub const IP_MAX_ATTEMPTS: usize = 20;
+pub const IP_WINDOW_MS: u64 = 60_000;
+/// Password hashes running at the same time.
+pub const MAX_CONCURRENT_VERIFIES: usize = 4;
+/// Longest user name that is tracked or compared.
+pub const MAX_NAME_LEN: usize = 64;
+/// Login body cap (bytes).
+pub const LOGIN_BODY_LIMIT: usize = 8 * 1024;
 
-/// Argon2id hash (default parameters) with a fresh 16-byte salt, as a PHC string.
+pub const ARGON2_M_KIB: u32 = 19_456;
+pub const ARGON2_T: u32 = 2;
+pub const ARGON2_P: u32 = 1;
+
+fn argon2() -> Argon2<'static> {
+    let params = Params::new(ARGON2_M_KIB, ARGON2_T, ARGON2_P, None).expect("fixed argon2 parameters are valid");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+}
+
+/// Argon2id hash (m=19456 KiB, t=2, p=1) with a fresh 16-byte salt, as a PHC string. The
+/// parameters are part of the string.
 pub fn hash_password(password: &str) -> Result<String> {
     let salt = SaltString::encode_b64(&random_bytes::<16>())
         .map_err(|e| ShelfError::internal(format!("salt: {e}")))?;
-    Argon2::default()
+    argon2()
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
         .map_err(|e| ShelfError::internal(format!("hash: {e}")))
 }
 
+/// Verify against a PHC string. The parameters come from the hash itself, so hashes made with
+/// other parameters (older, stronger, or pasted from another tool) verify.
 pub fn verify_password(hash: &str, password: &str) -> bool {
     match PasswordHash::new(hash) {
         Ok(parsed) => Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok(),
         Err(_) => false,
     }
+}
+
+/// True when `hash` is weaker than the pinned parameters (or not argon2id) and should be
+/// replaced after a successful login. Stronger hashes are left alone.
+pub fn needs_rehash(hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(hash) else { return false };
+    if parsed.algorithm.as_str() != "argon2id" {
+        return true;
+    }
+    match Params::try_from(&parsed) {
+        Ok(p) => p.m_cost() < ARGON2_M_KIB || p.t_cost() < ARGON2_T || p.p_cost() < ARGON2_P,
+        Err(_) => true,
+    }
+}
+
+/// Fingerprint of a user's stored hash. Sessions carry it, so changing the password (or
+/// removing the user) ends the user's sessions.
+pub fn pw_fingerprint(hash: Option<&str>) -> String {
+    sha256_hex(hash.unwrap_or("").as_bytes())
 }
 
 #[derive(Deserialize, Default)]
@@ -110,9 +167,9 @@ fn csrf_cookie(token: &str, secure: bool) -> String {
     )
 }
 
-fn session_cookie(id: &str, secure: bool) -> String {
+fn session_cookie(id: &str, secure: bool, max_age: u64) -> String {
     format!(
-        "{SESSION_COOKIE}={id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL}{}",
+        "{SESSION_COOKIE}={id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{}",
         if secure { "; Secure" } else { "" }
     )
 }
@@ -124,56 +181,300 @@ fn clear_session_cookie(secure: bool) -> String {
     )
 }
 
-/// The user name behind the request's session cookie, if the session is live and the user
-/// still exists in the config.
+/// How often a session's `last_seen` is written back (and persisted), at most.
+const TOUCH_SECS: u64 = 300;
+
+/// The user name behind the request's session cookie, if the session is live (inside both the
+/// idle and the absolute limit), the user still exists, and the user's password hash is the
+/// one the session was made under.
 pub fn session_user(state: &AppState, headers: &HeaderMap) -> Option<String> {
     let id = cookie_value(headers, SESSION_COOKIE)?;
     let key = sha256_hex(id.as_bytes());
+    let cfg = state.config();
     let now = now_secs();
     let mut map = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
-    let (expired, user) = match map.get(&key) {
-        Some(s) => (now >= s.expires_at, s.user.clone()),
-        None => return None,
-    };
-    if expired {
+    let Some(s) = map.get(&key).cloned() else { return None };
+    let idle_gone = now.saturating_sub(s.last_seen) >= cfg.session_idle_secs;
+    let user = cfg.user(&s.user);
+    let fp_ok = user.is_some_and(|u| s.pw_fp == pw_fingerprint(u.password_hash.as_deref()));
+    if now >= s.expires_at || idle_gone || !fp_ok {
         map.remove(&key);
+        save_sessions(&state.data_dir, &map);
         return None;
     }
-    drop(map);
-    state.config().user(&user).map(|u| u.name.clone())
+    let touch = TOUCH_SECS.min((cfg.session_idle_secs / 4).max(1));
+    if now.saturating_sub(s.last_seen) >= touch {
+        if let Some(live) = map.get_mut(&key) {
+            live.last_seen = now;
+        }
+        save_sessions(&state.data_dir, &map);
+    }
+    user.map(|u| u.name.clone())
 }
 
-fn limited(state: &AppState, key: &str, max: usize) -> bool {
+/// Throttling state (see the module comment). One lock guards both maps, so reserving a slot
+/// is a check and an update in one step.
+#[derive(Default)]
+pub struct LoginGuard {
+    /// Attempt times (ms) per IP bucket, inside the last `IP_WINDOW_MS`.
+    ip: HashMap<String, Vec<u64>>,
+    accounts: HashMap<String, Acct>,
+}
+
+#[derive(Default, Clone)]
+struct Acct {
+    /// Failure times (ms) inside the last `FAILURE_WINDOW_MS`.
+    fails: Vec<u64>,
+    /// Attempts reserved and not yet finished.
+    inflight: u32,
+    /// No attempt may start before this time (ms).
+    next_allowed_ms: u64,
+    last_ms: u64,
+}
+
+/// Why an attempt was refused before any password work.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reject {
+    /// The client IP used up its attempts for this minute.
+    Ip { retry_secs: u64 },
+    /// The account is in a delay (or the allowed in-flight attempts are used up).
+    Delayed { retry_secs: u64 },
+    /// All password-hash workers are busy.
+    Busy,
+}
+
+impl Reject {
+    pub fn retry_secs(&self) -> u64 {
+        match self {
+            Reject::Ip { retry_secs } | Reject::Delayed { retry_secs } => (*retry_secs).max(1),
+            Reject::Busy => 1,
+        }
+    }
+    pub fn audit_result(&self) -> &'static str {
+        match self {
+            Reject::Ip { .. } => "rate_limited",
+            Reject::Delayed { .. } => "locked",
+            Reject::Busy => "busy",
+        }
+    }
+}
+
+/// Delay after `fails` failures in the window: nothing for the first `USER_FREE_FAILURES`,
+/// then 1 s doubling up to `MAX_DELAY_MS`.
+pub fn delay_ms(fails: usize) -> u64 {
+    if fails < USER_FREE_FAILURES {
+        return 0;
+    }
+    let exp = (fails - USER_FREE_FAILURES).min(20) as u32;
+    (1000u64 << exp).min(MAX_DELAY_MS)
+}
+
+fn secs_up(ms: u64) -> u64 {
+    ms.div_ceil(1000)
+}
+
+impl LoginGuard {
+    /// Reserve one attempt for (`ip_key`, `user_key`) or say why not. A reservation must be
+    /// ended with `finish` (or `refund`).
+    pub fn reserve(&mut self, ip_key: &str, user_key: &str, now: u64) -> std::result::Result<(), Reject> {
+        // Per IP.
+        let hits = self.ip.entry(ip_key.to_string()).or_default();
+        hits.retain(|t| now.saturating_sub(*t) < IP_WINDOW_MS);
+        if hits.len() >= IP_MAX_ATTEMPTS {
+            let oldest = hits.first().copied().unwrap_or(now);
+            return Err(Reject::Ip { retry_secs: secs_up((oldest + IP_WINDOW_MS).saturating_sub(now)) });
+        }
+        // Per account.
+        let a = self.accounts.entry(user_key.to_string()).or_default();
+        a.fails.retain(|t| now.saturating_sub(*t) < FAILURE_WINDOW_MS);
+        let busy = a.inflight as usize;
+        let refuse = if a.fails.len() < USER_FREE_FAILURES {
+            // Free attempts left: failures so far plus attempts in flight must stay under 5.
+            (a.fails.len() + busy >= USER_FREE_FAILURES).then_some(1_000)
+        } else if busy > 0 {
+            Some(1_000)
+        } else if now < a.next_allowed_ms {
+            Some(a.next_allowed_ms - now)
+        } else {
+            None
+        };
+        if let Some(wait) = refuse {
+            self.prune_idle(ip_key, user_key);
+            return Err(Reject::Delayed { retry_secs: secs_up(wait) });
+        }
+        a.inflight += 1;
+        a.last_ms = now;
+        let hits = self.ip.entry(ip_key.to_string()).or_default();
+        hits.push(now);
+        self.evict(now);
+        Ok(())
+    }
+
+    /// End a reservation after the password check. A failure counts and may start a delay; a
+    /// success clears the account's failures.
+    pub fn finish(&mut self, user_key: &str, success: bool, now: u64) {
+        let Some(a) = self.accounts.get_mut(user_key) else { return };
+        a.inflight = a.inflight.saturating_sub(1);
+        if success {
+            a.fails.clear();
+            a.next_allowed_ms = 0;
+        } else {
+            a.fails.retain(|t| now.saturating_sub(*t) < FAILURE_WINDOW_MS);
+            a.fails.push(now);
+            if a.fails.len() > 64 {
+                let drop = a.fails.len() - 64;
+                a.fails.drain(..drop);
+            }
+            a.next_allowed_ms = now + delay_ms(a.fails.len());
+        }
+        a.last_ms = now;
+        if a.fails.is_empty() && a.inflight == 0 {
+            self.accounts.remove(user_key);
+        }
+    }
+
+    /// Give a reservation back unused (no password work happened).
+    pub fn refund(&mut self, ip_key: &str, user_key: &str) {
+        if let Some(h) = self.ip.get_mut(ip_key) {
+            h.pop();
+        }
+        if let Some(a) = self.accounts.get_mut(user_key) {
+            a.inflight = a.inflight.saturating_sub(1);
+            if a.fails.is_empty() && a.inflight == 0 {
+                self.accounts.remove(user_key);
+            }
+        }
+    }
+
+    /// Drop the entries a refused lookup created, so lookups alone never grow the maps.
+    fn prune_idle(&mut self, ip_key: &str, user_key: &str) {
+        if self.ip.get(ip_key).is_some_and(Vec::is_empty) {
+            self.ip.remove(ip_key);
+        }
+        if self.accounts.get(user_key).is_some_and(|a| a.fails.is_empty() && a.inflight == 0) {
+            self.accounts.remove(user_key);
+        }
+    }
+
+    /// Keep both maps at most `MAP_CAP` keys: expired keys first, then the least recently used.
+    fn evict(&mut self, now: u64) {
+        if self.ip.len() > MAP_CAP {
+            self.ip.retain(|_, v| v.last().is_some_and(|t| now.saturating_sub(*t) < IP_WINDOW_MS));
+            while self.ip.len() > MAP_CAP {
+                let oldest = self.ip.iter().min_by_key(|(_, v)| v.last().copied().unwrap_or(0)).map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => self.ip.remove(&k),
+                    None => break,
+                };
+            }
+        }
+        if self.accounts.len() > MAP_CAP {
+            self.accounts.retain(|_, a| a.inflight > 0 || a.fails.last().is_some_and(|t| now.saturating_sub(*t) < FAILURE_WINDOW_MS));
+            while self.accounts.len() > MAP_CAP {
+                let oldest = self
+                    .accounts
+                    .iter()
+                    .filter(|(_, a)| a.inflight == 0)
+                    .min_by_key(|(_, a)| a.last_ms)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => self.accounts.remove(&k),
+                    None => break,
+                };
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn sizes(&self) -> (usize, usize) {
+        (self.ip.len(), self.accounts.len())
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Insert a session, keeping the map at most `MAP_CAP` entries: expired sessions go first,
+/// then the one that expires soonest (the oldest, since every session lives the same time).
+fn insert_session(map: &mut HashMap<String, Session>, key: String, s: Session, now: u64, cap: usize) {
+    map.retain(|_, x| now < x.expires_at);
+    while map.len() >= cap {
+        let oldest = map.iter().min_by_key(|(_, x)| x.expires_at).map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => map.remove(&k),
+            None => break,
+        };
+    }
+    map.insert(key, s);
+}
+
+/// Sessions saved by `save_sessions` (hashed ids only), minus expired ones. A missing or
+/// unreadable file means no sessions.
+pub fn load_sessions(data_dir: &Path) -> HashMap<String, Session> {
     let now = now_secs();
-    let mut m = state.failures.lock().unwrap_or_else(|p| p.into_inner());
-    let v = m.entry(key.to_string()).or_default();
-    v.retain(|t| now.saturating_sub(*t) < WINDOW);
-    v.len() >= max
+    let Ok(text) = fs::read_to_string(data_dir.join("sessions.json")) else { return HashMap::new() };
+    let mut map: HashMap<String, Session> = serde_json::from_str(&text).unwrap_or_default();
+    map.retain(|_, s| now < s.expires_at);
+    map
 }
 
-fn record_failure(state: &AppState, key: &str) {
-    let mut m = state.failures.lock().unwrap_or_else(|p| p.into_inner());
-    m.entry(key.to_string()).or_default().push(now_secs());
+/// Atomic write (temp file, fsync, rename) of `<data>/sessions.json`, mode 0600. Failures are
+/// logged; the in-memory sessions still work, they just would not survive a restart.
+pub fn save_sessions(data_dir: &Path, map: &HashMap<String, Session>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let result = (|| -> std::io::Result<()> {
+        let text = serde_json::to_string(map).map_err(std::io::Error::other)?;
+        let tmp = data_dir.join("sessions.json.tmp");
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, data_dir.join("sessions.json"))
+    })();
+    if let Err(e) = result {
+        eprintln!("shelf: cannot save sessions: {e}");
+    }
 }
 
-fn clear_failures(state: &AppState, key: &str) {
-    let mut m = state.failures.lock().unwrap_or_else(|p| p.into_inner());
-    m.remove(key);
+/// Serializes the config rewrite done by a rehash.
+static CONFIG_REWRITE: Mutex<()> = Mutex::new(());
+
+/// Replace `old` by `new` as `user`'s password hash in `shelf.toml`, only if the file still
+/// holds `old` (a concurrent `set-password` wins). Failures are logged, never fatal.
+fn store_rehash(data_dir: &Path, user: &str, old: &str, new: &str) -> bool {
+    let _g = CONFIG_REWRITE.lock().unwrap_or_else(|p| p.into_inner());
+    let path = data_dir.join("shelf.toml");
+    let result = (|| -> Result<bool> {
+        let mut cfg = Config::load(&path)?;
+        let Some(u) = cfg.users.iter_mut().find(|u| u.name == user) else { return Ok(false) };
+        if u.password_hash.as_deref() != Some(old) {
+            return Ok(false);
+        }
+        u.password_hash = Some(new.to_string());
+        cfg.save(&path)?;
+        Ok(true)
+    })();
+    match result {
+        Ok(done) => done,
+        Err(e) => {
+            eprintln!("shelf: cannot store rehashed password for {user}: {}", e.message);
+            false
+        }
+    }
 }
 
 enum Outcome {
-    Success { id: String, user: String, expires_at: u64 },
+    Success { id: String, user: String, expires_at: u64, max_age: u64 },
     Invalid,
-    Limited,
 }
 
-/// Check the rate limits, verify the password, and on success create a new session.
-fn attempt(state: &AppState, ip: &str, username: &str, password: &str, old_cookie: Option<&str>) -> Outcome {
-    let ip_key = format!("ip:{ip}");
-    let user_key = format!("user:{username}");
-    if limited(state, &ip_key, IP_MAX_FAILURES) || limited(state, &user_key, USER_MAX_FAILURES) {
-        return Outcome::Limited;
-    }
+/// Verify the password (one argon2 run whatever the user name) and on success create a new
+/// session. Runs on a blocking thread; the caller holds a reservation and a worker permit.
+fn attempt(state: &AppState, username: &str, password: &str, old_cookie: Option<&str>) -> Outcome {
     let cfg = state.config();
     let user = cfg.user(username);
     let ok = match user.and_then(|u| u.password_hash.as_deref()) {
@@ -184,27 +485,48 @@ fn attempt(state: &AppState, ip: &str, username: &str, password: &str, old_cooki
             false
         }
     };
-    let Some(user) = user.filter(|_| ok) else {
-        record_failure(state, &ip_key);
-        record_failure(state, &user_key);
-        return Outcome::Invalid;
-    };
-    clear_failures(state, &user_key);
+    let Some(user) = user.filter(|_| ok) else { return Outcome::Invalid };
+
+    // Weak parameters: store a fresh hash made from the password we just checked.
+    let mut hash_now = user.password_hash.clone().unwrap_or_default();
+    let old_hash = hash_now.clone();
+    let mut rehashed = false;
+    if needs_rehash(&old_hash) {
+        if let Ok(new) = hash_password(password) {
+            if store_rehash(&state.data_dir, &user.name, &old_hash, &new) {
+                hash_now = new;
+                rehashed = true;
+            }
+        }
+    }
+    let new_fp = pw_fingerprint(Some(&hash_now));
 
     let now = now_secs();
     let id = b64url(&random_bytes::<32>());
     let mut map = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
+    if rehashed {
+        // The same password under a new hash: this user's other sessions stay valid.
+        let old_fp = pw_fingerprint(Some(&old_hash));
+        for s in map.values_mut().filter(|s| s.user == user.name && s.pw_fp == old_fp) {
+            s.pw_fp = new_fp.clone();
+        }
+    }
     // Fixation defence: the old session (if any) dies, and the new id is unrelated to it.
     if let Some(old) = old_cookie {
         map.remove(&sha256_hex(old.as_bytes()));
     }
-    map.retain(|_, s| now < s.expires_at);
-    let expires_at = now + SESSION_TTL;
-    map.insert(
+    let max_age = cfg.session_max_secs;
+    let expires_at = now + max_age;
+    insert_session(
+        &mut map,
         sha256_hex(id.as_bytes()),
-        Session { user: user.name.clone(), expires_at },
+        Session { user: user.name.clone(), expires_at, last_seen: now, pw_fp: new_fp },
+        now,
+        MAP_CAP,
     );
-    Outcome::Success { id, user: user.name.clone(), expires_at }
+    save_sessions(&state.data_dir, &map);
+    drop(map);
+    Outcome::Success { id, user: user.name.clone(), expires_at, max_age }
 }
 
 /// `GET /login`: the form, with a CSRF cookie and matching hidden field.
@@ -225,6 +547,28 @@ pub async fn login_page(headers: HeaderMap, Query(q): Query<NextQuery>) -> Respo
     )
 }
 
+/// The 429 for a refused attempt. Same text for every reason, so a client learns nothing about
+/// accounts (the status and Retry-After are the only signals).
+fn too_many(is_json: bool, retry_secs: u64) -> Response {
+    let msg = "Too many login attempts. Try again later.";
+    let mut resp = if is_json {
+        json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg)
+    } else {
+        view::respond(StatusCode::TOO_MANY_REQUESTS, view::text_page("Too many attempts", msg), &[])
+    };
+    if let Ok(v) = header::HeaderValue::from_str(&retry_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+
+fn login_audit(state: &AppState, actor: &str, result: &str, ip: &str) {
+    audit::record(
+        &state.data_dir,
+        &audit::Event { action: "login", actor, via: "login", path: None, result, ip },
+    );
+}
+
 /// `POST /login` (form or JSON).
 pub async fn login_post(
     State(state): State<Arc<AppState>>,
@@ -233,7 +577,8 @@ pub async fn login_post(
     body: Bytes,
 ) -> Response {
     let ip = state.client_ip(&headers, peer.0);
-    let secure = is_https(&headers);
+    let cfg = state.config();
+    let secure = is_https(&headers) || cfg.public_https;
     let is_json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -254,35 +599,50 @@ pub async fn login_post(
         }
     };
     if !is_json && !csrf_ok(&headers, &input.csrf) {
-        audit::record(
-            &state.data_dir,
-            &audit::Event { action: "login", actor: &input.username, via: "login", path: None, result: "csrf_failed", ip: &ip },
-        );
+        login_audit(&state, &input.username, "csrf_failed", &ip);
         return view::respond(StatusCode::FORBIDDEN, view::text_page("Forbidden", "The form expired. Reload the login page and try again."), &[]);
     }
     let old = cookie_value(&headers, SESSION_COOKIE);
     let next = safe_next(&input.next);
     let token = csrf_cookie_value(&headers).unwrap_or_default();
 
+    // 1. Reserve a slot (atomic), 2. get a worker permit, 3. only then run argon2.
+    let ip_key = ip_bucket(&ip);
+    let user_key: String = input.username.chars().take(MAX_NAME_LEN).collect();
+    let reserved = state.guard.lock().unwrap_or_else(|p| p.into_inner()).reserve(&ip_key, &user_key, now_ms());
+    if let Err(reject) = reserved {
+        login_audit(&state, &input.username, reject.audit_result(), &ip);
+        return too_many(is_json, reject.retry_secs());
+    }
+    let permit = match state.login_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            state.guard.lock().unwrap_or_else(|p| p.into_inner()).refund(&ip_key, &user_key);
+            login_audit(&state, &input.username, "busy", &ip);
+            return too_many(is_json, 1);
+        }
+    };
+
     let st = state.clone();
-    let ip2 = ip.clone();
-    let username = input.username.clone();
+    let username = user_key.clone();
     let password = input.password.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        attempt(&st, &ip2, &username, &password, old.as_deref())
+        let _permit = permit;
+        // A name longer than the cap can never match a user.
+        attempt(&st, &username, &password, old.as_deref())
     })
     .await;
     let outcome = match outcome {
-        Ok(o) => o,
-        Err(_) => return json_or_page_error(is_json, StatusCode::INTERNAL_SERVER_ERROR, "internal", "login worker failed"),
+        Ok(o) if input.username.chars().count() <= MAX_NAME_LEN => o,
+        Ok(_) => Outcome::Invalid,
+        Err(_) => Outcome::Invalid,
     };
+    let success = matches!(outcome, Outcome::Success { .. });
+    state.guard.lock().unwrap_or_else(|p| p.into_inner()).finish(&user_key, success, now_ms());
     match outcome {
-        Outcome::Success { id, user, expires_at } => {
-            audit::record(
-                &state.data_dir,
-                &audit::Event { action: "login", actor: &user, via: "login", path: None, result: "ok", ip: &ip },
-            );
-            let cookie = session_cookie(&id, secure);
+        Outcome::Success { id, user, expires_at, max_age } => {
+            login_audit(&state, &user, "ok", &ip);
+            let cookie = session_cookie(&id, secure, max_age);
             if is_json {
                 let mut resp = Json(json!({ "user": user, "expires_at": rfc3339(expires_at) })).into_response();
                 resp.headers_mut().insert(header::SET_COOKIE, cookie.parse().unwrap_or_else(|_| header::HeaderValue::from_static("")));
@@ -292,10 +652,7 @@ pub async fn login_post(
             }
         }
         Outcome::Invalid => {
-            audit::record(
-                &state.data_dir,
-                &audit::Event { action: "login", actor: &input.username, via: "login", path: None, result: "failed", ip: &ip },
-            );
+            login_audit(&state, &input.username, "failed", &ip);
             if is_json {
                 json_error(StatusCode::UNAUTHORIZED, "unauthorized", "invalid username or password")
             } else {
@@ -306,33 +663,11 @@ pub async fn login_post(
                 )
             }
         }
-        Outcome::Limited => {
-            audit::record(
-                &state.data_dir,
-                &audit::Event { action: "login", actor: &input.username, via: "login", path: None, result: "rate_limited", ip: &ip },
-            );
-            let msg = "Too many failed logins. Try again later.";
-            let mut resp = if is_json {
-                json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg)
-            } else {
-                view::respond(StatusCode::TOO_MANY_REQUESTS, view::text_page("Too many attempts", msg), &[])
-            };
-            resp.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("900"));
-            resp
-        }
     }
 }
 
 fn json_error(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({ "error": code, "message": message }))).into_response()
-}
-
-fn json_or_page_error(is_json: bool, status: StatusCode, code: &str, message: &str) -> Response {
-    if is_json {
-        json_error(status, code, message)
-    } else {
-        view::respond(status, view::text_page("Error", message), &[])
-    }
 }
 
 /// `POST /logout` (form with csrf). Drops the session and clears its cookie.
@@ -350,8 +685,14 @@ pub async fn logout_post(
     }
     let user = session_user(&state, &headers);
     if let Some(id) = cookie_value(&headers, SESSION_COOKIE) {
-        let mut map = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        map.remove(&sha256_hex(id.as_bytes()));
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut map = st.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            if map.remove(&sha256_hex(id.as_bytes())).is_some() {
+                save_sessions(&st.data_dir, &map);
+            }
+        })
+        .await;
     }
     audit::record(
         &state.data_dir,
@@ -383,6 +724,103 @@ mod tests {
         assert_eq!(safe_next("/\\evil"), "/view/");
         assert_eq!(safe_next("/a\r\nSet-Cookie: x"), "/view/");
         assert_eq!(safe_next(""), "/view/");
+    }
+
+    #[test]
+    fn session_map_is_bounded_and_evicts_the_oldest() {
+        let mk = |e| Session { user: "u".into(), expires_at: e, last_seen: 0, pw_fp: String::new() };
+        let mut sessions = HashMap::new();
+        for i in 0..50u64 {
+            insert_session(&mut sessions, format!("s{i}"), mk(1000 + i), 10, 20);
+            assert!(sessions.len() <= 20);
+        }
+        assert!(sessions.contains_key("s49") && !sessions.contains_key("s0"));
+        // Expired sessions are dropped before live ones are evicted.
+        let mut m = HashMap::new();
+        insert_session(&mut m, "old".into(), mk(5), 1, 2);
+        insert_session(&mut m, "live".into(), mk(500), 1, 2);
+        insert_session(&mut m, "new".into(), mk(600), 10, 2);
+        assert!(m.contains_key("live") && m.contains_key("new") && !m.contains_key("old"));
+    }
+
+    #[test]
+    fn delay_doubles_from_one_second_to_fifteen_minutes() {
+        assert_eq!(delay_ms(4), 0);
+        assert_eq!(delay_ms(5), 1000);
+        assert_eq!(delay_ms(6), 2000);
+        assert_eq!(delay_ms(7), 4000);
+        assert_eq!(delay_ms(40), MAX_DELAY_MS);
+    }
+
+    #[test]
+    fn reservations_are_atomic_and_never_block_for_good() {
+        let mut g = LoginGuard::default();
+        let t0 = 1_000_000;
+        // 5 reservations fit before any result is known; the 6th is refused.
+        for _ in 0..5 {
+            assert!(g.reserve("ip", "alice", t0).is_ok());
+        }
+        assert!(matches!(g.reserve("ip", "alice", t0), Err(Reject::Delayed { .. })));
+        for _ in 0..5 {
+            g.finish("alice", false, t0);
+        }
+        // 5 failures: a 1 s delay, even for a right password.
+        assert!(matches!(g.reserve("ip2", "alice", t0 + 500), Err(Reject::Delayed { retry_secs: 1 })));
+        assert!(g.reserve("ip2", "alice", t0 + 1000).is_ok());
+        g.finish("alice", false, t0 + 1000); // 6th failure: 2 s
+        assert!(g.reserve("ip2", "alice", t0 + 2500).is_err());
+        assert!(g.reserve("ip2", "alice", t0 + 3000).is_ok());
+        g.finish("alice", true, t0 + 3000); // right password after the delay: clean slate
+        assert!(g.reserve("ip2", "alice", t0 + 3001).is_ok());
+        // Failures age out of the 15 minute window.
+        let mut g = LoginGuard::default();
+        for _ in 0..5 {
+            g.reserve("ip", "bob", t0).unwrap();
+            g.finish("bob", false, t0);
+        }
+        assert!(g.reserve("ip3", "bob", t0 + FAILURE_WINDOW_MS + 1).is_ok());
+    }
+
+    #[test]
+    fn ip_limit_is_20_per_minute_and_maps_stay_bounded() {
+        let mut g = LoginGuard::default();
+        for i in 0..20 {
+            g.reserve("ip", &format!("n{i}"), 5_000).unwrap();
+            g.finish(&format!("n{i}"), false, 5_000);
+        }
+        assert!(matches!(g.reserve("ip", "x", 5_001), Err(Reject::Ip { .. })));
+        assert!(g.reserve("ip", "x", 5_000 + IP_WINDOW_MS).is_ok());
+        let mut g = LoginGuard::default();
+        for i in 0..(MAP_CAP + 500) {
+            let _ = g.reserve(&format!("ip{i}"), &format!("user{i}"), 10_000 + i as u64);
+            g.finish(&format!("user{i}"), false, 10_000 + i as u64);
+        }
+        let (ips, accts) = g.sizes();
+        assert!(ips <= MAP_CAP && accts <= MAP_CAP, "{ips} {accts}");
+    }
+
+    #[test]
+    fn argon2_parameters_are_pinned_and_weak_hashes_are_flagged() {
+        let h = hash_password("pin-me-please").unwrap();
+        assert!(h.contains("m=19456,t=2,p=1"), "{h}");
+        assert!(!needs_rehash(&h));
+        // A hash made with weaker parameters still verifies and is flagged.
+        let weak_params = Params::new(8, 1, 1, None).unwrap();
+        let salt = SaltString::encode_b64(&random_bytes::<16>()).unwrap();
+        let weak = Argon2::new(Algorithm::Argon2id, Version::V0x13, weak_params)
+            .hash_password(b"pin-me-please", &salt)
+            .unwrap()
+            .to_string();
+        assert!(verify_password(&weak, "pin-me-please"));
+        assert!(needs_rehash(&weak));
+        // A stronger hash verifies and is left alone.
+        let strong_params = Params::new(32_768, 3, 1, None).unwrap();
+        let strong = Argon2::new(Algorithm::Argon2id, Version::V0x13, strong_params)
+            .hash_password(b"pin-me-please", &salt)
+            .unwrap()
+            .to_string();
+        assert!(verify_password(&strong, "pin-me-please"));
+        assert!(!needs_rehash(&strong));
     }
 
     #[test]
