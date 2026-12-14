@@ -7,6 +7,10 @@ description: Use when reading, searching, writing or sharing notes on the user's
 
 Shelf is a self-hosted notes server (Markdown files, one tree). Notes are addressed by path from the root, e.g. `projects/demo/infinity.md`. The `project` argument on any tool is accepted and ignored; leave it out.
 
+## Setup
+
+The plugin reads `SHELF_URL` (server address, e.g. `https://your-shelf-host`) and `SHELF_TOKEN` from the environment; both must be set before Claude Code starts. If the `shelf` tools are missing or fail to connect, check these first.
+
 ## Tools
 
 - `whoami`: user, token label and grants. Call first when unsure what you may do.
