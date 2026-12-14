@@ -20,9 +20,13 @@ RUN mkdir -p src && echo "" > src/lib.rs && echo "fn main() {}" > src/main.rs \
  && cargo build --release --locked \
  && rm -rf src target/release/deps/shelf* target/release/deps/libshelf* target/release/shelf* target/release/.fingerprint/shelf-*
 COPY server/src ./src
-RUN cargo build --release --locked \
+# touch: the real sources can carry older mtimes than the stub build above, and cargo would then reuse
+# the stub binary (`fn main() {}`: exits 0, prints nothing). Then verify the binary is the real one.
+RUN touch src/lib.rs src/main.rs \
+ && cargo build --release --locked \
  && strip target/release/shelf \
- && ./target/release/shelf --version
+ && ./target/release/shelf --version | grep -q '^shelf ' \
+ && ./target/release/shelf init --help 2>&1 | grep -q 'shelf init'
 
 # ---- runtime stage ----
 FROM debian:12-slim

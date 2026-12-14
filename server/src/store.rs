@@ -10,7 +10,8 @@
 //!   Symlinks are never listed or searched.
 //!
 //! Deletes move notes to `<data>/.trash/`, which is outside the notes root and therefore
-//! unreachable by any path.
+//! unreachable by any path. If the notes root is a separate mount (EXDEV), the move falls
+//! back to copy + fsync + rename + remove (`move_file`).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -487,6 +488,53 @@ fn dir_bytes(dir: &Path, seen: &mut usize) -> u64 {
     total
 }
 
+/// Move a file (or symlink) to `dst`, which may be on another filesystem (the notes root
+/// can be its own bind mount, so `rename` fails with EXDEV).
+pub(crate) fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    move_file_with(src, dst, |a, b| fs::rename(a, b))
+}
+
+/// `rename` is injectable so tests can simulate EXDEV. On EXDEV: copy to `<dst>.part` next to
+/// the destination, fsync, rename within that filesystem, then remove the original. If any
+/// step fails the original is left in place and the partial copy is removed.
+pub(crate) fn move_file_with(
+    src: &Path,
+    dst: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match rename(src, dst) {
+        Err(e) if e.raw_os_error() == Some(18) => {}
+        other => return other,
+    }
+    let mut tmp = dst.as_os_str().to_owned();
+    tmp.push(".part");
+    let tmp = PathBuf::from(tmp);
+    let res = (|| -> std::io::Result<()> {
+        let meta = fs::symlink_metadata(src)?;
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp);
+            std::os::unix::fs::symlink(fs::read_link(src)?, &tmp)?;
+        } else {
+            let mut from = fs::File::open(src)?;
+            let mut to = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            std::io::copy(&mut from, &mut to)?;
+            to.sync_all()?;
+            let _ = fs::set_permissions(&tmp, meta.permissions());
+        }
+        fs::rename(&tmp, dst)
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Some(dir) = dst.parent() {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    fs::remove_file(src)
+}
+
 impl Store {
     /// Notes live in `<data_dir>/notes`; trash lives in `<data_dir>/.trash`.
     pub fn open(data_dir: &Path) -> Result<Store> {
@@ -671,7 +719,7 @@ impl Store {
             dest = self.trash_dir.join(format!("{stamp}-{n}-{name}"));
             n += 1;
         }
-        fs::rename(victim, &dest)?;
+        move_file(victim, &dest)?;
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         self.purge_trash_at(now_ms, Some(&dest));
         Ok(())
@@ -687,6 +735,10 @@ impl Store {
         let mut items: Vec<(u128, u64, PathBuf)> = Vec::new();
         for ent in rd.flatten() {
             let path = ent.path();
+            // In-flight cross-device copies (`*.part`) are not trash entries yet.
+            if path.extension().is_some_and(|e| e == "part") {
+                continue;
+            }
             let Ok(meta) = fs::symlink_metadata(&path) else { continue };
             let stamp = ent
                 .file_name()
@@ -1221,5 +1273,65 @@ impl Store {
         }
         fs::rename(&src, &dst)?;
         Ok(MoveResult { from: from_rel, to: to_rel, overwritten })
+    }
+}
+
+#[cfg(test)]
+mod move_file_tests {
+    use super::*;
+
+    fn dir(n: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("shelf-mv-{n}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn exdev(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(18))
+    }
+
+    #[test]
+    fn same_fs_move_renames() {
+        let d = dir("same");
+        fs::write(d.join("a.md"), "hi").unwrap();
+        move_file(&d.join("a.md"), &d.join("b.md")).unwrap();
+        assert!(!d.join("a.md").exists());
+        assert_eq!(fs::read_to_string(d.join("b.md")).unwrap(), "hi");
+    }
+
+    #[test]
+    fn exdev_falls_back_to_copy_and_remove() {
+        let d = dir("exdev");
+        fs::write(d.join("a.md"), "hello").unwrap();
+        move_file_with(&d.join("a.md"), &d.join("b.md"), exdev).unwrap();
+        assert!(!d.join("a.md").exists());
+        assert_eq!(fs::read_to_string(d.join("b.md")).unwrap(), "hello");
+        assert!(!d.join("b.md.part").exists());
+    }
+
+    #[test]
+    fn exdev_symlink_is_recreated() {
+        let d = dir("exdev-link");
+        std::os::unix::fs::symlink("target.md", d.join("l.md")).unwrap();
+        move_file_with(&d.join("l.md"), &d.join("m.md"), exdev).unwrap();
+        assert!(fs::symlink_metadata(d.join("l.md")).is_err());
+        assert_eq!(fs::read_link(d.join("m.md")).unwrap(), PathBuf::from("target.md"));
+    }
+
+    #[test]
+    fn exdev_copy_failure_keeps_original() {
+        let d = dir("exdev-fail");
+        fs::write(d.join("a.md"), "keep").unwrap();
+        // destination directory does not exist: the copy cannot start
+        let r = move_file_with(&d.join("a.md"), &d.join("nodir/b.md"), exdev);
+        assert!(r.is_err());
+        assert_eq!(fs::read_to_string(d.join("a.md")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn other_errors_pass_through() {
+        let d = dir("other");
+        let r = move_file_with(&d.join("nope"), &d.join("x"), |a, b| fs::rename(a, b));
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 }

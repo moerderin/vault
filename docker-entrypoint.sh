@@ -13,9 +13,13 @@ set -eu
 if [ "${1:-}" = "shelf" ] && [ "${2:-}" = "serve" ] && [ ! -e /data/shelf.toml ]; then
   if [ -n "${SHELF_HOST:-}" ]; then
     if [ "${SHELF_PUBLIC:-1}" = "0" ]; then
-      shelf init --data /data --host "$SHELF_HOST"
+      shelf init --data /data --host "$SHELF_HOST" || { echo "entrypoint: shelf init failed (exit $?); data dir: $(ls -ld /data 2>&1), uid $(id -u)" >&2; exit 1; }
     else
-      shelf init --data /data --host "$SHELF_HOST" --public
+      shelf init --data /data --host "$SHELF_HOST" --public || { echo "entrypoint: shelf init failed (exit $?); data dir: $(ls -ld /data 2>&1), uid $(id -u)" >&2; exit 1; }
+    fi
+    if [ ! -s /data/shelf.toml ]; then
+      echo "entrypoint: shelf init exited 0 but /data/shelf.toml is missing (is $(command -v shelf) the real shelf binary? $(shelf --version 2>&1 | head -n 1)); /data: $(ls -la /data 2>&1)" >&2
+      exit 1
     fi
     if [ -n "${SHELF_TRUST_PROXY:-}" ]; then
       # Accept only digits, hex, dots, colons, slashes and commas (IPv4/IPv6 CIDR lists).

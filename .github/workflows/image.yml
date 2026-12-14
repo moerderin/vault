@@ -80,7 +80,7 @@ jobs:
             sleep 3
           done
           docker logs shelf-ci
-          [ "$ok" = 1 ] || { echo "container never became healthy"; exit 1; }
+          [ "$ok" = 1 ] || { echo "container never became healthy"; docker inspect -f '{{json .State}}' shelf-ci; docker exec shelf-ci ls -la /data 2>&1 || true; exit 1; }
           curl -fsS http://127.0.0.1:18787/healthz | tee /dev/stderr | grep -q '"ok":true'
           # runs as uid 10001, init wrote the config once, trust_proxy and peer host are in it
           [ "$(docker exec shelf-ci id -u)" = 10001 ]
