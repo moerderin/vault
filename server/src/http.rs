@@ -213,6 +213,7 @@ impl AppState {
 /// Routes that need no credentials, as (method, path pattern). Kept next to `app` and checked
 /// by a test against the `.route(` calls below and against actual behaviour.
 pub const PUBLIC_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/"), // 303 to /view/ with a live session, else to /login; fixed targets
     ("GET", "/healthz"),
     ("GET", "/llms.txt"),
     ("GET", "/skill.md"),
@@ -266,6 +267,7 @@ pub fn app_with_state(data_dir: &Path, clock: Arc<dyn Clock>) -> Result<(Router,
     let small = DefaultBodyLimit::max(SMALL_BODY_LIMIT);
     let big = DefaultBodyLimit::max(NOTE_BODY_LIMIT);
     let router = Router::new()
+        .route("/", get(view::root_redirect))
         .route("/healthz", get(healthz))
         .route("/api/{op}", post(api_call).layer(big.clone()))
         .route("/mcp", post(mcp_call).layer(big))

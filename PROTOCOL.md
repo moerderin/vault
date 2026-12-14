@@ -1,10 +1,12 @@
 # Shelf peer protocol (2026-12-13)
 
-Status: design. Lines starting with `ASSUMPTION:` are choices made by the drafter, not settled decisions. Review them before implementation. Statements without that tag are the current design.
+Status: implemented in `server/src` (per-section status below, checked 2026-12-14; where the code differs, the code wins). Lines starting with `ASSUMPTION:` are choices made by the drafter, not settled decisions. Review them before implementation. Statements without that tag are the current design.
 
 Terms: **owner server** holds the files and enforces grants. **grantee server** is where the grantee's user logs in; it forwards calls. **peer** = the other server in a relationship. Protocol version string: `shelf/1`.
 
 ## 1. Identity
+
+**Status (2026-12-14):** Implemented (`peer/identity.rs`, `GET /.well-known/shelf`; tests `peer_identity.rs`).
 
 - Each server has one Ed25519 keypair, created on first start. The private key never leaves the server and is stored outside the notes tree, e.g. `/var/lib/shelf/keys/server.ed25519` (mode 0600).
 - Server name = its public DNS host, e.g. `host-b.example`. Public base URL `https://<host>`.
@@ -15,6 +17,8 @@ Terms: **owner server** holds the files and enforces grants. **grantee server** 
 - ASSUMPTION: peer endpoints (`/v1/peer/*`) are reachable from the peer's network without a human login. They are authenticated only by the signature in section 3.
 
 ## 2. Peering: handshake and key exchange
+
+**Status (2026-12-14):** Implemented (`peer/handshake.rs`, `peer/registry.rs`, `peer/cli.rs`; invite TTL 24 h; admin endpoints `/v1/admin/peers/*`). Differs: pairing authority is bound to `[peer] host` in config (D3 fix). Tests `peer_cli.rs`, `federation.rs`.
 
 Peering needs an out-of-band fingerprint check on both sides. No shared password is used. A pairing nonce binds one handshake to one invite.
 
@@ -36,6 +40,8 @@ Peering needs an out-of-band fingerprint check on both sides. No shared password
 ASSUMPTION: invite strings are secrets while valid. They are sent only by the admin, and pending requests are visible only in the admin UI.
 
 ## 3. Signed requests (RFC 9421)
+
+**Status (2026-12-14):** Implemented (`peer/sig.rs`, `peer/verify.rs`, `peer/replay.rs`; caps 5,000 per peer, 50,000 total). Differs: the replay key is `(keyid, authority, nonce)`; the timing check is `created >= boot_time` with no 30 s slack (SR5 #3); a full per-peer cache gives `rate_limited` and a full total cache `overloaded`.
 
 Every server-to-server call is an HTTPS request with an HTTP Message Signature (RFC 9421), algorithm `ed25519`, tag `shelf/1`.
 
@@ -87,6 +93,8 @@ ASSUMPTION: 60 s validity is enough for the grantee's server to forward a call. 
 
 ## 4. Grants (stored on the owner's server)
 
+**Status (2026-12-14):** Implemented (`peer/ops.rs`, most specific grant wins). Differs: grants live in a `peer-grants.toml` file managed by `shelf peer grant add|list|rm` and `/v1/admin/peer-grants`, not a table.
+
 Table row (stored on the owner's server only):
 
 ```
@@ -104,6 +112,8 @@ Table row (stored on the owner's server only):
 
 ## 5. Grantee's local tree and mounts
 
+**Status (2026-12-14):** Implemented (`peer/mounts.rs`; `@alias/` paths, token scope checked before forwarding, 60 s grants cache for listings).
+
 - A peer's granted folder appears on the grantee's server under a mount prefix: `@<alias>/<remote path>`. Example: `@bob/projects/demo/`.
 - `alias` defaults to the peer user's `name`. It is set locally by the grantee's admin, is never sent on the wire, and must be unique across peers and must not equal a local user's name.
 - ASSUMPTION: collisions are resolved by asking the admin for an alias at accept time. The prefix form `@alice/` from the requirements is kept.
@@ -112,6 +122,8 @@ Table row (stored on the owner's server only):
 - The grantee's server also checks the agent token scope (section 8) before forwarding. The owner checks again. Both checks must pass.
 
 ## 6. Operations
+
+**Status (2026-12-14):** Implemented for peers: `/v1/peer/op/{whoami,grants,list,read,search,write,edit,append,move,delete,share.create,share.revoke}` (`peer/ops.rs`, `idempotency_key` kept 24 h). Differs: local agents use `POST /api/{op}` and `POST /mcp`, not `/v1/op/<name>`; local ops are list, find, read, search, write, edit, delete, move, backlinks, whoami, share_create, share_revoke, share_list (no local `append`). Deletes go to `<data>/.trash` (default 30 days, 512 MB), not `.shelf/trash/`, and the reply's `trashed_to` is `.trash/<file>`.
 
 All operations are `POST /v1/peer/op/<name>` with `Content-Type: application/json` on peer calls. Agents use the same operation names on their own server (`POST /v1/op/<name>`, bearer token), and the grantee's server rewrites the mount prefix before forwarding.
 
@@ -139,6 +151,8 @@ Common rules:
 Note on scope: the grantee gets the full file operation set inside granted folders, as decided. `whoami`, `grants` and `share.*` are the only operations outside a folder. Every other call needs a grant.
 
 ## 7. Errors
+
+**Status (2026-12-14):** Differs: codes are `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409, `bad_request` 400 (not `invalid` 422), `too_large` 413, `quota_exceeded` 507, `internal` 500, plus `bad_signature`, `key_mismatch`, `expired`, `replayed` (401), `rate_limited` 429, `overloaded` 503, `peer_unreachable` 502 (`error.rs`). `outcome` and `peer` are implemented; a timed-out peer write is `unknown`.
 
 All error responses:
 
@@ -171,6 +185,8 @@ Agents see the owner's error code and `peer`, unchanged. The grantee's server ne
 
 ## 8. Agent tokens and share links
 
+**Status (2026-12-14):** Implemented (`config.rs`, `auth.rs`, `share.rs`). Differs: tokens are created with `shelf new-token --user --root --access --label [--expires-days N]`; no 90-day default was verified. Share ops are named `share_create`, `share_revoke`, `share_list` locally and the URL is relative, `/view/<path>?share=shl_...`. Default 14 days, `never: true` allowed.
+
 **Agent tokens (local only).** An agent logs in to its own server with a bearer token. Format `shelf_at_<32 random bytes, base64url>`. Stored as a SHA-256 hash.
 
 - Scope: `{"roots":["projects/","@bob/projects/demo/"],"access":"read"|"readwrite"}`. Enforced by the grantee's server first, then by the owner for remote paths. A token scope can narrow a grant, never widen it.
@@ -187,6 +203,8 @@ Agents see the owner's error code and `peer`, unchanged. The grantee's server ne
 - ASSUMPTION: a share link grants read on exactly its target. It cannot list, search or follow wikilinks to other notes.
 
 ## 9. Key rotation and revocation
+
+**Status (2026-12-14):** Implemented (`peer/rotate.rs`: `/v1/peer/rotate`, `/v1/peer/revoke`, `shelf peer rotate-key`, 24 h overlap; test `peer_rotate`). Peer revoke is best effort as designed.
 
 **Planned rotation.** The owner generates a new keypair and signs a rotation statement with the old key:
 
@@ -209,6 +227,8 @@ Agents see the owner's error code and `peer`, unchanged. The grantee's server ne
 **Agent token revocation.** Immediate on the grantee's server (the first check).
 
 ## 10. Search fan-out, ranking and pagination
+
+**Status (2026-12-14):** Implemented (`peer/fanout.rs`, RRF k=60, 1,000 cap, `sources[]`, `partial`; timeouts 3 s per peer and 5 s total in `peer/client.rs`). Tests `peer_fanout.rs`, `peer_fanout_live.rs`.
 
 **Fan-out.** For a search from a user or agent on the grantee's server:
 
@@ -244,6 +264,8 @@ Agents see the owner's error code and `peer`, unchanged. The grantee's server ne
 
 ## 11. Provenance on results
 
+**Status (2026-12-14):** Implemented (`peer/fanout.rs` sets `source`, `server`, `remote_path`, `untrusted`).
+
 Every result carries where it came from:
 
 ```json
@@ -259,6 +281,8 @@ Every result carries where it came from:
 
 ## 12. Rate limits
 
+**Status (2026-12-14):** Implemented (`peer/limits.rs`, values as written; buckets per instance, in memory). Extra, not in this section: per-IP limits on pre-auth routes.
+
 Token buckets, applied in this order:
 
 1. Per peer (all acting users together): 120 requests/min, burst 40.
@@ -270,6 +294,8 @@ ASSUMPTION: these are starting values. They are per instance, not shared across 
 A throttled call returns `rate_limited` with `retry_after`. Clients back off and do not retry writes without an idempotency key.
 
 ## 13. Audit log (owner's server)
+
+**Status (2026-12-14):** Partly implemented. `GET /v1/admin/audit` exists (`peer/ops.rs`, `audit.rs`), with peer calls logged. Differs: the log is a rotated file `audit.log` (size based, 5 files kept; security events in a separate `security.log`), not a 365-day table; not every listed field was checked.
 
 Append-only table, owner-readable at `GET /v1/admin/audit`. Note bodies are never stored in the log.
 
@@ -290,6 +316,8 @@ ASSUMPTION: retention is 365 days. Entries are never edited. Revoked grants and 
 
 ## 14. Cross-server wikilinks
 
+**Status (2026-12-14):** Implemented (`peer/links.rs`, `[[alias:note]]`, four render states, resolved at read time).
+
 Syntax: `[[peer:note]]`, where `peer` is a local mount alias (section 5, without `@`) and `note` is a path or identifier inside that mount. Examples: `[[bob:projects/demo/plan]]`, `[[bob:plan|the plan]]`.
 
 - Resolution: `[[bob:x]]` maps to mount `@bob/`. The grantee's server asks the owner to resolve `x` (path, then identifier) with a `read` call. Nothing is copied into the local tree.
@@ -299,6 +327,8 @@ Syntax: `[[peer:note]]`, where `peer` is a local mount alias (section 5, without
 - ASSUMPTION: a `[[peer:note]]` link does not reveal whether the note exists to users without a grant. Both cases show the same `forbidden`/`not_found` text the owner returns.
 
 ## 15. Open
+
+**Status (2026-12-14):** Resolved by section 16; nothing open here.
 
 Still undecided (not covered above):
 
@@ -310,6 +340,8 @@ Still undecided (not covered above):
 Resolved in section 16.
 
 ## 16. Decisions on open items
+
+**Status (2026-12-14):** Implemented: 16.1 viewer `/view/@alias/` (`peer/viewer.rs`), 16.2 mount status, 16.3 inbox (`inbox.rs`, `status.rs`), 16.5 `allow_http_loopback`, 16.6 share on mounts, 16.7 new tool names only. 16.4 is a a reverse proxy setting, not code (a proxy-side setting). The `bm_*` aliases were dropped (M6).
 
 Each item of section 15 is answered below, in order. All are ASSUMPTIONs and can be overridden later; the table at the end summarizes them.
 

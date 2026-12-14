@@ -77,6 +77,11 @@ fn shell(title: &str, nav: &str, body: &str) -> String {
 }
 
 fn shell_with_head(title: &str, head_extra: &str, nav: &str, body: &str) -> String {
+    shell_side(title, head_extra, nav, body, "")
+}
+
+fn shell_side(title: &str, head_extra: &str, nav: &str, body: &str, side: &str) -> String {
+    let (open, close) = if side.is_empty() { ("", "") } else { ("<div class=\"layout\">", "</div>") };
     format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
@@ -84,7 +89,7 @@ fn shell_with_head(title: &str, head_extra: &str, nav: &str, body: &str) -> Stri
 <title>{title} - Shelf</title>\
 <link rel=\"stylesheet\" href=\"/static/shelf.css\">{head_extra}</head>\
 <body><header class=\"top\"><a class=\"brand\" href=\"/view/\">Shelf</a>{nav}</header>\
-<main>{body}</main></body></html>\n",
+{open}{side}<main>{body}</main>{close}</body></html>\n",
         title = esc(title),
         head_extra = head_extra,
     )
@@ -236,6 +241,24 @@ fn identify(state: &AppState, headers: &HeaderMap, share_param: Option<&str>, ip
     Ok(Access::Session { token, user })
 }
 
+/// `GET /` (and HEAD): a live session goes to the viewer's landing page, anyone else to the
+/// login page. Fixed targets only (no query is read, nothing is reflected), and the answer
+/// does not depend on whether any user exists.
+pub async fn root_redirect(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let target = blocking_value(move || {
+        let live = auth::session_user(&state, &headers).and_then(|u| state.config().session_principal(&u)).is_some();
+        if live { "/view/" } else { "/login" }
+    })
+    .await;
+    let mut resp = respond(StatusCode::SEE_OTHER, String::new(), &[]);
+    resp.headers_mut().insert(header::LOCATION, header::HeaderValue::from_static(target));
+    resp
+}
+
+async fn blocking_value<F: FnOnce() -> &'static str + Send + 'static>(f: F) -> &'static str {
+    tokio::task::spawn_blocking(f).await.unwrap_or("/login")
+}
+
 fn login_redirect(path: &str) -> Response {
     let next = format!("/view/{path}");
     let loc = format!("/login?next={}", render::encode_path(&next).replace('?', "%3F"));
@@ -330,7 +353,7 @@ fn render_path(state: &AppState, headers: &HeaderMap, ip: &str, raw_path: &str, 
             return not_found();
         }
         return match store.list(token, &norm) {
-            Ok(list) => folder_page(headers, &access, &list),
+            Ok(list) => folder_page(state, headers, &access, &list),
             Err(_) => not_found(),
         };
     }
@@ -345,7 +368,7 @@ fn render_path(state: &AppState, headers: &HeaderMap, ip: &str, raw_path: &str, 
         Ok(r) => note_page(state, headers, &access, &r),
         Err(e) if matches!(e.kind, crate::error::Kind::NotFound | crate::error::Kind::Forbidden) => {
             match store.list(token, &norm) {
-                Ok(list) => folder_page(headers, &access, &list),
+                Ok(list) => folder_page(state, headers, &access, &list),
                 Err(_) => not_found(),
             }
         }
@@ -386,8 +409,13 @@ pub(crate) fn page_response(headers: &HeaderMap, access: &Access, title: &str, b
 }
 
 fn page_response_with_head(headers: &HeaderMap, access: &Access, title: &str, head_extra: &str, body: &str) -> Response {
+    page_response_side(headers, access, title, head_extra, body, "")
+}
+
+/// Like `page_response_with_head`, with a sidebar (already-built HTML, empty for none).
+fn page_response_side(headers: &HeaderMap, access: &Access, title: &str, head_extra: &str, body: &str, side: &str) -> Response {
     let (csrf, set_cookie) = csrf_for(headers, util::is_https(headers));
-    let html = shell_with_head(title, head_extra, &nav_for(access, &csrf), body);
+    let html = shell_side(title, head_extra, &nav_for(access, &csrf), body, side);
     let mut extra = Vec::new();
     if let Some(c) = set_cookie {
         extra.push(("set-cookie", c));
@@ -415,7 +443,7 @@ fn breadcrumbs(norm: &str, suffix: &str) -> String {
     format!("<nav class=\"crumbs\">{out}</nav>")
 }
 
-fn folder_page(headers: &HeaderMap, access: &Access, list: &ListResult) -> Response {
+fn folder_page(state: &AppState, headers: &HeaderMap, access: &Access, list: &ListResult) -> Response {
     let suffix = access.link_suffix();
     let mut rows = String::new();
     for e in &list.entries {
@@ -435,7 +463,8 @@ fn folder_page(headers: &HeaderMap, access: &Access, list: &ListResult) -> Respo
         crumbs = breadcrumbs(&list.folder, &suffix),
         title = esc(&title),
     );
-    page_response(headers, access, &title, &body)
+    let side = sidebar(state, access, &list.folder);
+    page_response_side(headers, access, &title, "", &body, &side)
 }
 
 fn note_page(state: &AppState, headers: &HeaderMap, access: &Access, r: &ReadResult) -> Response {
@@ -511,7 +540,95 @@ fn note_page(state: &AppState, headers: &HeaderMap, access: &Access, r: &ReadRes
         title = esc(&title),
         raw = esc(&raw_href),
     );
-    page_response_with_head(headers, access, &title, &head_extra, &body)
+    let side = sidebar(state, access, &r.path);
+    page_response_side(headers, access, &title, &head_extra, &body, &side)
+}
+
+/// Most entries (folders and notes) the sidebar tree shows; the rest sit behind "more..." links.
+pub const SIDEBAR_MAX_ENTRIES: usize = 2000;
+
+/// The sidebar folder tree for a signed-in user: only what `Store::list` returns for the user's
+/// grants (so ungranted, hidden and trash folders never appear). Empty for share links, for a
+/// user with no grants, and for any failure. `current` is the open note or folder path.
+pub(crate) fn sidebar(state: &AppState, access: &Access, current: &str) -> String {
+    sidebar_capped(state, access, current, SIDEBAR_MAX_ENTRIES)
+}
+
+fn sidebar_capped(state: &AppState, access: &Access, current: &str, cap: usize) -> String {
+    use std::collections::{HashMap, VecDeque};
+    let Access::Session { token, .. } = access else { return String::new() };
+    if token.grants.is_empty() {
+        return String::new();
+    }
+    let mut children: HashMap<String, Vec<(String, String, bool)>> = HashMap::new();
+    let mut more: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::from([String::new()]);
+    let mut count = 0usize;
+    // Breadth first: when the cap is hit the deepest folders are the ones left out.
+    while let Some(folder) = queue.pop_front() {
+        if count >= cap {
+            more.insert(folder);
+            continue;
+        }
+        let Ok(list) = state.store.list(token, &folder) else {
+            if folder.is_empty() {
+                return String::new();
+            }
+            continue;
+        };
+        let mut kids = Vec::new();
+        for e in list.entries {
+            if count >= cap {
+                more.insert(folder.clone());
+                break;
+            }
+            count += 1;
+            let dir = e.kind == "dir";
+            if dir {
+                queue.push_back(e.path.clone());
+            }
+            kids.push((e.name, e.path, dir));
+        }
+        children.insert(folder, kids);
+    }
+    if children.get("").map_or(true, |k| k.is_empty()) {
+        return String::new();
+    }
+    fn render_level(folder: &str, children: &HashMap<String, Vec<(String, String, bool)>>, more: &std::collections::HashSet<String>, current: &str, out: &mut String) {
+        out.push_str("<ul>");
+        for (name, path, dir) in children.get(folder).map(Vec::as_slice).unwrap_or(&[]) {
+            let enc = render::encode_path(path);
+            if *dir {
+                let on_path = current == path || current.strip_prefix(path.as_str()).is_some_and(|r| r.starts_with('/'));
+                let cur = current == path;
+                out.push_str(&format!(
+                    "<li><details{}><summary><a href=\"/view/{}/\"{}>{}/</a></summary>",
+                    if on_path { " open" } else { "" },
+                    esc(&enc),
+                    if cur { " class=\"cur\" aria-current=\"page\"" } else { "" },
+                    esc(name)
+                ));
+                render_level(path, children, more, current, out);
+                out.push_str("</details></li>");
+            } else {
+                let cur = current == path;
+                out.push_str(&format!(
+                    "<li><a href=\"/view/{}\"{}>{}</a></li>",
+                    esc(&enc),
+                    if cur { " class=\"cur\" aria-current=\"page\"" } else { "" },
+                    esc(name)
+                ));
+            }
+        }
+        if more.contains(folder) {
+            out.push_str(&format!("<li class=\"muted\"><a href=\"/view/{}{}\">more...</a></li>", esc(&render::encode_path(folder)), if folder.is_empty() { "" } else { "/" }));
+        }
+        out.push_str("</ul>");
+    }
+    let mut out = String::from("<nav class=\"side\" aria-label=\"Folders\"><details class=\"sidewrap\" open><summary>Folders</summary>");
+    render_level("", &children, &more, current, &mut out);
+    out.push_str("</details></nav>");
+    out
 }
 
 /// `GET /search?q=`: session users only. Share links have no search.
@@ -596,6 +713,15 @@ h2{font-size:1.15rem}
 .agent-hint{font-size:.8rem;word-break:break-all}
 .muted{color:var(--muted)}
 .error{color:var(--err)}
+.layout{display:flex;align-items:flex-start;gap:1rem;max-width:80rem;margin:0 auto}
+.layout main{flex:1;min-width:0;margin:0}
+.side{flex:0 0 16rem;max-width:16rem;padding:.8rem 0 1rem 16px;font-size:.9rem;overflow-wrap:anywhere}
+.side ul{list-style:none;margin:0;padding-left:.9rem}
+.side>details>ul{padding-left:0}
+.side summary{cursor:pointer}
+.side a{text-decoration:none}
+.side a.cur{font-weight:700}
+@media (max-width:760px){.layout{display:block}.side{max-width:none;padding:.5rem 16px;border-bottom:1px solid var(--line)}.side>details:not([open])>ul{display:none}}
 .listing{list-style:none;padding:0}
 .listing li{padding:.35rem 0;border-bottom:1px solid var(--line)}
 .hits li{padding:.4rem 0;border-bottom:1px solid var(--line)}

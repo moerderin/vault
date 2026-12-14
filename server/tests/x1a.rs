@@ -442,11 +442,16 @@ async fn only_the_listed_routes_answer_without_credentials() {
         if *method == "GET" {
             // F1: /.well-known/shelf answers 200 with the discovery document; SR5 #5: with no
             // `[peer] host` set (this fixture) it refuses with 403 instead of trusting Host.
-            assert!(matches!(r.status, StatusCode::OK | StatusCode::FORBIDDEN), "{pat}: {}", r.status);
+            let want_redirect = *pat == "/";
+            assert!(
+                if want_redirect { r.status == StatusCode::SEE_OTHER } else { matches!(r.status, StatusCode::OK | StatusCode::FORBIDDEN) },
+                "{pat}: {}",
+                r.status
+            );
         }
     }
     // Everything else is a plain 404/405.
-    for uri in ["/", "/admin", "/api", "/.env", "/mcp/", "/static/x", "/v1/admin/audit", "/shares.toml", "/shelf.toml", "/sessions.json", "/notes/projects/a.md"] {
+    for uri in ["/admin", "/api", "/.env", "/mcp/", "/static/x", "/v1/admin/audit", "/shares.toml", "/shelf.toml", "/sessions.json", "/notes/projects/a.md"] {
         for method in ["GET", "POST"] {
             let r = send(&app, method, uri, &[], "").await;
             assert!(matches!(r.status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED), "{method} {uri}: {}", r.status);

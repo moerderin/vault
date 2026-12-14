@@ -34,6 +34,7 @@ const fn r(path: &'static str, method: &'static str, uri: &'static str, body: &'
 fn table() -> Vec<Route> {
     vec![
         // Open on purpose.
+        r("/", "GET", "/", "", 303, true), // to /login (no session); never 200
         r("/healthz", "GET", "/healthz", "", 200, true),
         r("/llms.txt", "GET", "/llms.txt", "", 200, true),
         r("/skill.md", "GET", "/skill.md", "", 200, true),
@@ -179,7 +180,7 @@ async fn other_methods_never_open_a_route_and_unknown_paths_are_404() {
             );
         }
     }
-    for (i, uri) in ["/", "/admin", "/api", "/api/", "/v1", "/v1/peer", "/v1/peer/", "/v1/admin", "/.git/config", "/.env", "/metrics", "/debug", "/shelf.toml", "/sessions.json", "/shares.toml", "/peers.toml", "/identity.key", "/notes/projects/a.md", "/.well-known/", "/.well-known/security.txt", "/static/", "/static/shelf.js", "/v1/peer/op", "/v1/peer/other"].iter().enumerate() {
+    for (i, uri) in ["/admin", "/api", "/api/", "/v1", "/v1/peer", "/v1/peer/", "/v1/admin", "/.git/config", "/.env", "/metrics", "/debug", "/shelf.toml", "/sessions.json", "/shares.toml", "/peers.toml", "/identity.key", "/notes/projects/a.md", "/.well-known/", "/.well-known/security.txt", "/static/", "/static/shelf.js", "/v1/peer/op", "/v1/peer/other"].iter().enumerate() {
         for method in ["GET", "POST"] {
             let ip = format!("10.32.0.{}", i + 1);
             let resp = send(&app, method, uri, &[("x-forwarded-for", ip)], "{}").await;
@@ -301,4 +302,54 @@ async fn secrets_have_the_documented_formats_and_are_not_repeated() {
         assert!(b64url_ok(&n));
         assert!(nonces.insert(n));
     }
+}
+
+// ---- GET / sends the browser to login or to its home -------------------------------------------
+
+#[tokio::test]
+async fn root_redirects_to_login_or_home() {
+    let dir = web_setup("root_redirect");
+    let app = shelf::http::app(&dir).unwrap();
+    for method in ["GET", "HEAD"] {
+        let r = send(&app, method, "/", &[], "").await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{method}");
+        assert_eq!(r.header("location"), "/login");
+        assert!(r.body.is_empty());
+        assert_eq!(r.header("x-content-type-options"), "nosniff");
+        assert!(r.header("content-security-policy").contains("default-src 'self'"));
+        // Query text is never reflected, and a bad cookie is just "not signed in".
+        let r = send(&app, method, "/?next=//evil.example&x=%3Cb%3E", &[("cookie", "shelf_session=bogus".to_string())], "").await;
+        assert_eq!(r.header("location"), "/login");
+    }
+    let alice = login(&app, "alice", PW, "10.7.0.1").await;
+    for method in ["GET", "HEAD"] {
+        let r = send(&app, method, "/?next=//evil.example", &[cookie_header(&alice)], "").await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{method}");
+        assert_eq!(r.header("location"), "/view/");
+    }
+    // A user with no grants still gets the (empty) viewer, same as /view/.
+    // Other methods are untouched; unknown paths stay 404.
+    for method in ["POST", "PUT", "DELETE"] {
+        let r = send(&app, method, "/", &[cookie_header(&alice)], "").await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+    }
+    for uri in ["/nope", "//", "/index.html", "/home"] {
+        let r = send(&app, "GET", uri, &[cookie_header(&alice)], "").await;
+        assert!(matches!(r.status, StatusCode::NOT_FOUND), "{uri}: {}", r.status);
+    }
+}
+
+#[tokio::test]
+async fn root_is_rate_limited_like_every_route() {
+    let dir = web_setup("root_rate");
+    let app = shelf::http::app(&dir).unwrap();
+    let mut limited = false;
+    for _ in 0..2000 {
+        let r = send(&app, "GET", "/", &[("x-forwarded-for", "10.7.9.9".to_string())], "").await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "web gate did not apply to /");
 }
