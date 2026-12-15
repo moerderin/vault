@@ -385,3 +385,26 @@ Shelf is going on the public internet without a reverse proxy's access layer, so
 - Every response also carries `Permissions-Policy` (camera, microphone, geolocation, payment, usb, sensors, midi, display-capture, autoplay, xr all denied: `http::PERMISSIONS_POLICY`) and `Cross-Origin-Opener-Policy: same-origin`; handlers that set their own value keep it.
 - `shelf init --public` requires `--host`, writes `public_https = true` and `[peer] host`, and writes `trust_proxy` only as a comment (`# trust_proxy = []`) with a MUST-set note; the output ends with a reminder. With an existing `shelf.toml` nothing is changed (as before).
 - `config::public_warnings` now returns, whatever the bind address, two WARNING strings when `public_https = true`: `trust_proxy` empty, `[peer] host` unset. `shelf serve` prints them to stderr as `shelf: WARNING: ...` and still starts (no fail-closed; H1's refuse-to-start option was not taken). Non-public behaviour (non-loopback bind warnings) is unchanged. Test a10 in phase6_attacks now sets `[peer] host` in its "safe" config.
+
+## Z1 (2026-12-14): access requests and user management (PLANNED, docs only)
+Status: planned. Nothing here is built; code steps are Z0, A1 to A4, B1 to B7 in `docs/ACCESS-REQUESTS.md` section 15. Spec: `PROTOCOL.md` section 17. Each step flips its lines to implemented.
+
+Decisions of the user (2026-12-14), these override the design's defaults:
+- Introductions on: an unknown server may send an access request with no admin step on the target server (`[access] introductions = true`, peer status `introduced`, key pinned).
+- Read-only across unpaired servers. `readwrite` only for paired (`active`) peers. So `readwrite_needs_pairing` is refused at both ends (this replaces the design's "readwrite needs the verified-key tick" rule for unpaired servers).
+- The admin sees request metadata only (from, to, folders, status, counts), never the request text.
+- Requests live 14 days (`request_ttl_days = 14`, cap 30). Password invite links live 72 hours (`invite_ttl_hours = 72`).
+- No push: no email, ntfy or Home Assistant notice. The viewer banner and the inbox note are the only notices. (Server-to-server answer delivery stays; it is not a notice to a person.)
+- An agent may grant only with the token flag `answer_access` AND the confirmation code the human reads in the viewer. Deny and revoke need no code.
+
+Assumptions of the design (least confident first; full table in `docs/ACCESS-REQUESTS.md` section 17):
+- Uniform `202 pending` for unknown, blocking or full targets (no enumeration); the requester waits for expiry.
+- The `delegate = true` grant flag says what a user may hand out. New users get `<name>/` delegable by default; existing users get nothing until the admin sets it.
+- Answers cannot widen the request; direct grants without a request are viewer-only.
+- The notification note is `access-requests/<u2>/<id>.md` (server-written, read-only view, state lives in `<data>/access/requests.json`); an inbox note is a pointer, never an answer channel.
+- Mounts from introduced peers are per user and hidden from other users of the requesting server; admin-paired peers keep peer-wide aliases.
+- Admin pages need a password re-entry within 5 minutes for destructive actions, on top of Access and the session.
+- Invite links are handed over out of band, no email; minimum password 8; CLI `add-user` stays the bootstrap for the first admin and `shelf user invite NAME` is added.
+- Users and invites stay in `shelf.toml` and `invites.toml`; request state in `<data>/access/*.json`.
+- Answer delivery retries 1 min, 10 min, 1 h, 6 h, 24 h; polling is the fallback; token scopes keep today's meaning, so U1 may need a new token that includes the new `@alias/` root.
+- The admin of either server sees metadata in the audit log and can see the files on disk, but cannot answer for a user through the product.

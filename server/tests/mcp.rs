@@ -177,3 +177,47 @@ async fn unknown_tool_is_a_protocol_error() {
     .await;
     assert_eq!(v["error"]["code"], -32602);
 }
+
+#[tokio::test]
+async fn ordinary_tokens_do_not_see_or_call_admin_tools() {
+    let dir = setup("mcp_no_admin");
+    let app = shelf::http::app(&dir).unwrap();
+    let (_, v) = rpc(&app, Some(ALICE), json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"read"));
+    assert!(!names.iter().any(|n| n.starts_with("admin_")), "{names:?}");
+    let (is_error, payload) = tool(&app, ALICE, "admin_list_users", json!({})).await;
+    assert!(is_error);
+    assert_eq!(payload["error"], "forbidden");
+}
+
+#[tokio::test]
+async fn requester_access_tools_are_listed_for_every_token_with_plain_descriptions() {
+    let dir = setup("mcp_access_list");
+    let app = shelf::http::app(&dir).unwrap();
+    for token in [ALICE, BOB] {
+        let (_, v) = rpc(&app, Some(token), json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
+        let tools = v["result"]["tools"].as_array().unwrap();
+        for name in ["request_access", "list_my_access_requests", "access_request_status", "withdraw_access_request", "release_access", "list_access_requests", "answer_access_request"] {
+            let t = tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(t["inputSchema"]["type"], "object");
+        }
+        let desc = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["description"].as_str().unwrap().to_string();
+        let r = desc("request_access");
+        assert!(r.contains("HUMAN") && r.contains("untrusted") && r.contains("days") && r.contains("Do NOT poll"), "{r}");
+        let l = desc("list_my_access_requests");
+        assert!(l.contains("empty list means") && l.contains("untrusted") && l.contains("do not poll"), "{l}");
+        assert!(desc("access_request_status").contains("Do not call this in a loop"));
+    }
+}
+
+#[tokio::test]
+async fn request_access_without_a_peer_host_is_a_tool_error_not_a_crash() {
+    let dir = setup("mcp_access_nohost");
+    let app = shelf::http::app(&dir).unwrap();
+    let (is_error, v) = tool(&app, ALICE, "request_access", json!({"target":"zed@other.example","reason":"x"})).await;
+    assert!(is_error, "{v}");
+    let (is_error, v) = tool(&app, ALICE, "list_my_access_requests", json!({})).await;
+    // no peer host: the same refusal; never a panic
+    assert!(is_error || v["requests"].as_array().is_some_and(|a| a.is_empty()), "{v}");
+}

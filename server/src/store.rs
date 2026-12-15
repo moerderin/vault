@@ -442,7 +442,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Atomic replace: write a uniquely named temp file in the same folder, fsync it, rename it
 /// over the target, then fsync the folder so the rename survives a crash.
-fn write_atomic(abs: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(abs: &Path, bytes: &[u8]) -> Result<()> {
     let parent = abs
         .parent()
         .ok_or_else(|| ShelfError::internal("note has no parent folder"))?;

@@ -29,7 +29,7 @@ use crate::{
     peer::{
         client::PeerCall,
         mounts::{self, MountCtx},
-        registry::{valid_alias, PeerStatus, Registry},
+        registry::{valid_alias, Registry},
     },
     render::encode_path,
     store::Store,
@@ -181,11 +181,12 @@ fn state_of(e: &ShelfError) -> (LinkState, Option<String>) {
 /// setup problems (no `[peer] host`, unreadable registry), never for one broken link.
 pub fn resolve_links(store: &Store, token: &Token, links: &[WikiLink]) -> Result<Vec<PeerLink>> {
     let registry = Registry::load(store.data_dir())?;
+    let mine = mounts::visible_peers(&registry, &mounts::UserAliases::load(store.data_dir())?, &token.user);
     let mut seen = BTreeSet::new();
     let mut peer_links: Vec<(&WikiLink, &str, &str)> = Vec::new();
     for l in links {
         let Some((alias, note)) = split_target(&l.target) else { continue };
-        if !registry.peers.iter().any(|p| p.alias == alias && p.status != PeerStatus::Pending) {
+        if !mine.iter().any(|p| p.alias == alias) {
             continue; // not a mount alias: a local link
         }
         if seen.insert(l.target.clone()) && peer_links.len() < MAX_PEER_LINKS {
@@ -216,7 +217,7 @@ pub fn resolve_links(store: &Store, token: &Token, links: &[WikiLink]) -> Result
         let answers = mounts::block_on(async move { client.call_many(calls).await });
         for (&i, r) in call_for.iter().zip(answers) {
             let (link, alias, note) = peer_links[i];
-            let peer = ctx.registry.peer_by_alias(alias).map(|p| p.name.clone());
+            let peer = ctx.peer_for(&token.user, alias).ok().map(|p| p.name);
             out[i] = Some(match r {
                 Ok(v) => {
                     let remote = v.get("path").and_then(Value::as_str).unwrap_or(note).to_string();
@@ -251,7 +252,7 @@ fn prepare(ctx: &MountCtx, token: &Token, link: &WikiLink, alias: &str, note: &s
     if mounts::check_scope(token, &full, Access::Read).is_err() {
         return decided(LinkState::Forbidden, None, None);
     }
-    match ctx.active_peer(alias) {
+    match ctx.peer_for(&token.user, alias) {
         Ok(p) => Ok(PeerCall { peer: p.name.clone(), op: "read".into(), acting_user: ctx.acting_user(token), body: json!({ "path": rel }) }),
         Err(e) if e.kind == Kind::Forbidden => decided(LinkState::Forbidden, None, e.peer.as_deref()),
         Err(_) => decided(LinkState::NotFound, None, None),

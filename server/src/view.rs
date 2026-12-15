@@ -118,29 +118,31 @@ pub fn login_html(next: &str, csrf: &str, error: Option<&str>) -> String {
 }
 
 /// The account page: change own password. `message` is `(ok, text)`.
-pub(crate) fn account_response(headers: &HeaderMap, user: &str, status: StatusCode, message: Option<(bool, &str)>) -> Response {
+pub(crate) fn account_response(state: &AppState, headers: &HeaderMap, user: &str, status: StatusCode, message: Option<(bool, &str)>, top_html: &str) -> Response {
     let (csrf, set_cookie) = csrf_for(headers, util::is_https(headers));
     let note = message
         .map(|(ok, m)| format!("<p class=\"{}\" role=\"{}\">{}</p>", if ok { "ok" } else { "error" }, if ok { "status" } else { "alert" }, esc(m)))
         .unwrap_or_default();
     let body = format!(
-        "<h1>Account</h1><p class=\"muted\">Logged in as {user}.</p><h2>Change password</h2>{note}\
+        "<h1>Account</h1><p class=\"muted\">Logged in as {user}.</p>{top_html}{note}<h2>Change password</h2>\
 <form class=\"login\" method=\"post\" action=\"/account/password\">\
 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
 <label>Current password <input name=\"current_password\" type=\"password\" autocomplete=\"current-password\" required></label>\
 <label>New password (at least {min} characters) <input name=\"new_password\" type=\"password\" autocomplete=\"new-password\" minlength=\"{min}\" required></label>\
 <label>New password again <input name=\"confirm_password\" type=\"password\" autocomplete=\"new-password\" minlength=\"{min}\" required></label>\
 <button type=\"submit\">Change password</button></form>\
-<p class=\"muted\">Your other logins end when you change it. Agent tokens are not affected.</p>",
+<p class=\"muted\">Your other logins end when you change it. Agent tokens are not affected.</p>{tokens}<p><a href=\"/account/access\">Ask another server for access</a> · <a href=\"/access\">Requests to you</a></p>",
         user = esc(user),
+        tokens = crate::webtokens::section_html(&state.config(), user, &csrf),
         csrf = esc(&csrf),
         min = auth::MIN_PASSWORD_LEN,
     );
-    let access = Access::Session {
-        token: crate::config::Token { label: format!("session:{user}"), user: user.to_string(), sha256: String::new(), grants: Vec::new() },
-        user: user.to_string(),
-    };
-    let html = shell_with_head("Account", "", &nav_for(&access, &csrf), &body);
+    let token = state.config().session_principal(user).unwrap_or(crate::config::Token { label: format!("session:{user}"), user: user.to_string(), sha256: String::new(), grants: Vec::new() });
+    crate::admin_view::note_role(&state.config(), user);
+    crate::access::view::note_pending(&state.data_dir, &state.config(), user);
+    let access = Access::Session { token, user: user.to_string() };
+    let side = sidebar(state, &access, "");
+    let html = shell_side("Account", "", &nav_for(&access, &csrf), &body, &side);
     let mut extra = Vec::new();
     if let Some(c) = set_cookie {
         extra.push(("set-cookie", c));
@@ -152,6 +154,8 @@ pub(crate) fn account_response(headers: &HeaderMap, user: &str, status: StatusCo
 pub struct AccountQuery {
     #[serde(default)]
     pub changed: Option<String>,
+    #[serde(default)]
+    pub revoked: Option<String>,
 }
 
 /// `GET /account`: session users only.
@@ -162,8 +166,12 @@ pub async fn account_page(
 ) -> Response {
     blocking(move || match auth::session_user(&state, &headers) {
         Some(user) => {
-            let msg = q.changed.is_some().then_some((true, "Password changed."));
-            account_response(&headers, &user, StatusCode::OK, msg)
+            let msg = if q.changed.is_some() {
+                Some((true, "Password changed."))
+            } else {
+                q.revoked.is_some().then_some((true, "Token revoked."))
+            };
+            account_response(&state, &headers, &user, StatusCode::OK, msg, "")
         }
         None => {
             let mut resp = respond(StatusCode::SEE_OTHER, String::new(), &[]);
@@ -238,6 +246,8 @@ fn identify(state: &AppState, headers: &HeaderMap, share_param: Option<&str>, ip
     }
     let user = auth::session_user(state, headers).ok_or(Denied::Login)?;
     let token = state.config().session_principal(&user).ok_or(Denied::Login)?;
+    crate::admin_view::note_role(&state.config(), &user);
+    crate::access::view::note_pending(&state.data_dir, &state.config(), &user);
     Ok(Access::Session { token, user })
 }
 
@@ -395,13 +405,29 @@ fn nav_for(access: &Access, csrf: &str) -> String {
     match access {
         Access::Session { user, .. } => format!(
             "<form class=\"search\" method=\"get\" action=\"/search\"><input name=\"q\" type=\"search\" placeholder=\"Search\" aria-label=\"Search\"></form>\
-<a class=\"who\" href=\"/account\">{}</a>\
+{admin}{pending}<a class=\"who\" href=\"/account\">{}</a>\
 <form method=\"post\" action=\"/logout\" class=\"logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button type=\"submit\">Log out</button></form>",
             esc(user),
-            esc(csrf)
+            esc(csrf),
+            admin = crate::admin_view::nav_link(user),
+            pending = crate::access::view::nav_link(user),
         ),
         Access::Share { .. } => "<span class=\"who\">Shared view (read only)</span>".to_string(),
     }
+}
+
+/// A page with the viewer shell, the sidebar tree and a form token (`body` gets the token that
+/// the page's forms must carry). `status` is the response status.
+pub(crate) fn page_with_csrf(state: &AppState, headers: &HeaderMap, access: &Access, status: StatusCode, title: &str, body: impl FnOnce(&str) -> String) -> Response {
+    let (csrf, set_cookie) = csrf_for(headers, util::is_https(headers));
+    let body = body(&csrf);
+    let side = sidebar(state, access, "");
+    let html = shell_side(title, "", &nav_for(access, &csrf), &body, &side);
+    let mut extra = Vec::new();
+    if let Some(c) = set_cookie {
+        extra.push(("set-cookie", c));
+    }
+    respond(status, html, &extra)
 }
 
 pub(crate) fn page_response(headers: &HeaderMap, access: &Access, title: &str, body: &str) -> Response {
@@ -719,6 +745,8 @@ h2{font-size:1.15rem}
 .agent-hint{font-size:.8rem;word-break:break-all}
 .muted{color:var(--muted)}
 .error{color:var(--err)}
+.untrusted{white-space:pre-wrap;overflow-wrap:anywhere;margin:.4rem 0;padding:.5rem .8rem;border-left:3px solid var(--err);background:var(--code)}
+.codebox{font:1.3rem/1.2 ui-monospace,monospace;letter-spacing:.2em;padding:.1rem .5rem;background:var(--code);border:1px solid var(--line);border-radius:6px}
 .layout{display:flex;align-items:flex-start;gap:1rem;max-width:80rem;margin:0 auto}
 .layout main{flex:1;min-width:0;margin:0}
 .side{flex:0 0 16rem;max-width:16rem;padding:.8rem 0 1rem 16px;font-size:.9rem;overflow-wrap:anywhere}
@@ -749,6 +777,8 @@ h2{font-size:1.15rem}
 .wiki-missing{color:var(--muted);text-decoration:underline dotted}
 .backlinks{margin-top:2rem;border-top:1px solid var(--line);padding-top:.5rem}
 .login{display:flex;flex-direction:column;gap:.8rem;max-width:22rem}
+.tokens{border-collapse:collapse;display:block;overflow-x:auto;max-width:100%}.tokens th,.tokens td{text-align:left;padding:.25rem .6rem;border-bottom:1px solid var(--line)}.tokens form{margin:0}
+fieldset{border:1px solid var(--line);padding:.4rem .8rem}.opt{display:block}.newtoken{border:2px solid var(--line);padding:0 1rem;margin:1rem 0}.tokenbox{width:100%;max-width:40rem;font-family:monospace}
 .login label{display:flex;flex-direction:column;gap:.25rem;color:var(--muted)}
 .login input{font:inherit;padding:.5rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
 @media (max-width:600px){main{padding:.8rem 16px 2rem}h1{font-size:1.35rem}.who{display:none}}

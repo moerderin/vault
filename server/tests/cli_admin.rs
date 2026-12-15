@@ -185,3 +185,37 @@ fn admin_rule_and_set_password_and_expiry() {
     let (st, _) = post(srv.port, "/api/read", &token, r#"{"path":"a/x.md"}"#);
     assert_eq!(st, 401);
 }
+
+#[test]
+fn user_invite_list_disable_enable_delete_cli() {
+    let d = data_dir("user-cmds");
+    ok(&d, &["add-user", "sam", "--role", "owner"], Some("correct horse\n"));
+    ok(&d, &["add-user", "nick", "--as", "sam"], Some("correct horse\n"));
+    // invite for an account that has a password is a reset invite; link printed once, only hash kept
+    let out = ok(&d, &["user", "invite", "nick", "--as", "sam", "--host", "shelf.example"], None);
+    assert!(out.contains("reset-password") && out.contains("https://shelf.example/invite/inv_"), "{out}");
+    let token = out.split("/invite/").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    let secret = token.split_once('.').unwrap().1.to_string();
+    let invites = fs::read_to_string(d.join("invites.toml")).unwrap();
+    assert!(invites.contains("reset-password") && !invites.contains(&secret));
+    // list shows the open invite
+    let l = ok(&d, &["user", "list", "--as", "sam"], None);
+    assert!(l.contains("nick\tmember\tactive\tpassword\tgrants=0\ttokens=0\tinvites=1"), "{l}");
+    // last admin guard through the CLI
+    let (s, _, e) = cli(&d, &["user", "disable", "sam", "--as", "sam"], None);
+    assert!(!s && e.contains("last active admin"), "{e}");
+    // delete needs disabled and --confirm
+    let (s, _, e) = cli(&d, &["user", "delete", "nick", "--confirm", "nick", "--as", "sam"], None);
+    assert!(!s && e.contains("must be disabled"), "{e}");
+    ok(&d, &["user", "disable", "nick", "--as", "sam"], None);
+    assert!(ok(&d, &["user", "list", "--as", "sam"], None).contains("nick\tmember\tdisabled"));
+    ok(&d, &["user", "enable", "nick", "--as", "sam"], None);
+    ok(&d, &["add-token", "nick", "t1", "--as", "sam"], None);
+    ok(&d, &["user", "disable", "nick", "--as", "sam"], None);
+    let (s, _, e) = cli(&d, &["user", "delete", "nick", "--as", "sam"], None);
+    assert!(!s && e.contains("--confirm"), "{e}");
+    let out = ok(&d, &["user", "delete", "nick", "--confirm", "nick", "--as", "sam"], None);
+    assert!(out.contains("1 token(s), 1 invite(s) removed"), "{out}");
+    assert!(!ok(&d, &["user", "list", "--as", "sam"], None).contains("nick"));
+    assert!(!ok(&d, &["list-tokens", "--as", "sam"], None).contains("t1"));
+}

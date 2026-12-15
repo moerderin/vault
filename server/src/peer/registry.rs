@@ -34,16 +34,21 @@ pub enum PeerStatus {
     Pending,
     Active,
     Revoked,
+    /// Known only through an access request (ACCESS-REQUESTS.md section 8): pinned key, no admin
+    /// approval. May send `access/*` messages and act as a user holding a delegated grant; its
+    /// access is capped at `read`. An older binary that meets this value fails closed.
+    Introduced,
 }
 
 impl PeerStatus {
-    pub const OPTIONS: &'static [&'static str] = &["pending", "active", "revoked"];
+    pub const OPTIONS: &'static [&'static str] = &["pending", "active", "revoked", "introduced"];
 
     pub fn as_str(self) -> &'static str {
         match self {
             PeerStatus::Pending => "pending",
             PeerStatus::Active => "active",
             PeerStatus::Revoked => "revoked",
+            PeerStatus::Introduced => "introduced",
         }
     }
 
@@ -53,6 +58,7 @@ impl PeerStatus {
             "pending" => Ok(PeerStatus::Pending),
             "active" => Ok(PeerStatus::Active),
             "revoked" => Ok(PeerStatus::Revoked),
+            "introduced" => Ok(PeerStatus::Introduced),
             other => Err(ShelfError::bad_request(format!(
                 "unknown status {other:?}; valid options: {}",
                 Self::OPTIONS.join(", ")
@@ -123,6 +129,23 @@ pub struct Peer {
     pub last_seen: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_history: Vec<KeyRecord>,
+    /// Introduced peers only (ACCESS-REQUESTS.md 6.1): when, through which request id, and for
+    /// which local user the record was made, whether that user confirmed the key out of band,
+    /// and how the mount alias is scoped (`"user"`: visible to `introduced_for` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduced_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduced_via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduced_for: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub key_confirmed_by_user: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_scope: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,17 +376,74 @@ impl Registry {
             approved_by: None,
             last_seen: None,
             key_history: history,
+            introduced_at: None,
+            introduced_via: None,
+            introduced_for: None,
+            key_confirmed_by_user: false,
+            alias_scope: None,
         });
         Ok(self.peers.last().expect("just pushed"))
+    }
+
+    /// Record a server met through an access request, as `introduced` (pinned key, alias scoped
+    /// to `for_user`). The caller has already proven the key (signature plus `.well-known`). A
+    /// known peer (any status but `revoked`) must present the same key and is returned
+    /// unchanged; a different key is `key_mismatch`. A revoked peer cannot be introduced again.
+    pub fn add_introduced(&mut self, name: &str, public: &str, alias: Option<&str>, local_users: &[String], for_user: &str, via: &str, now: u64) -> Result<&Peer> {
+        if !valid_peer_name(name) {
+            return Err(ShelfError::bad_request("peer name must be a lowercase DNS host"));
+        }
+        let key = identity::decode_public(public)?;
+        let public = base64_url(&key.to_bytes());
+        if let Some(p) = self.peer(name) {
+            if p.status == PeerStatus::Revoked {
+                return Err(ShelfError::forbidden(format!("peer {name} is revoked")).with_peer(name));
+            }
+            if p.public != public {
+                return Err(ShelfError::key_mismatch(format!("peer {name} is already known with a different key")).with_peer(name));
+            }
+            return Ok(self.peer(name).expect("exists"));
+        }
+        let alias = match alias {
+            Some(a) => a.to_string(),
+            None => default_alias(name),
+        };
+        self.check_alias(&alias, local_users, None)?;
+        let fingerprint = identity::fingerprint_hex(&key.to_bytes());
+        self.peers.push(Peer {
+            name: name.to_string(),
+            public,
+            fingerprint,
+            status: PeerStatus::Introduced,
+            alias,
+            created_at: now,
+            approved_at: None,
+            approved_by: None,
+            last_seen: None,
+            key_history: Vec::new(),
+            introduced_at: Some(now),
+            introduced_via: Some(via.to_string()),
+            introduced_for: Some(for_user.to_string()),
+            key_confirmed_by_user: false,
+            alias_scope: Some("user".to_string()),
+        });
+        Ok(self.peers.last().expect("just pushed"))
+    }
+
+    /// The user ticked "I verified the key out of band" (advisory; needed for readwrite).
+    pub fn set_key_confirmed(&mut self, name: &str) -> Result<()> {
+        self.peer_mut(name)?.key_confirmed_by_user = true;
+        Ok(())
     }
 
     /// Admin approval: `pending` becomes `active`.
     pub fn approve(&mut self, name: &str, by: &str, now: u64) -> Result<&Peer> {
         let p = self.peer_mut(name)?;
-        if p.status != PeerStatus::Pending {
-            return Err(ShelfError::conflict(format!("peer {name} is {}, only pending peers can be approved", p.status.as_str())));
+        if !matches!(p.status, PeerStatus::Pending | PeerStatus::Introduced) {
+            return Err(ShelfError::conflict(format!("peer {name} is {}, only pending or introduced peers can be approved", p.status.as_str())));
         }
         p.status = PeerStatus::Active;
+        p.alias_scope = None;
         p.approved_at = Some(now);
         p.approved_by = Some(by.to_string());
         Ok(self.peer(name).expect("exists"))
@@ -398,8 +478,8 @@ impl Registry {
     pub fn replace_key(&mut self, name: &str, new_public: &str, now: u64, overlap_secs: u64) -> Result<()> {
         let key = identity::decode_public(new_public)?;
         let p = self.peer_mut(name)?;
-        if p.status != PeerStatus::Active {
-            return Err(ShelfError::conflict(format!("peer {name} is {}, only active peers can rotate", p.status.as_str())));
+        if !matches!(p.status, PeerStatus::Active | PeerStatus::Introduced) {
+            return Err(ShelfError::conflict(format!("peer {name} is {}, only active or introduced peers can rotate", p.status.as_str())));
         }
         let new_b64 = base64_url(&key.to_bytes());
         if new_b64 == p.public {

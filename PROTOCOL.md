@@ -376,3 +376,87 @@ Each item of section 15 is answered below, in order. All are ASSUMPTIONs and can
 | A16.5 | `peer.allow_http_loopback` default false; refused for non-loopback hosts | high |
 | A16.6 | Share links on mounts are created and served by the owner's server, read-only, exact target | high |
 | A16.7 | Tools are local only, no `bm_*` aliases; `find` is not forwarded | high |
+
+## 17. Access requests (`shelf-access/1`)
+
+**Status (2026-12-14): implemented** (steps Z0, B1 to B6; B7 end-to-end tests). The design is `docs/ACCESS-REQUESTS.md`. A server with `[access] enabled = false` answers `403 access_disabled`. Review fixes: the security review.
+
+Decisions of the user (2026-12-14) that shape this section: introductions from unpaired servers are on; across unpaired servers only `read` can be requested and granted; `readwrite` only for paired (`active`) peers; the admin of a server sees request metadata only, never the text; a request lives 14 days; a password invite lives 72 hours; no push to phones or email (the viewer banner and the inbox note are the only notices); an agent may grant only with the confirmation code that the human reads in the viewer. Everything else is an ASSUMPTION (`docs/ACCESS-REQUESTS.md` section 17).
+
+Terms: **S1, U1** request; **S2, U2** answer (`u2@s2.example`). A request is not a pairing and not a grant. An **introduced** peer is a server known only through an access request (peer status `introduced`, new next to `pending|active|revoked`).
+
+### 17.1 Common rules
+
+- Version: signed messages keep `tag="shelf/1"`; every body carries `"v": 1`. A server without these routes answers 404 and the requester shows "that server does not support access requests". The messages are additive: `shelf/1` peers are unaffected.
+- All six messages are `POST`, JSON, signed as section 3. `shelf-acting-user` is required on `request`, `status`, `withdraw` and `release`. It is omitted on `answer` and `revoked`; the signer is the server.
+- Body cap 8 KiB, strict schema (unknown fields are `bad_request`), no control characters except `\n` in text.
+- Responses carry ids, statuses and typed errors only. They never echo request contents and never name a folder of the target user.
+- Rate limit class `access` (section 12): 10 per minute per `(peer, acting user)`, 30 per minute per peer, plus the introduction limits of 17.4.
+- Access across an `introduced` peer is limited to `read`. A `readwrite` request to a server that is not an `active` peer is refused at S1 with `forbidden` (`readwrite_needs_pairing`) and refused again at S2.
+
+### 17.2 Messages
+
+**`POST /v1/peer/access/request`** (S1 to S2).
+
+```json
+{"v":1,"request_id":"ar_01J...","to":"u2","from":"u1@s1.example",
+ "paths":["projects/demo/"],"ask_available":false,"level":"read",
+ "reason":"For the design review","duration_days":30,"expires_in_days":14,
+ "intro":{"public":"<base64url ed25519>","fingerprint":"..."}}
+```
+
+- `to` follows the user-name rule. `paths`: at most 5, each at most 200 bytes, normalized, no `..`, not absolute, no `@` prefix (mounts cannot be requested). `ask_available` true or empty `paths` means "tell me what I may have". `level` is `read` or `readwrite`. `reason` at most 500 bytes UTF-8. `duration_days` 1 to 365 or null. `expires_in_days` 1 to 30, default 14, capped by S2. `from` must equal the signed `shelf-acting-user`; S2 takes the sender from the header, never from the body. `intro` is read only when S2 has no peer record, and ignored (not an error) otherwise.
+- Reply `202 {"v":1,"request_id":"...","status":"pending"}`. The reply and its timing are the same whether `to` exists, accepts requests, blocks the sender or is full (17.4 step 7). A repeated `request_id` from the same key returns the stored reply and does nothing else.
+
+**`POST /v1/peer/access/status`** (S1 to S2, polling).
+`{"v":1,"request_id":"ar_..."}`. Reply `{"v":1,"request_id":"...","status":"pending|granted|denied|expired|withdrawn|revoked","answered_at":...,"grants":[{"grant_id","folder","access","expires_at"}],"message":"..."}`. Only the signing server and acting user that created the request get a reply; any other id is `404 not_found`. A silently dropped request (17.4 step 7) answers `pending`, then `expired`. S1 polls with backoff (1 min, 5 min, 30 min, then every 6 h) until the answer arrives or the request expires.
+
+**`POST /v1/peer/access/answer`** (S2 to S1).
+Signed by S2, no acting user. `{"v":1,"request_id","status":"granted|denied|expired|revoked","grants":[...],"message","answered_at"}`. S1 accepts it only if the signer is a known peer (`active` or `introduced`) whose host is the request's target host, the request exists and is `pending` or `granted`, and the signature is fresh. `grants` is informational: the authority for access stays S2's `grants` operation (section 6). Reply `200 {"ok":true}`, idempotent by `(request_id, status)`. S2 retries a failed delivery after 1 min, 10 min, 1 h, 6 h and 24 h, then stops; polling still works. A different answer after a final one is `409 already_answered`.
+
+**`POST /v1/peer/access/withdraw`** (S1 to S2).
+`{"v":1,"request_id"}`. A `pending` request becomes `withdrawn`. A granted request is not undone by it.
+
+**`POST /v1/peer/access/release`** (S1 to S2).
+`{"v":1,"request_id"}`. The requester gives the access up. S2 revokes the grants created by that request and sets it `withdrawn`.
+
+**`POST /v1/peer/access/revoked`** (S2 to S1).
+`{"v":1,"request_id","grant_id","folder","reason":"revoked|expired","at"}`. Sent when U2, the admin or the sweeper ends a delegated grant. Informational: S1 refreshes its mount cache, marks the request `revoked` and tells U1. Access stopped at S2 at the moment of revoke (section 9).
+
+### 17.3 Introduction
+
+There is no separate message: it is `request` with `intro`. S1 first fetches `https://<s2>/.well-known/shelf`, shows U1 the key fingerprint in 4-character groups, and records S2 as `introduced` (pinned key, `introduced_for = u1`, mount alias scoped to u1). S2 fetches `https://<s1>/.well-known/shelf` and requires the served key to equal `intro.public` and the host to equal the key id host (SSRF rules: https only, no redirects, 5 s, 8 KiB, `ip_allowed`, negative cache 1 h). This proves the host serves that key under valid TLS. It does not prove the person. U2 sees the fingerprint and may confirm it out of band (`key_confirmed_by_user`, advisory). An `introduced` peer can only send `access/*` messages, receive pushes, and call operations as an acting user who holds a delegated grant. It may be upgraded to `active` by the two admins with the pairing flow of section 2. A request signed by another key for a known host is `key_mismatch`. The 24 h block of that host is deliberately not implemented (accepted risk, the security review); the per-IP gate and rate limits bound the abuse. The target confirms a requester's key with `POST /access/{id}/confirm-key` (the user types the fingerprint).
+
+### 17.4 Order of checks on S2 (`request`)
+
+Steps 1 to 6 run before the target user is looked up.
+
+1. `[access] enabled` and `introductions` (kill switches). Off: `403 access_disabled`, uniform.
+2. Per-IP gate, global new-host budget, host blocklist.
+3. Body cap, content type, strict schema, field caps.
+4. Signature (section 3); unknown host: the introduction fetch of 17.3. The peer record is created only at step 10.
+5. Replay (nonce, section 3) and `request_id` idempotency.
+6. Acting-user host equals signer host; `from` equals it.
+7. Target: user exists, active, accepts requests, sender not blocked or outside the allow list. Any failure stores nothing visible and replies exactly as for success (`202 pending`).
+8. Limits: per sender user 5 pending to one target and 20 requests per day; per sender host 10 pending per target and 50 in total; per target user 20 pending; global 500. A sender over the sender-wide budget gets `429 rate_limited` (says nothing about users). A duplicate pending request returns the existing id.
+9. Paths validated syntactically; `readwrite` refused unless the sender is an `active` peer (and `[access] allow_readwrite`); duration capped by U2's `max_duration_days`.
+10. Persist, create the `introduced` record if needed, write the notification note, audit `access.request.in`, reply `202`.
+
+S2 reads no folder of U2 before U2 answers.
+
+### 17.5 Answering and delegation (S2, local)
+
+- Only U2 answers: in the viewer, or through MCP tools with a token. Not the admin, not another user. An inbox note is never an answer channel.
+- `grant` through a token needs the token flag `answer_access` AND the one-time confirmation code the viewer shows U2 (HTML only; stored as SHA-256; never in notes, MCP output or the audit log; three wrong codes close the agent path for that request). `deny`, `snooze` and revoke need no code, but every MCP access tool (list, answer, snooze, revoke) needs the flag `answer_access` and is limited to requests inside the token's scope. A viewer session needs no code.
+- U2 may narrow the request (fewer folders, lower level, shorter duration) but not widen it. For `ask_available` U2 picks the folders.
+- U2 may hand out only folders covered by one of U2's own grants with `delegate = true`, at most the same level, never `""`, `@` mounts or server folders. All or nothing; failure is `forbidden` with reason `not_delegable`, and the push never carries it.
+- Each result is a peer grant with `granted_by = u2`, `request_id`, `delegated = true`. On every peer call the effective access is that grant intersected with the granter's current delegable grants, so removing or disabling the granter stops it on the next call (extends section 4).
+- Requests expire after 14 days by default (cap 30). State changes are compare-and-set on `status` under one lock.
+
+### 17.6 Errors added
+
+`access_disabled` (403), `blocked` (reason of `forbidden`), `readwrite_needs_pairing` (reason of `forbidden`), `already_answered` (409), `not_delegable` (reason of `forbidden`, shown to U2 only). An unknown target user is never an error. Others reuse section 7.
+
+### 17.7 Changes to other sections
+
+Section 2: peer status `introduced`. Section 4: `granted_by`, `delegated` and the effective-access rule. Section 12: class `access`. Section 13: audit actions `access.request.in|out`, `access.answer`, `access.revoke`, `invite.*`. Section 16.2: introduced mounts are per user and hidden from other users of S1. 

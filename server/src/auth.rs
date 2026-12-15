@@ -194,6 +194,13 @@ fn clear_session_cookie(secure: bool) -> String {
 /// How often a session's `last_seen` is written back (and persisted), at most.
 const TOUCH_SECS: u64 = 300;
 
+/// May this token grant access requests? Only with the token flag `answer_access` (ACCESS-REQUESTS.md
+/// D8). Even then a grant needs the confirmation code the user reads in the viewer
+/// (`access::answer`).
+pub fn token_may_answer(cfg: &Config, token: &crate::config::Token) -> bool {
+    cfg.token_answer_access.contains(&token.label)
+}
+
 /// The user name behind the request's session cookie, if the session is live (inside both the
 /// idle and the absolute limit), the user still exists, and the user's password hash is the
 /// one the session was made under.
@@ -463,7 +470,7 @@ impl LoginGuard {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -513,7 +520,7 @@ pub fn save_sessions(data_dir: &Path, map: &HashMap<String, Session>) {
 }
 
 /// Serializes the config rewrite done by a rehash.
-static CONFIG_REWRITE: Mutex<()> = Mutex::new(());
+pub(crate) static CONFIG_REWRITE: Mutex<()> = Mutex::new(());
 
 /// Replace `old` by `new` as `user`'s password hash in `shelf.toml`, only if the file still
 /// holds `old` (a concurrent `set-password` wins). Failures are logged, never fatal.
@@ -834,7 +841,7 @@ pub async fn password_post(
         if is_json {
             json_error(status, code, msg)
         } else {
-            view::account_response(&headers, user, status, Some((false, msg)))
+            view::account_response(&state, &headers, user, status, Some((false, msg)), "")
         }
     };
     let parsed: std::result::Result<PasswordIn, String> = if is_json {

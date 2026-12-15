@@ -65,10 +65,13 @@ pub enum OpClass {
     Write,
     Search,
     Share,
+    /// `access/*` messages (ACCESS-REQUESTS.md 7.1): not an operation on a folder, so it has no
+    /// `of_op` name; the access routes charge it directly.
+    Access,
 }
 
 impl OpClass {
-    pub const CLASS_OPTIONS: &'static [&'static str] = &["read", "write", "search", "share"];
+    pub const CLASS_OPTIONS: &'static [&'static str] = &["read", "write", "search", "share", "access"];
     /// Operation names accepted by `of_op` (PROTOCOL section 6).
     pub const OP_OPTIONS: &'static [&'static str] =
         &["whoami", "grants", "list", "read", "write", "edit", "append", "move", "delete", "search", "share.create", "share.revoke"];
@@ -79,6 +82,7 @@ impl OpClass {
             OpClass::Write => "write",
             OpClass::Search => "search",
             OpClass::Share => "share",
+            OpClass::Access => "access",
         }
     }
 
@@ -103,6 +107,7 @@ impl OpClass {
             "write" => Ok(OpClass::Write),
             "search" => Ok(OpClass::Search),
             "share" => Ok(OpClass::Share),
+            "access" => Ok(OpClass::Access),
             other => Err(ShelfError::bad_request(format!(
                 "unknown operation class {other:?}; valid options: {}",
                 Self::CLASS_OPTIONS.join(", ")
@@ -126,6 +131,8 @@ pub struct LimitConfig {
     pub write: Rate,
     pub search: Rate,
     pub share: Rate,
+    /// `access/*` messages per (peer, acting user): 10 per minute (ACCESS-REQUESTS.md 7.1).
+    pub access: Rate,
     pub token: Rate,
     /// Most buckets kept per kind. When full, idle (full) buckets are dropped first; if none can
     /// be dropped the call is refused with `overloaded` (fail closed).
@@ -142,6 +149,7 @@ impl Default for LimitConfig {
             write: Rate { per_min: 30, burst: 30 },
             search: Rate { per_min: 20, burst: 20 },
             share: Rate { per_min: 5, burst: 5 },
+            access: Rate { per_min: 10, burst: 10 },
             token: Rate { per_min: 120, burst: 30 },
             max_entries: 10_000,
         }
@@ -155,6 +163,7 @@ impl LimitConfig {
             OpClass::Write => self.write,
             OpClass::Search => self.search,
             OpClass::Share => self.share,
+            OpClass::Access => self.access,
         }
     }
 }

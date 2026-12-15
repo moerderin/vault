@@ -7,10 +7,11 @@ use std::{
 
 use shelf::{
     auth,
-    config::{allows, now_secs, check_token_strength, hash_token, sha256_hex, Access, Config, Grant, Role, Token, User},
+    config::{now_secs, check_token_strength, hash_token, sha256_hex, Access, Config, Grant, Role},
     http,
+    invites::{self, InviteKind, InviteStore},
     paths,
-    util::{b64url, random_bytes},
+    users_admin,
 };
 
 const USAGE: &str = "usage:
@@ -25,6 +26,8 @@ const USAGE: &str = "usage:
   shelf new-token --user U --root P[,P] --access read|readwrite --label L [--expires-days N] [--as ADMIN] [--data DIR]
   shelf list-tokens [--user U]  |  shelf revoke-token LABEL (or --label L)
   shelf grant add|list|rm --user U --folder F --access A     (rm and list need no --access)
+  shelf user invite NAME [--as ADMIN] [--host H] [--ttl-hours N] [--data DIR]   (one-time link to set or reset the password; shown once)
+  shelf user list | disable NAME | enable NAME | delete NAME --confirm NAME [--as ADMIN] [--data DIR]
   shelf hash-token                              (token on stdin, min 32 chars, prints sha256)
   Once any admin user exists, user/grant commands need --as <admin>. There is no web admin.
   shelf peer ...  |  shelf inbox ...            (federation; inbox: setup --a U --b U [--pattern inbox/to-{name}/] [--archive {name}/mail-archive/|off])
@@ -49,6 +52,7 @@ async fn main() {
         Some("list-tokens") => with_config(&args[2..], cmd_list_tokens),
         Some("revoke-token") => with_config(&args[2..], cmd_revoke_token),
         Some("add-token") => with_config(&args[2..], cmd_add_token),
+        Some("user") => with_config(&args[2..], cmd_user),
         Some("hash-token") => hash_token_cmd(),
         Some("new-token") if args[2..].is_empty() => new_token_cmd(),
         Some("new-token") => with_config(&args[2..], cmd_new_token),
@@ -76,6 +80,8 @@ struct Opts {
     role: Option<String>,
     expires_days: Option<String>,
     host: Option<String>,
+    confirm: Option<String>,
+    ttl_hours: Option<String>,
     public: bool,
 }
 
@@ -95,6 +101,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         role: None,
         expires_days: None,
         host: None,
+        confirm: None,
+        ttl_hours: None,
         public: false,
     };
     let mut i = 0;
@@ -114,7 +122,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 o.bind = Some(args.get(i + 1).ok_or("--bind needs ADDR")?.clone());
                 i += 1;
             }
-            "--user" | "--root" | "--access" | "--label" | "--folder" | "--role" | "--expires-days" | "--host" => {
+            "--user" | "--root" | "--access" | "--label" | "--folder" | "--role" | "--expires-days" | "--host" | "--confirm" | "--ttl-hours" => {
                 let v = args.get(i + 1).ok_or_else(|| format!("{} needs a value", args[i]))?.clone();
                 match args[i].as_str() {
                     "--user" => o.user = Some(v),
@@ -124,6 +132,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                     "--folder" => o.folder = Some(v),
                     "--role" => o.role = Some(v),
                     "--host" => o.host = Some(v),
+                    "--confirm" => o.confirm = Some(v),
+                    "--ttl-hours" => o.ttl_hours = Some(v),
                     _ => o.expires_days = Some(v),
                 }
                 i += 1;
@@ -257,19 +267,14 @@ fn cmd_add_user(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, Stri
     if cfg.user(&name).is_some() {
         return Err(format!("user '{name}' already exists (use set-password)"));
     }
+    let role = match o.role.as_deref() {
+        Some("owner") => Role::Admin,
+        Some("member") | None => if o.admin { Role::Admin } else { Role::User },
+        Some(other) => return Err(format!("role must be 'owner' or 'member', not '{other}'")),
+    };
     let pw = read_password("New password: ")?;
     let hash = auth::hash_password(&pw).map_err(|e| e.message)?;
-    cfg.users.push(User {
-        name: name.clone(),
-        role: match o.role.as_deref() {
-            Some("owner") => Role::Admin,
-            Some("member") | None => if o.admin { Role::Admin } else { Role::User },
-            Some(other) => return Err(format!("role must be 'owner' or 'member', not '{other}'")),
-        },
-        quota_mb: None,
-        password_hash: Some(hash),
-        grants: Vec::new(),
-    });
+    users_admin::create_user_with_hash(cfg, &name, role, hash, o.acting.as_deref(), now_secs()).map_err(|e| e.message)?;
     Ok(format!("added user {name}"))
 }
 
@@ -280,9 +285,7 @@ fn cmd_set_password(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, 
     }
     let pw = read_password("New password: ")?;
     let hash = auth::hash_password(&pw).map_err(|e| e.message)?;
-    if let Some(u) = cfg.users.iter_mut().find(|u| u.name == name) {
-        u.password_hash = Some(hash);
-    }
+    users_admin::set_password_hash(cfg, &name, hash).map_err(|e| e.message)?;
     // The running server ends this user's sessions on its own: a session carries a fingerprint
     // of the password hash it was made under.
     Ok(format!("password set for {name}"))
@@ -294,15 +297,7 @@ fn cmd_grant(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, String>
         _ => return Err("usage: shelf grant NAME FOLDER read|readwrite".to_string()),
     };
     let grant = parse_grant(&folder, &access)?;
-    let user = cfg
-        .users
-        .iter_mut()
-        .find(|u| u.name == name)
-        .ok_or_else(|| format!("no user '{name}'"))?;
-    match user.grants.iter_mut().find(|g| g.folder == grant.folder) {
-        Some(existing) => existing.access = existing.access.max(grant.access),
-        None => user.grants.push(grant.clone()),
-    }
+    users_admin::add_grant(cfg, &name, grant.clone(), None).map_err(|e| e.message)?;
     let access = if grant.access == Access::ReadWrite { "readwrite" } else { "read" };
     Ok(format!("granted {name}: {} ({access})", paths::show_folder(&grant.folder)))
 }
@@ -312,24 +307,14 @@ fn cmd_add_token(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, Str
         [u, l] => (u.clone(), l.clone()),
         _ => return Err("usage: shelf add-token USER LABEL [--grant FOLDER:read|readwrite]...".to_string()),
     };
-    if cfg.tokens.iter().any(|t| t.label == label) {
-        return Err(format!("token label '{label}' already exists"));
-    }
-    let owner = cfg.user(&user).ok_or_else(|| format!("no user '{user}'"))?.grants.clone();
     let mut grants = Vec::new();
     for spec in &o.grants {
         let (folder, access) = spec
             .rsplit_once(':')
             .ok_or_else(|| format!("--grant needs FOLDER:ACCESS, got '{spec}'"))?;
-        let g = parse_grant(folder, access)?;
-        if !allows(&owner, &g) {
-            return Err(format!("user '{user}' does not have {access} on '{}'; a token cannot exceed its user", paths::show_folder(&g.folder)));
-        }
-        grants.push(g);
+        grants.push(parse_grant(folder, access)?);
     }
-    let token = format!("shelf_at_{}", b64url(&random_bytes::<32>()));
-    let hash = hash_token(&token);
-    cfg.tokens.push(Token { label: label.clone(), user: user.clone(), sha256: hash, grants });
+    let token = users_admin::issue_token(cfg, &user, &label, grants, None, false, now_secs()).map_err(|e| e.message)?;
     Ok(format!("token for {user} ({label}): {token}\nstore it now; only its hash is kept"))
 }
 
@@ -395,11 +380,8 @@ fn cmd_grant_dispatch(cfg: &mut Config, o: &Opts, data: &Path) -> Result<String,
             match sub.as_str() {
                 "list" => {
                     let mut out = Vec::new();
-                    for u in cfg.users.iter().filter(|u| user_name.as_deref().is_none_or(|n| n == u.name)) {
-                        for g in &u.grants {
-                            let a = if g.access == Access::ReadWrite { "readwrite" } else { "read" };
-                            out.push(format!("{}\t{}\t{a}", u.name, g.folder));
-                        }
+                    for (name, g, _delegate) in users_admin::list_grants(cfg, user_name.as_deref()) {
+                        out.push(format!("{}\t{}\t{}", name, g.folder, users_admin::access_word(g.access)));
                     }
                     Ok(if out.is_empty() { "(no grants)".to_string() } else { out.join("\n") })
                 }
@@ -411,15 +393,7 @@ fn cmd_grant_dispatch(cfg: &mut Config, o: &Opts, data: &Path) -> Result<String,
                 }
                 _ => {
                     let n = need(&o.user, "--user")?;
-                    let folder = paths::grant_folder(&need_folder(&o.folder)?).map_err(|e| e.message)?;
-                    let user = cfg.users.iter_mut().find(|u| u.name == n).ok_or_else(|| format!("no user '{n}'"))?;
-                    let before = user.grants.len();
-                    user.grants.retain(|g| g.folder != folder);
-                    if user.grants.len() == before {
-                        return Err(format!("{n} has no grant on '{}'", paths::show_folder(&folder)));
-                    }
-                    // A token cannot outlive its user's grant: authenticate() intersects, so
-                    // token grants on this folder stop working at once.
+                    let folder = users_admin::remove_grant(cfg, &n, &need_folder(&o.folder)?).map_err(|e| e.message)?;
                     Ok(format!("removed grant {n}: {}", paths::show_folder(&folder)))
                 }
             }
@@ -445,6 +419,8 @@ fn clone_opts(o: &Opts) -> Opts {
         public: o.public,
         expires_days: o.expires_days.clone(),
         host: o.host.clone(),
+        confirm: o.confirm.clone(),
+        ttl_hours: o.ttl_hours.clone(),
     }
 }
 
@@ -462,23 +438,15 @@ fn cmd_new_token(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, Str
     let label = need(&o.label, "--label")?;
     let access = need(&o.access, "--access")?;
     let roots = o.root.clone().ok_or("--root is required (use \"\", . or / for the whole tree)")?;
-    if cfg.tokens.iter().any(|t| t.label == label) {
-        return Err(format!("token label '{label}' already exists"));
-    }
-    let owner = cfg.user(&user).ok_or_else(|| format!("no user '{user}'"))?.grants.clone();
-    let mut grants = Vec::new();
     // A lone "", "." or "/" is the whole tree. Inside a list an empty item is a typo (a stray
     // comma must never widen a token to everything), so it is refused.
+    let mut grants = Vec::new();
     let items: Vec<&str> = if matches!(roots.trim(), "" | "." | "/" | "./") { vec!["/"] } else { roots.split(',').collect() };
     for r in items {
         if r.trim().is_empty() {
             return Err("--root has an empty item; write the whole tree as a single / (or .)".to_string());
         }
-        let g = parse_grant(r.trim(), &access)?;
-        if !allows(&owner, &g) {
-            return Err(format!("user '{user}' does not have {access} on '{}'; a token cannot exceed its user", paths::show_folder(&g.folder)));
-        }
-        grants.push(g);
+        grants.push(parse_grant(r.trim(), &access)?);
     }
     let expires = match &o.expires_days {
         Some(d) => {
@@ -490,24 +458,20 @@ fn cmd_new_token(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, Str
         }
         None => None,
     };
-    let token = format!("shelf_at_{}", b64url(&random_bytes::<32>()));
-    cfg.tokens.push(Token { label: label.clone(), user: user.clone(), sha256: hash_token(&token), grants });
-    if let Some(e) = expires {
-        cfg.token_expiry.insert(label.clone(), e);
-    }
+    let token = users_admin::issue_token(cfg, &user, &label, grants, expires, false, now_secs()).map_err(|e| e.message)?;
     Ok(format!("token for {user} ({label}): {token}\nstore it now; only its hash is kept"))
 }
 
 fn cmd_list_tokens(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, String> {
     let mut out = Vec::new();
-    for t in cfg.tokens.iter().filter(|t| o.user.as_deref().is_none_or(|n| n == t.user)) {
+    for t in users_admin::list_tokens(cfg, o.user.as_deref()) {
         let roots: Vec<String> = t
             .grants
             .iter()
-            .map(|g| format!("{}:{}", g.folder, if g.access == Access::ReadWrite { "readwrite" } else { "read" }))
+            .map(|g| format!("{}:{}", g.folder, users_admin::access_word(g.access)))
             .collect();
-        let exp = match cfg.token_expiry.get(&t.label) {
-            Some(e) if *e <= now_secs() => "expired".to_string(),
+        let exp = match t.expires_at {
+            Some(e) if e <= now_secs() => "expired".to_string(),
             Some(e) => format!("expires_unix={e}"),
             None => "no expiry".to_string(),
         };
@@ -518,13 +482,92 @@ fn cmd_list_tokens(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, S
 
 fn cmd_revoke_token(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, String> {
     let label = o.label.clone().or_else(|| o.positional.first().cloned()).ok_or("token label required")?;
-    let before = cfg.tokens.len();
-    cfg.tokens.retain(|t| t.label != label);
-    if cfg.tokens.len() == before {
-        return Err(format!("no token '{label}'"));
-    }
-    cfg.token_expiry.remove(&label);
+    users_admin::revoke_token(cfg, &label).map_err(|e| e.message)?;
     Ok(format!("revoked token {label}"))
+}
+
+/// `shelf user invite|list|disable|enable|delete`: calls `users_admin` and `invites`.
+fn cmd_user(cfg: &mut Config, o: &Opts, data: &Path) -> Result<String, String> {
+    let now = now_secs();
+    let (sub, rest) = o.positional.split_first().ok_or("usage: shelf user invite|list|disable|enable|delete NAME")?;
+    let name = rest.first().cloned();
+    let need_name = || name.clone().ok_or_else(|| format!("usage: shelf user {sub} NAME"));
+    let e = |e: shelf::ShelfError| e.message;
+    match sub.as_str() {
+        "list" => {
+            let store = InviteStore::load(data).map_err(e)?;
+            let rows: Vec<String> = users_admin::list_users(cfg, &store, now)
+                .into_iter()
+                .map(|u| {
+                    format!(
+                        "{}\t{}\t{}\t{}\tgrants={}\ttokens={}\tinvites={}",
+                        u.name,
+                        if u.role == Role::Admin { "owner" } else { "member" },
+                        if u.status == shelf::config::UserStatus::Active { "active" } else { "disabled" },
+                        if u.has_password { "password" } else { "no-password" },
+                        u.grants,
+                        u.tokens,
+                        u.open_invites
+                    )
+                })
+                .collect();
+            Ok(if rows.is_empty() { "(no users)".to_string() } else { rows.join("\n") })
+        }
+        "invite" => {
+            let name = need_name()?;
+            let kind = match cfg.user(&name) {
+                Some(u) if u.password_hash.is_some() => InviteKind::ResetPassword,
+                _ => InviteKind::SetPassword,
+            };
+            let ttl = match &o.ttl_hours {
+                Some(t) => Some(t.parse::<u64>().map_err(|_| "--ttl-hours must be a whole number of hours".to_string())?),
+                None => None,
+            };
+            let mut store = InviteStore::load(data).map_err(e)?;
+            let inv = invites::create(&mut store, cfg, &name, kind, o.acting.as_deref(), ttl, now).map_err(e)?;
+            store.prune(now);
+            store.save(data).map_err(e)?;
+            let host = o.host.clone().or_else(|| cfg.peer_host.clone());
+            let link = match host {
+                Some(h) => format!("https://{h}/invite/{}", inv.token),
+                None => format!("/invite/{} (prefix it with your server's address)", inv.token),
+            };
+            Ok(format!(
+                "invite for {name} ({}, expires_unix={}): {link}\nhand it over now; it works once and only its hash is kept",
+                if kind == InviteKind::SetPassword { "set-password" } else { "reset-password" },
+                inv.expires_at
+            ))
+        }
+        "disable" => {
+            let name = need_name()?;
+            users_admin::disable_user(cfg, &name).map_err(e)?;
+            let ended = users_admin::purge_sessions(data, &name);
+            Ok(format!("disabled {name} ({ended} session(s) ended)"))
+        }
+        "enable" => {
+            let name = need_name()?;
+            users_admin::enable_user(cfg, &name).map_err(e)?;
+            Ok(format!("enabled {name}"))
+        }
+        "delete" => {
+            let name = need_name()?;
+            let confirm = o.confirm.clone().ok_or("--confirm NAME is required (repeat the user name)")?;
+            let mut store = InviteStore::load(data).map_err(e)?;
+            let rep = users_admin::delete_user(cfg, &mut store, &name, &confirm).map_err(e)?;
+            store.save(data).map_err(e)?;
+            users_admin::purge_sessions(data, &name);
+            let fr = shelf::access::forget_user(data, &name, shelf::util::now_secs()).map_err(e)?;
+            Ok(format!(
+                "deleted {name} ({} token(s), {} invite(s) removed; {} delegated grant(s) revoked, {} request(s) and {} mount alias(es) dropped; notes stay on disk)",
+                rep.tokens_removed,
+                rep.invites_removed,
+                fr.grants_revoked,
+                fr.incoming_removed + fr.outgoing_removed,
+                fr.aliases_removed
+            ))
+        }
+        other => Err(format!("unknown 'user' command '{other}'; use invite, list, disable, enable or delete")),
+    }
 }
 
 async fn serve(args: &[String]) -> i32 {
@@ -581,13 +624,17 @@ async fn serve(args: &[String]) -> i32 {
     };
     let addr = listener.local_addr().map(|a| a.to_string()).unwrap_or(bind);
     println!("shelf listening on {addr}, data dir {}", data.display());
-    match http::serve_with(listener, app, http::ServeLimits { exempt: trust_proxy, ..Default::default() }).await {
+    // The background tick (access request expiry, answer pushes); it ends with the server.
+    let tick = shelf::access::answer::spawn_tick(data.clone(), vec![shelf::access::outbound::poll_hook()]);
+    let code = match http::serve_with(listener, app, http::ServeLimits { exempt: trust_proxy, ..Default::default() }).await {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("server error: {e}");
             1
         }
-    }
+    };
+    tick.shutdown().await;
+    code
 }
 
 /// `shelf init --data DIR [--bind ADDR] [--host NAME]`: first-run setup. Creates the data

@@ -89,6 +89,20 @@ pub fn ip_allowed(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
                 let v4 = std::net::Ipv4Addr::new((seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8);
                 return ip_allowed(IpAddr::V4(v4), allow_loopback);
             }
+            // 6to4 (2002::/16): the IPv4 address sits in bits 16 to 48 (review L7).
+            if seg[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new((seg[1] >> 8) as u8, seg[1] as u8, (seg[2] >> 8) as u8, seg[2] as u8);
+                return ip_allowed(IpAddr::V4(v4), allow_loopback);
+            }
+            // IPv4-compatible `::a.b.c.d` (deprecated): judged by the IPv4 address inside.
+            if seg[..6].iter().all(|x| *x == 0) && !a.is_unspecified() {
+                let v4 = std::net::Ipv4Addr::new((seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8);
+                return ip_allowed(IpAddr::V4(v4), allow_loopback);
+            }
+            // Teredo (2001::/32) tunnels to an address we cannot judge.
+            if seg[0] == 0x2001 && seg[1] == 0 {
+                return false;
+            }
             !(a.is_unspecified()
                 || a.is_multicast()
                 || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
@@ -192,6 +206,9 @@ pub struct PeerCall {
     pub body: Value,
 }
 
+/// The access messages of PROTOCOL section 17.
+pub const ACCESS_KINDS: &[&str] = &["request", "status", "withdraw", "release", "answer", "revoked"];
+
 pub struct PeerClient {
     identity: Identity,
     my_host: String,
@@ -265,6 +282,15 @@ impl Http {
         match Limited::new(resp.into_body(), max_response).collect().await {
             Ok(b) => Ok((status, b.to_bytes())),
             Err(e) => Err(unreachable_error(peer, classify_error(e.as_ref()), outcome_after_send)),
+        }
+    }
+
+    /// `exchange_limit` bounded by `timeout`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_limit(&self, method: &str, url: &str, headers: &[(String, String)], body: Vec<u8>, peer: &str, may_change: bool, max_response: usize, timeout: Duration) -> Result<(u16, Bytes)> {
+        match tokio::time::timeout(timeout, self.exchange_limit(method, url, headers, body, peer, may_change, max_response)).await {
+            Ok(r) => r,
+            Err(_) => Err(timeout_error(peer, may_change)),
         }
     }
 
@@ -396,6 +422,54 @@ impl PeerClient {
         Ok(SignedRequest { url: format!("{}{}", base_url.trim_end_matches('/'), path), authority, headers, body: raw })
     }
 
+    /// Build and sign an access message (`/v1/peer/access/<kind>`, PROTOCOL section 17). `request`,
+    /// `status`, `withdraw` and `release` carry `acting_user` (`name@<this server>`); `answer` and
+    /// `revoked` (S2 to S1) are signed by the server alone (`None`).
+    pub fn build_access_request(&self, base_url: &str, kind: &str, acting_user: Option<&str>, body: &Value) -> Result<SignedRequest> {
+        if !ACCESS_KINDS.contains(&kind) {
+            return Err(ShelfError::bad_request(format!("unknown access message {kind:?}; valid options: {}", ACCESS_KINDS.join(", "))));
+        }
+        let authority = self.check_url(base_url)?;
+        match (acting_user, kind) {
+            (Some(u), "request" | "status" | "withdraw" | "release") => match u.rsplit_once('@') {
+                Some((n, h)) if !n.is_empty() && h == self.my_host => {}
+                _ => return Err(ShelfError::bad_request(format!("acting user must be name@{}", self.my_host)).with_peer(&authority)),
+            },
+            (None, "answer" | "revoked") => {}
+            _ => return Err(ShelfError::bad_request("this access message needs (request, status, withdraw, release) or must not carry (answer, revoked) an acting user").with_peer(&authority)),
+        }
+        let raw = serde_json::to_vec(body).map_err(|_| ShelfError::bad_request("request body is not serializable"))?;
+        let path = format!("/v1/peer/access/{kind}");
+        let nonce = util::b64url(&util::random_bytes::<16>());
+        let h = sig::sign_shelf_request(self.identity.signing_key(), &self.my_host, "POST", &authority, &path, None, &raw, acting_user, util::now_secs(), &nonce)?;
+        let mut headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("content-digest".to_string(), h.content_digest),
+        ];
+        if let Some(u) = acting_user {
+            headers.push((sig::ACTING_USER.to_string(), u.to_string()));
+        }
+        headers.push(("signature-input".to_string(), h.signed.signature_input));
+        headers.push(("signature".to_string(), h.signed.signature));
+        Ok(SignedRequest { url: format!("{}{}", base_url.trim_end_matches('/'), path), authority, headers, body: raw })
+    }
+
+    /// Send an access message to `peer` (a server name) and return its JSON answer or a typed error.
+    pub async fn access_call(&self, peer: &str, kind: &str, acting_user: Option<&str>, body: &Value) -> Result<Value> {
+        self.access_call_url(&self.base_url(peer), kind, acting_user, body).await
+    }
+
+    /// Like `access_call` with an explicit base URL.
+    pub async fn access_call_url(&self, base_url: &str, kind: &str, acting_user: Option<&str>, body: &Value) -> Result<Value> {
+        let req = self.build_access_request(base_url, kind, acting_user, body)?;
+        let may_change = kind != "status";
+        let peer = req.authority.clone();
+        match tokio::time::timeout(self.per_peer, self.send(&req, may_change, MAX_RESPONSE)).await {
+            Ok(r) => r,
+            Err(_) => Err(timeout_error(&peer, may_change)),
+        }
+    }
+
     /// Call `op` on `peer` (a server name). The result is the owner's JSON answer, or a typed error.
     pub async fn call(&self, peer: &str, op: &str, acting_user: &str, body: &Value) -> Result<Value> {
         self.call_url(&self.base_url(peer), op, acting_user, body).await
@@ -464,6 +538,53 @@ impl PeerClient {
         let (status, bytes) = self.http.request("POST", &url, &h, body, &authority, false, self.per_peer).await?;
         Ok((status, bytes.to_vec()))
     }
+}
+
+// ---- `/.well-known/shelf` fetch (introduction, ACCESS-REQUESTS.md 6.2 step 4) -----------------------
+
+/// Time one discovery fetch gets (connect, send, answer).
+pub const WELL_KNOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest discovery document accepted; a bigger answer is dropped while it streams in.
+pub const WELL_KNOWN_MAX: usize = 8 * 1024;
+
+/// What `GET /.well-known/shelf` says about a server: the name it claims and its public key
+/// (base64url raw Ed25519).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WellKnown {
+    pub server: String,
+    pub public: String,
+}
+
+/// Fetch and parse `https://<host>/.well-known/shelf`, SSRF-safe: the name goes through
+/// `check_peer_target`, the connection only to an address `ip_allowed` accepts (resolved once,
+/// by the `PolicyResolver`), HTTPS only (plain http for a loopback host when `allow_loopback`),
+/// no redirect is followed (a 3xx is a refusal), 5 s, 8 KiB. A non-200 answer, a document that
+/// is not the Shelf discovery shape, or a transport failure is an error.
+pub async fn fetch_well_known(host: &str, allow_loopback: bool) -> Result<WellKnown> {
+    check_peer_target(host, allow_loopback)?;
+    let http = Http::for_peers(WELL_KNOWN_TIMEOUT, allow_loopback);
+    fetch_well_known_with(&http, host, allow_loopback).await
+}
+
+/// `fetch_well_known` over a given client (tests trust a self-signed certificate this way).
+pub async fn fetch_well_known_with(http: &Http, host: &str, allow_loopback: bool) -> Result<WellKnown> {
+    check_peer_target(host, allow_loopback)?;
+    let name = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
+    let scheme = if allow_loopback && config::is_loopback_host(name) { "http" } else { "https" };
+    let url = format!("{scheme}://{host}/.well-known/shelf");
+    let headers = vec![("accept".to_string(), "application/json".to_string())];
+    let (status, bytes) = http.request_limit("GET", &url, &headers, Vec::new(), host, false, WELL_KNOWN_MAX, WELL_KNOWN_TIMEOUT).await?;
+    let bad = |why: &str| ShelfError::forbidden(format!("the discovery document of {host} is not usable: {why}")).with_peer(host).with_details(json!({ "reason": "well_known_unusable" }));
+    if status != 200 {
+        return Err(bad("it did not answer 200"));
+    }
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| bad("not JSON"))?;
+    if v.get("protocol").and_then(Value::as_str) != Some("shelf/1") {
+        return Err(bad("not shelf/1"));
+    }
+    let server = v.get("server").and_then(Value::as_str).ok_or_else(|| bad("no server name"))?.to_string();
+    let public = v.get("key").and_then(|k| k.get("public")).and_then(Value::as_str).ok_or_else(|| bad("no public key"))?.to_string();
+    Ok(WellKnown { server, public })
 }
 
 fn timeout_error(peer: &str, may_change: bool) -> ShelfError {

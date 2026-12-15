@@ -119,6 +119,8 @@ pub struct MountCtx {
     pub my_host: String,
     pub client: Arc<PeerClient>,
     pub registry: Registry,
+    /// Per-user mount aliases of introduced peers (`access/mounts-user.json`).
+    pub aliases: UserAliases,
 }
 
 /// Load the context from the data directory (config, identity, registry are read fresh, so a
@@ -133,7 +135,8 @@ pub fn ctx(store: &Store) -> Result<MountCtx> {
     let identity = Identity::load_or_create(&data_dir)?;
     let client = Arc::new(PeerClient::new(identity, &my_host, cfg.allow_http_loopback));
     let registry = Registry::load(&data_dir)?;
-    Ok(MountCtx { data_dir, my_host, client, registry })
+    let aliases = UserAliases::load(&data_dir)?;
+    Ok(MountCtx { data_dir, my_host, client, registry, aliases })
 }
 
 impl MountCtx {
@@ -147,7 +150,7 @@ impl MountCtx {
         let peer = self
             .registry
             .peer_by_alias(alias)
-            .filter(|p| p.status != PeerStatus::Pending)
+            .filter(|p| !matches!(p.status, PeerStatus::Pending | PeerStatus::Introduced))
             .ok_or_else(|| ShelfError::not_found(format!("no mount @{alias}")))?;
         if peer.status == PeerStatus::Revoked {
             return Err(ShelfError::forbidden(format!("the peer behind @{alias} was revoked; nothing is forwarded to it"))
@@ -155,6 +158,172 @@ impl MountCtx {
                 .with_details(json!({ "reason": "peer_revoked", "status": "revoked" })));
         }
         Ok(peer)
+    }
+}
+
+impl MountCtx {
+    /// The peer `user` reaches as `@alias`: first the user's own alias (introduced peers, visible
+    /// to that user only), then a peer-wide alias. The peer is returned with the alias the user
+    /// sees. Another user's alias is an unknown mount (`not_found`), exactly like a typo.
+    pub fn peer_for(&self, user: &str, alias: &str) -> Result<Peer> {
+        if let Some(name) = self.aliases.peer_of(user, alias) {
+            let peer = self.registry.peer(name).filter(|p| p.status != PeerStatus::Pending).ok_or_else(|| ShelfError::not_found(format!("no mount @{alias}")))?;
+            if peer.status == PeerStatus::Revoked {
+                return Err(ShelfError::forbidden(format!("the peer behind @{alias} was revoked; nothing is forwarded to it"))
+                    .with_peer(&peer.name)
+                    .with_details(json!({ "reason": "peer_revoked", "status": "revoked" })));
+            }
+            let mut p = peer.clone();
+            p.alias = alias.to_string();
+            return Ok(p);
+        }
+        self.active_peer(alias).cloned()
+    }
+
+    /// Every peer `user` may use as a mount, with the alias that user sees.
+    pub fn peers_for(&self, user: &str) -> Vec<Peer> {
+        visible_peers(&self.registry, &self.aliases, user)
+    }
+}
+
+/// The peers `user` may use as mounts: the peer-wide ones (paired, or revoked after pairing) and
+/// the introduced ones that user has an alias for, under that alias. A user-scoped peer (never
+/// paired) is never in the peer-wide set, so its internal alias is nobody's mount.
+pub fn visible_peers(registry: &Registry, aliases: &UserAliases, user: &str) -> Vec<Peer> {
+    let mut out: Vec<Peer> = registry
+        .peers
+        .iter()
+        .filter(|p| !matches!(p.status, PeerStatus::Pending | PeerStatus::Introduced) && p.alias_scope.as_deref() != Some("user"))
+        .cloned()
+        .collect();
+    for e in aliases.entries.iter().filter(|e| e.user == user) {
+        let Some(p) = registry.peer(&e.peer) else { continue };
+        let own = p.alias_scope.as_deref() == Some("user") || p.status == PeerStatus::Introduced;
+        if own && p.status != PeerStatus::Pending {
+            let mut p = p.clone();
+            p.alias = e.alias.clone();
+            out.push(p);
+        }
+    }
+    out
+}
+
+// ---- per-user aliases of introduced peers (ACCESS-REQUESTS.md 10.1, 10.2, D9) --------------------
+
+/// One user's mount of one peer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UserAlias {
+    pub user: String,
+    pub peer: String,
+    pub alias: String,
+}
+
+/// `access/mounts-user.json`: `(user, peer) -> alias`. Only the named user can resolve the alias.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UserAliases {
+    #[serde(default)]
+    pub entries: Vec<UserAlias>,
+}
+
+pub(crate) const USER_ALIASES_FILE: &str = "mounts-user.json";
+const MAX_USER_ALIASES: usize = 5_000;
+
+impl UserAliases {
+    /// A missing file is empty; a damaged one is an error (mounts then fail closed).
+    pub fn load(data_dir: &Path) -> Result<UserAliases> {
+        if !data_dir.join("access").join(USER_ALIASES_FILE).exists() {
+            return Ok(UserAliases::default());
+        }
+        crate::access::store::AccessStore::open(data_dir)?.load(USER_ALIASES_FILE)
+    }
+
+    pub fn peer_of(&self, user: &str, alias: &str) -> Option<&str> {
+        self.entries.iter().find(|e| e.user == user && e.alias == alias).map(|e| e.peer.as_str())
+    }
+
+    pub fn alias_of(&self, user: &str, peer: &str) -> Option<&str> {
+        self.entries.iter().find(|e| e.user == user && e.peer == peer).map(|e| e.alias.as_str())
+    }
+
+    /// Is `alias` free for `user`: not a local user name, not a peer-wide alias of any peer, not
+    /// another alias of the same user.
+    fn free(&self, registry: &Registry, local_users: &[String], user: &str, peer: &str, alias: &str) -> bool {
+        valid_alias(alias)
+            && !local_users.iter().any(|u| u == alias)
+            && !registry.peers.iter().any(|p| p.alias == alias && p.alias_scope.as_deref() != Some("user"))
+            && !self.entries.iter().any(|e| e.user == user && e.alias == alias && e.peer != peer)
+    }
+
+    /// Give `user` an alias for `peer`: keep the one it has, else `preferred`, else `preferred-2`,
+    /// `-3`, ... (cut to 32 characters). Pure; `assign_alias` persists.
+    pub fn assign(&mut self, registry: &Registry, local_users: &[String], user: &str, peer: &str, preferred: &str) -> Result<String> {
+        if let Some(a) = self.alias_of(user, peer) {
+            return Ok(a.to_string());
+        }
+        if self.entries.len() >= MAX_USER_ALIASES {
+            return Err(ShelfError::rate_limited(3600, "too many mount aliases"));
+        }
+        let base: String = preferred.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-').take(28).collect();
+        let base = if base.len() < 2 { format!("mount-{base}").trim_end_matches('-').to_string() } else { base };
+        let mut candidate = base.clone();
+        for n in 2..200u32 {
+            if self.free(registry, local_users, user, peer, &candidate) {
+                self.entries.push(UserAlias { user: user.to_string(), peer: peer.to_string(), alias: candidate.clone() });
+                return Ok(candidate);
+            }
+            candidate = format!("{base}-{n}");
+        }
+        Err(ShelfError::conflict("no free mount alias; choose one with a different name"))
+    }
+
+    /// Change the alias `user` has for `peer` (the user chooses; collisions are refused).
+    pub fn rename(&mut self, registry: &Registry, local_users: &[String], user: &str, peer: &str, alias: &str) -> Result<()> {
+        if !valid_alias(alias) {
+            return Err(ShelfError::bad_request("alias must be 2-32 characters of a-z, 0-9 and -"));
+        }
+        if self.alias_of(user, peer).is_none() {
+            return Err(ShelfError::not_found("you have no mount for that server"));
+        }
+        if !self.free(registry, local_users, user, peer, alias) {
+            return Err(ShelfError::conflict(format!("alias {alias:?} is already taken")));
+        }
+        if let Some(e) = self.entries.iter_mut().find(|e| e.user == user && e.peer == peer) {
+            e.alias = alias.to_string();
+        }
+        Ok(())
+    }
+}
+
+/// Persist an alias for `user` and `peer` (under the access lock, so two answers never lose
+/// each other's entry). Returns the alias in force.
+pub fn assign_alias(data_dir: &Path, local_users: &[String], user: &str, peer: &str, preferred: &str) -> Result<String> {
+    let store = crate::access::store::AccessStore::open(data_dir)?;
+    let _g = store.lock()?;
+    let registry = Registry::load(data_dir)?;
+    let mut book: UserAliases = store.load(USER_ALIASES_FILE)?;
+    let before = book.entries.len();
+    let alias = book.assign(&registry, local_users, user, peer, preferred)?;
+    if book.entries.len() != before {
+        store.save(USER_ALIASES_FILE, &book)?;
+    }
+    Ok(alias)
+}
+
+/// Persist a user's own choice of alias.
+pub fn rename_alias(data_dir: &Path, local_users: &[String], user: &str, peer: &str, alias: &str) -> Result<()> {
+    let store = crate::access::store::AccessStore::open(data_dir)?;
+    let _g = store.lock()?;
+    let registry = Registry::load(data_dir)?;
+    let mut book: UserAliases = store.load(USER_ALIASES_FILE)?;
+    book.rename(&registry, local_users, user, peer, alias)?;
+    store.save(USER_ALIASES_FILE, &book)
+}
+
+/// Forget the cached `grants` answers of `peer` (after an `answer` or `revoked` push, so the
+/// next listing asks again).
+pub fn forget_grants_cache(data_dir: &Path, peer: &str) {
+    if let Ok(mut c) = grants_cache().lock() {
+        c.retain(|k, _| !(k.0 == data_dir && k.1 == peer));
     }
 }
 
@@ -324,7 +493,7 @@ pub fn handle(store: &Store, token: &Token, op: &str, a: &Args, _mount: &Mount) 
 
     let (peer_op, body) = build_call(op, a, &rel, to_rel.as_deref())?;
     let ctx = ctx(store)?;
-    let peer = ctx.active_peer(&alias)?.clone();
+    let peer = ctx.peer_for(&token.user, &alias)?;
     let acting = ctx.acting_user(token);
     count_forward(&ctx.data_dir, 1);
     let client = Arc::clone(&ctx.client);
@@ -376,14 +545,15 @@ pub fn mount_listing(store: &Store, token: &Token) -> Result<Vec<Value>> {
         let m = format!("@{alias}");
         token.grants.iter().any(|g| paths::related(&g.folder, &m))
     };
-    let mut peers: Vec<&Peer> = ctx.registry.peers.iter().filter(|p| p.status != PeerStatus::Pending && visible(&p.alias)).collect();
+    let all = ctx.peers_for(&token.user);
+    let mut peers: Vec<&Peer> = all.iter().filter(|p| visible(&p.alias)).collect();
     peers.sort_by(|x, y| x.alias.cmp(&y.alias));
 
     // Which active peers need a fresh call.
     let now = Instant::now();
     let mut fresh: Vec<&Peer> = Vec::new();
     if let Ok(cache) = grants_cache().lock() {
-        for p in peers.iter().filter(|p| p.status == PeerStatus::Active) {
+        for p in peers.iter().filter(|p| matches!(p.status, PeerStatus::Active | PeerStatus::Introduced)) {
             let key = (ctx.data_dir.clone(), p.name.clone(), acting.clone());
             let ttl = match cache.get(&key) {
                 Some((at, Ok(_))) => GRANTS_CACHE_OK.checked_sub(now.duration_since(*at)),

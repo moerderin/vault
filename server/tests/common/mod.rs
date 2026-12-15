@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod e2e;
+
 use std::{
     fs,
     path::{Path, PathBuf},

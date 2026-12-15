@@ -38,7 +38,7 @@ use crate::{
     error::{Result, ShelfError},
     store::Store,
     util::{self, file_stamp, now_secs, stamp_trusted, FileStamp},
-    view,
+    view, webtokens,
 };
 use crate::peer::limits::{Clock, IpGate, IpLimits, Rate, SystemClock};
 
@@ -223,6 +223,8 @@ pub const PUBLIC_ROUTES: &[(&str, &str)] = &[
     ("POST", "/logout"), // CSRF-gated, shows no data
     ("GET", "/static/shelf.css"),
     ("GET", "/.well-known/shelf"),
+    ("GET", "/invite/{token}"), // one-time link; every bad link gets the same 410
+    ("POST", "/invite/{token}"), // CSRF-gated, limited, sets the person's own password
 ];
 
 /// Routes that need a session, token or share link.
@@ -235,6 +237,8 @@ pub const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/search"),
     ("GET", "/account"),
     ("POST", "/account/password"),
+    ("POST", "/account/tokens"),
+    ("POST", "/account/tokens/revoke"),
 ];
 
 /// Build the router for a data dir. Validates the config once at startup.
@@ -279,11 +283,17 @@ pub fn app_with_state(data_dir: &Path, clock: Arc<dyn Clock>) -> Result<(Router,
         .route("/search", get(view::search_page))
         .route("/account", get(view::account_page))
         .route("/account/password", post(auth::password_post).layer(DefaultBodyLimit::max(auth::LOGIN_BODY_LIMIT)))
+        .route("/account/tokens", post(webtokens::create_post).layer(DefaultBodyLimit::max(auth::LOGIN_BODY_LIMIT)))
+        .route("/account/tokens/revoke", post(webtokens::revoke_post).layer(DefaultBodyLimit::max(auth::LOGIN_BODY_LIMIT)))
         .route("/static/shelf.css", get(view::stylesheet))
         .route("/llms.txt", get(docs::llms_txt))
         .route("/skill.md", get(docs::skill_md))
         .route("/agents.md", get(docs::agents_md))
         .route("/.well-known/shelf", get(peer::identity::well_known))
+        .route("/invite/{token}", get(crate::admin_http::invite_get).post(crate::admin_http::invite_post))
+        .merge(crate::admin_http::routes())
+        .merge(crate::admin_view::routes())
+        .merge(crate::access::view::routes())
         .merge(peer::router(state.clone()))
         .layer(small)
         .layer(middleware::from_fn_with_state(state.clone(), hardening))

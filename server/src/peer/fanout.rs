@@ -374,6 +374,8 @@ pub fn search(store: &Store, token: &Token, a: &Args) -> Result<Option<Value>> {
     }
 
     let registry = crate::peer::registry::Registry::load(store.data_dir())?;
+    let aliases = mounts::UserAliases::load(store.data_dir())?;
+    let all = mounts::visible_peers(&registry, &aliases, &token.user);
     let visible = |p: &Peer| {
         let m = format!("@{}", p.alias);
         match &scoped_mount {
@@ -381,10 +383,9 @@ pub fn search(store: &Store, token: &Token, a: &Args) -> Result<Option<Value>> {
             None => token.grants.iter().any(|g| paths::related(&g.folder, &m)),
         }
     };
-    let mut runs: Vec<PeerRun> = registry
-        .peers
+    let mut runs: Vec<PeerRun> = all
         .iter()
-        .filter(|p| p.status != PeerStatus::Pending && visible(p))
+        .filter(|p| visible(p))
         .map(|p| PeerRun {
             scope: scoped_mount.as_ref().map(|m| m.remote_path.trim_matches('/').to_string()).unwrap_or_default(),
             peer: p.clone(),

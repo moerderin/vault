@@ -44,7 +44,7 @@ pub const READ_ACTIONS: &[&str] = &["list", "find", "read", "search", "backlinks
 
 /// True for events that must survive: they are copied to `security.log`.
 pub fn is_security(action: &str, result: &str) -> bool {
-    result != "ok" || matches!(action, "login" | "auth" | "share" | "share_create" | "share_revoke" | "password.change")
+    result != "ok" || matches!(action, "login" | "auth" | "share" | "share_create" | "share_revoke" | "password.change" | "token.create" | "token.revoke")
 }
 
 pub struct Event<'a> {

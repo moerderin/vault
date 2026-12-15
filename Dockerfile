@@ -44,8 +44,10 @@ RUN chmod 755 /usr/local/bin/shelf /usr/local/bin/docker-entrypoint.sh
 
 # SHELF_DATA and SHELF_BIND make every CLI call inside the container (docker exec) use the right
 # folder and address without extra flags.
+# MALLOC_MMAP_THRESHOLD_ caps peak RSS under concurrent requests (load test: 400-640 MB -> ~85 MB).
 ENV SHELF_DATA=/data \
-    SHELF_BIND=0.0.0.0:8787
+    SHELF_BIND=0.0.0.0:8787 \
+    MALLOC_MMAP_THRESHOLD_=1048576
 USER 10001:10001
 VOLUME /data
 EXPOSE 8787

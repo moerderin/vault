@@ -51,6 +51,12 @@ fn table() -> Vec<Route> {
         r("/v1/peer/rotate", "POST", "/v1/peer/rotate", "{}", 401, true),
         r("/v1/peer/revoke", "POST", "/v1/peer/revoke", "{}", 401, true),
         r("/v1/peer/op/{op}", "POST", "/v1/peer/op/read", "{}", 401, true),
+        r("/v1/peer/access/request", "POST", "/v1/peer/access/request", "{}", 401, true),
+        r("/v1/peer/access/status", "POST", "/v1/peer/access/status", "{}", 401, true),
+        r("/v1/peer/access/withdraw", "POST", "/v1/peer/access/withdraw", "{}", 401, true),
+        r("/v1/peer/access/release", "POST", "/v1/peer/access/release", "{}", 401, true),
+        r("/v1/peer/access/answer", "POST", "/v1/peer/access/answer", "{}", 401, true),
+        r("/v1/peer/access/revoked", "POST", "/v1/peer/access/revoked", "{}", 401, true),
         // Need a session, token or share link.
         r("/api/{op}", "POST", "/api/whoami", "{}", 401, false),
         r("/mcp", "POST", "/mcp", "{}", 401, false),
@@ -60,6 +66,8 @@ fn table() -> Vec<Route> {
         r("/search", "GET", "/search?q=alpha", "", 303, false),
         r("/account", "GET", "/account", "", 303, false),
         r("/account/password", "POST", "/account/password", "{}", 303, false), // to /login
+        r("/account/tokens", "POST", "/account/tokens", "{}", 303, false), // to /login
+        r("/account/tokens/revoke", "POST", "/account/tokens/revoke", "{}", 303, false), // to /login
         // Admin API: needs an admin token.
         r("/v1/admin/peers", "GET", "/v1/admin/peers", "", 401, false),
         r("/v1/admin/peers/invites", "POST", "/v1/admin/peers/invites", "{}", 401, false),
@@ -72,6 +80,47 @@ fn table() -> Vec<Route> {
         r("/v1/admin/peer-grants/revoke", "POST", "/v1/admin/peer-grants/revoke", "{}", 401, false),
         r("/v1/admin/peers/rotate-key", "POST", "/v1/admin/peers/rotate-key", "{}", 401, false),
         r("/v1/admin/audit", "GET", "/v1/admin/audit", "", 404, false),
+        // User management (A2): admin token needed; the invite page is public with one uniform 410.
+        r("/v1/admin/users", "GET", "/v1/admin/users", "", 401, false),
+        r("/v1/admin/users", "POST", "/v1/admin/users", "{}", 401, false),
+        r("/v1/admin/users/bulk", "POST", "/v1/admin/users/bulk", "{}", 401, false),
+        r("/v1/admin/users/audit", "GET", "/v1/admin/users/audit", "", 401, false),
+        r("/v1/admin/users/{name}", "GET", "/v1/admin/users/nick", "", 401, false),
+        r("/v1/admin/users/{name}", "PATCH", "/v1/admin/users/nick", "{}", 401, false),
+        r("/v1/admin/users/{name}", "DELETE", "/v1/admin/users/nick", "", 401, false),
+        r("/v1/admin/users/{name}/grants", "GET", "/v1/admin/users/nick/grants", "", 401, false),
+        r("/v1/admin/users/{name}/grants", "POST", "/v1/admin/users/nick/grants", "{}", 401, false),
+        r("/v1/admin/users/{name}/grants", "DELETE", "/v1/admin/users/nick/grants", "", 401, false),
+        r("/v1/admin/users/{name}/invites", "GET", "/v1/admin/users/nick/invites", "", 401, false),
+        r("/v1/admin/users/{name}/invites", "POST", "/v1/admin/users/nick/invites", "{}", 401, false),
+        r("/v1/admin/users/{name}/tokens", "GET", "/v1/admin/users/nick/tokens", "", 401, false),
+        r("/v1/admin/users/{name}/tokens", "POST", "/v1/admin/users/nick/tokens", "{}", 401, false),
+        r("/v1/admin/invites/{id}/revoke", "POST", "/v1/admin/invites/inv_x/revoke", "{}", 401, false),
+        r("/v1/admin/tokens/{label}/revoke", "POST", "/v1/admin/tokens/x/revoke", "{}", 401, false),
+        // Admin pages (A3): a session of an admin is needed; anyone else goes to /login.
+        r("/admin/users", "GET", "/admin/users", "", 303, false),
+        r("/admin/users/new", "GET", "/admin/users/new", "", 303, false),
+        r("/admin/users/new", "POST", "/admin/users/new", "{}", 303, false),
+        r("/admin/users/audit", "GET", "/admin/users/audit", "", 303, false),
+        r("/admin/users/{name}", "GET", "/admin/users/nick", "", 303, false),
+        r("/admin/users/{name}/{action}", "POST", "/admin/users/nick/role", "{}", 303, false),
+        r("/admin/reauth", "GET", "/admin/reauth", "", 303, false),
+        r("/admin/reauth", "POST", "/admin/reauth", "{}", 303, false),
+        // Access-request pages (B5): a session is needed; anyone else goes to /login.
+        r("/access", "GET", "/access", "", 303, false),
+        r("/access/{id}", "GET", "/access/ar_x", "", 303, false),
+        r("/access/{id}/answer", "POST", "/access/ar_x/answer", "{}", 303, false),
+        r("/access/{id}/snooze", "POST", "/access/ar_x/snooze", "{}", 303, false),
+        r("/access/{id}/revoke", "POST", "/access/ar_x/revoke", "{}", 303, false),
+        r("/access/{id}/confirm-key", "POST", "/access/ar_x/confirm-key", "{}", 303, false),
+        r("/account/access", "GET", "/account/access", "", 303, false),
+        r("/account/access/request", "POST", "/account/access/request", "{}", 303, false),
+        r("/account/access/confirm-key", "POST", "/account/access/confirm-key", "{}", 303, false),
+        r("/account/access/{id}/withdraw", "POST", "/account/access/ar_x/withdraw", "{}", 303, false),
+        r("/account/access/{id}/release", "POST", "/account/access/ar_x/release", "{}", 303, false),
+        r("/admin/access", "GET", "/admin/access", "", 303, false),
+        r("/invite/{token}", "GET", "/invite/inv_x.nope", "", 410, true),
+        r("/invite/{token}", "POST", "/invite/inv_x.nope", "csrf=test-csrf-token-0123456789&password=long-enough-pw&password_confirm=long-enough-pw", 410, true),
     ]
 }
 
@@ -130,7 +179,7 @@ async fn every_router_route_is_listed_and_answers_as_designed() {
             vec![("content-type", "application/json".to_string()), ("x-forwarded-for", ip.clone())]
         };
         // For the two CSRF-gated form posts, send NO csrf cookie at all: still refused.
-        let hdrs: Vec<_> = if matches!(rt.path, "/logout" | "/account/password" | "/login") {
+        let hdrs: Vec<_> = if matches!(rt.path, "/logout" | "/account/password" | "/account/tokens" | "/account/tokens/revoke" | "/login") {
             hdrs.into_iter().filter(|(k, _)| *k != "cookie").collect()
         } else {
             hdrs
@@ -202,6 +251,12 @@ async fn every_peer_route_limits_unauthenticated_requests_per_address() {
         ("POST", "/v1/peer/revoke"),
         ("POST", "/v1/peer/op/read"),
         ("POST", "/v1/peer/op/write"),
+        ("POST", "/v1/peer/access/request"),
+        ("POST", "/v1/peer/access/status"),
+        ("POST", "/v1/peer/access/withdraw"),
+        ("POST", "/v1/peer/access/release"),
+        ("POST", "/v1/peer/access/answer"),
+        ("POST", "/v1/peer/access/revoked"),
         ("GET", "/.well-known/shelf"),
     ];
     for (i, (m, p)) in routes.iter().enumerate() {

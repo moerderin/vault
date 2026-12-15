@@ -88,7 +88,7 @@ impl Verifier {
             Some(p) => p,
         };
         match peer.status {
-            PeerStatus::Active => {}
+            PeerStatus::Active | PeerStatus::Introduced => {}
             PeerStatus::Revoked => return Err(forbidden(host, "peer_revoked", "peer is revoked")),
             PeerStatus::Pending => return Err(forbidden(host, "peer_unknown", "peer is not active")),
         }
@@ -143,6 +143,12 @@ impl Verifier {
     /// must not take a replay slot; the invite it names is single use and is what stops a
     /// replay (SR5 #1). Returns the signature's `created` time.
     pub fn verify_self_signed(&self, host: &str, key: &VerifyingKey, msg: &Msg, body: &[u8], now: u64) -> Result<Verified> {
+        self.verify_self_signed_acting(host, key, msg, body, now, false)
+    }
+
+    /// `verify_self_signed` for a message that carries `shelf-acting-user` (access requests from
+    /// a server that is not known yet; the key is proven separately by its discovery document).
+    pub fn verify_self_signed_acting(&self, host: &str, key: &VerifyingKey, msg: &Msg, body: &[u8], now: u64, acting_user_required: bool) -> Result<Verified> {
         let parsed = parse_headers(msg)?;
         let keyid = parsed.params.keyid.clone().unwrap_or_default();
         let Some((khost, kid)) = sig::split_keyid(&keyid) else {
@@ -154,7 +160,7 @@ impl Verifier {
         if kid != identity::kid_of(&key.to_bytes()) {
             return Err(ShelfError::key_mismatch("the signing key is not the expected key").with_peer(host));
         }
-        self.finish(host, key, msg, body, &parsed, now, false, false)
+        self.finish(host, key, msg, body, &parsed, now, acting_user_required, false)
     }
 
     #[allow(clippy::too_many_arguments)]

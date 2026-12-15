@@ -220,15 +220,150 @@ pub fn public_warnings(bind: &str, cfg: &Config) -> Vec<String> {
     w
 }
 
+/// Account state. `Disabled`: no login, sessions end, tokens refuse (`Config::authenticate`,
+/// `Config::session_principal`). Default `Active`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserStatus {
+    #[default]
+    Active,
+    Disabled,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// `[access]` (ACCESS-REQUESTS.md section 12): cross-server access requests. All optional.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessConfig {
+    pub enabled: bool,
+    pub introductions: bool,
+    pub allow_readwrite: bool,
+    pub readwrite_needs_verified_key: bool,
+    pub allow_root_delegation: bool,
+    pub request_ttl_days: u64,
+    pub max_paths: u64,
+    pub reason_max_bytes: u64,
+    pub max_pending_per_user: u64,
+    pub max_pending_per_host_per_user: u64,
+    pub max_pending_total: u64,
+    pub new_hosts_per_day: u64,
+    pub out_per_user_per_day: u64,
+    pub out_pending_per_user: u64,
+    /// 0 = no cap.
+    pub max_grant_days: u64,
+    pub block_hosts: Vec<String>,
+}
+
+impl Default for AccessConfig {
+    fn default() -> Self {
+        AccessConfig {
+            enabled: true,
+            introductions: true,
+            allow_readwrite: true,
+            readwrite_needs_verified_key: true,
+            allow_root_delegation: false,
+            request_ttl_days: 14,
+            max_paths: 5,
+            reason_max_bytes: 500,
+            max_pending_per_user: 20,
+            max_pending_per_host_per_user: 10,
+            max_pending_total: 500,
+            new_hosts_per_day: 20,
+            out_per_user_per_day: 30,
+            out_pending_per_user: 10,
+            max_grant_days: 0,
+            block_hosts: Vec::new(),
+        }
+    }
+}
+
+/// `[user_settings]` (the design calls it `[users]`, which TOML cannot hold next to the
+/// `[[users]]` array): user-management limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsersConfig {
+    pub min_password_len: u64,
+    pub invite_ttl_hours: u64,
+    pub admin_reauth_secs: u64,
+}
+
+impl Default for UsersConfig {
+    fn default() -> Self {
+        UsersConfig { min_password_len: 8, invite_ttl_hours: 72, admin_reauth_secs: 300 }
+    }
+}
+
+impl AccessConfig {
+    fn validate(&mut self) -> std::result::Result<(), String> {
+        if !(1..=30).contains(&self.request_ttl_days) {
+            return Err(format!("[access] request_ttl_days must be 1 to 30, got {}", self.request_ttl_days));
+        }
+        if self.max_paths == 0 {
+            return Err("[access] max_paths must be at least 1".into());
+        }
+        let mut hosts = Vec::new();
+        for h in &self.block_hosts {
+            let h = h.trim().to_ascii_lowercase();
+            if !crate::peer::registry::valid_peer_name(&h) {
+                return Err(format!("[access] block_hosts entry '{h}' must be a lowercase DNS host"));
+            }
+            if !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        }
+        self.block_hosts = hosts;
+        Ok(())
+    }
+}
+
+impl UsersConfig {
+    fn validate(&self) -> std::result::Result<(), String> {
+        if self.min_password_len == 0 {
+            return Err("[user_settings] min_password_len must be at least 1".into());
+        }
+        if !(1..=336).contains(&self.invite_ttl_hours) {
+            return Err(format!("[user_settings] invite_ttl_hours must be 1 to 336 (14 days), got {}", self.invite_ttl_hours));
+        }
+        if self.admin_reauth_secs == 0 {
+            return Err("[user_settings] admin_reauth_secs must be at least 1".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct User {
     pub name: String,
     pub role: Role,
+    /// `Disabled` users cannot log in or use tokens.
+    pub status: UserStatus,
+    /// Unix seconds and creating user (audit and display only).
+    pub created_at: Option<u64>,
+    pub created_by: Option<String>,
+    /// Display name for UIs (at most 64 characters).
+    pub display_name: Option<String>,
+    /// Normalized folders of this user's grants that carry `delegate = true` (may be handed to
+    /// other servers' users). Kept beside `grants` so the `Grant` struct is unchanged.
+    pub delegate: Vec<String>,
     /// Notes quota in MiB for this user; `None`: `Config::default_quota_mb`. `0`: no limit.
     pub quota_mb: Option<u64>,
     /// Argon2id PHC string. `None` means the user cannot log in with a password.
     pub password_hash: Option<String>,
     pub grants: Vec<Grant>,
+}
+
+impl User {
+    pub fn is_active(&self) -> bool {
+        self.status == UserStatus::Active
+    }
+
+    /// Grants marked `delegate = true`.
+    pub fn delegable_grants(&self) -> Vec<Grant> {
+        self.grants.iter().filter(|g| self.delegate.contains(&g.folder)).cloned().collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +392,16 @@ pub struct Config {
     /// Token label -> expiry (unix seconds). Absent: the token never expires. Kept beside
     /// `tokens` so the `Token` struct (built in other modules) is unchanged.
     pub token_expiry: HashMap<String, u64>,
+    /// Token label -> creation time (unix seconds), for display only. Absent for tokens made
+    /// before this field existed.
+    pub token_created: HashMap<String, u64>,
+    /// Labels of tokens with `answer_access = true` (may answer access requests with the
+    /// confirmation code). Default: none.
+    pub token_answer_access: HashSet<String>,
+    /// `[access]` section.
+    pub access: AccessConfig,
+    /// `[user_settings]` section.
+    pub user_settings: UsersConfig,
     /// `[peer] allow_http_loopback = true`: peers may talk plain http, but only over loopback
     /// (test setups). Default false. Refused for any non-loopback bind or peer URL; see
     /// `check_http_loopback`.
@@ -350,6 +495,10 @@ impl Default for Config {
             users: Vec::new(),
             tokens: Vec::new(),
             token_expiry: HashMap::new(),
+            token_created: HashMap::new(),
+            token_answer_access: HashSet::new(),
+            access: AccessConfig::default(),
+            user_settings: UsersConfig::default(),
             allow_http_loopback: false,
             peer_host: None,
             inbox_schema: Vec::new(),
@@ -409,6 +558,10 @@ struct RawFile {
     max_note_kb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer: Option<RawPeer>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    access: AccessConfig,
+    #[serde(default, skip_serializing_if = "is_default")]
+    user_settings: UsersConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     users: Vec<RawUser>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -430,6 +583,14 @@ struct RawUser {
     name: String,
     #[serde(default)]
     role: Role,
+    #[serde(default, skip_serializing_if = "is_default")]
+    status: UserStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,12 +608,18 @@ struct RawToken {
     grants: Vec<RawGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    answer_access: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 struct RawGrant {
     folder: String,
     access: Access,
+    #[serde(default, skip_serializing_if = "is_false")]
+    delegate: bool,
 }
 
 pub fn now_secs() -> u64 {
@@ -526,16 +693,23 @@ pub fn allows(user_grants: &[Grant], wanted: &Grant) -> bool {
         .any(|g| paths::covers(&g.folder, &wanted.folder) && g.access >= wanted.access)
 }
 
-fn to_raw(grants: &[Grant]) -> Vec<RawGrant> {
+fn to_raw(grants: &[Grant], delegate: &[String]) -> Vec<RawGrant> {
     grants
         .iter()
-        .map(|g| RawGrant { folder: g.folder.clone(), access: g.access })
+        .map(|g| RawGrant { folder: g.folder.clone(), access: g.access, delegate: delegate.contains(&g.folder) })
         .collect()
 }
 
+/// Names no user may take (the server stamps notes it writes itself as `shelf`).
+pub const RESERVED_USER_NAMES: &[&str] = &["shelf", "system"];
+
 /// A local user name: 1 to 64 characters of letters, digits, `.`, `_` and `-`. `@` is out so a
-/// local name can never look like a peer user `name@host` (SR5 #21).
+/// local name can never look like a peer user `name@host` (SR5 #21). The names in
+/// `RESERVED_USER_NAMES` are the server's own author names and are refused.
 pub fn check_user_name(name: &str) -> Result<()> {
+    if RESERVED_USER_NAMES.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+        return Err(ShelfError::bad_request(format!("user name {name:?} is reserved for the server")));
+    }
     let ok = (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     if ok {
         Ok(())
@@ -570,15 +744,37 @@ impl Config {
                 return Err(invalid(format!("duplicate user '{}'", u.name)));
             }
             let mut grants = Vec::new();
+            let mut delegate = Vec::new();
             for g in u.grants {
                 let folder = paths::normalize(&g.folder).map_err(|e| invalid(e.message))?;
+                if g.delegate && !delegate.contains(&folder) {
+                    delegate.push(folder.clone());
+                }
                 grants.push(Grant { folder, access: g.access });
             }
-            users.push(User { name: u.name, role: u.role, quota_mb: u.quota_mb, password_hash: u.password_hash, grants });
+            if let Some(d) = &u.display_name {
+                if d.chars().count() > 64 || d.chars().any(char::is_control) {
+                    return Err(invalid(format!("user '{}': display_name must be at most 64 characters, no control characters", u.name)));
+                }
+            }
+            users.push(User {
+                name: u.name,
+                role: u.role,
+                status: u.status,
+                created_at: u.created_at,
+                created_by: u.created_by,
+                display_name: u.display_name,
+                delegate,
+                quota_mb: u.quota_mb,
+                password_hash: u.password_hash,
+                grants,
+            });
         }
         let mut labels = HashSet::new();
         let mut tokens = Vec::new();
         let mut token_expiry = HashMap::new();
+        let mut token_created = HashMap::new();
+        let mut token_answer_access = HashSet::new();
         for t in raw.tokens {
             if !labels.insert(t.label.clone()) {
                 return Err(invalid(format!("duplicate token label '{}'", t.label)));
@@ -599,6 +795,12 @@ impl Config {
             if let Some(e) = t.expires_at {
                 token_expiry.insert(t.label.clone(), e);
             }
+            if let Some(c) = t.created_at {
+                token_created.insert(t.label.clone(), c);
+            }
+            if t.answer_access {
+                token_answer_access.insert(t.label.clone());
+            }
             tokens.push(Token { label: t.label, user: t.user, sha256: t.sha256, grants });
         }
         let peer_host = match raw.peer.as_ref().and_then(|p| p.host.as_deref()) {
@@ -618,6 +820,9 @@ impl Config {
                 Some(b.to_string())
             }
         };
+        let mut access = raw.access;
+        access.validate().map_err(invalid)?;
+        raw.user_settings.validate().map_err(invalid)?;
         let mut inbox_schema = raw.inbox_schema;
         validate_schemas(&mut inbox_schema).map_err(invalid)?;
         let max_note_kb = raw.max_note_kb.unwrap_or(DEFAULT_MAX_NOTE_KB);
@@ -635,6 +840,10 @@ impl Config {
             users,
             tokens,
             token_expiry,
+            token_created,
+            token_answer_access,
+            access,
+            user_settings: raw.user_settings,
             allow_http_loopback: raw.peer.as_ref().map(|p| p.allow_http_loopback).unwrap_or(false),
             peer_host,
             inbox_schema,
@@ -669,15 +878,21 @@ impl Config {
             max_note_kb: Some(self.max_note_kb).filter(|v| *v != DEFAULT_MAX_NOTE_KB),
             peer: (self.allow_http_loopback || self.peer_host.is_some())
                 .then(|| RawPeer { allow_http_loopback: self.allow_http_loopback, host: self.peer_host.clone() }),
+            access: self.access.clone(),
+            user_settings: self.user_settings.clone(),
             users: self
                 .users
                 .iter()
                 .map(|u| RawUser {
                     name: u.name.clone(),
                     role: u.role,
+                    status: u.status,
+                    created_at: u.created_at,
+                    created_by: u.created_by.clone(),
+                    display_name: u.display_name.clone(),
                     password_hash: u.password_hash.clone(),
                     quota_mb: u.quota_mb,
-                    grants: to_raw(&u.grants),
+                    grants: to_raw(&u.grants, &u.delegate),
                 })
                 .collect(),
             tokens: self
@@ -687,8 +902,10 @@ impl Config {
                     label: t.label.clone(),
                     user: t.user.clone(),
                     sha256: t.sha256.clone(),
-                    grants: to_raw(&t.grants),
+                    grants: to_raw(&t.grants, &[]),
                     expires_at: self.token_expiry.get(&t.label).copied(),
+                    created_at: self.token_created.get(&t.label).copied(),
+                    answer_access: self.token_answer_access.contains(&t.label),
                 })
                 .collect(),
             inbox_schema: self.inbox_schema.clone(),
@@ -743,7 +960,7 @@ impl Config {
 
     /// Principal for a logged-in browser session: the user's own grants, no token.
     pub fn session_principal(&self, name: &str) -> Option<Token> {
-        let user = self.user(name)?;
+        let user = self.user(name).filter(|u| u.is_active())?;
         Some(Token {
             label: format!("session:{name}"),
             user: name.to_string(),
@@ -770,7 +987,7 @@ impl Config {
                 return None;
             }
         }
-        let user = self.user(&t.user)?;
+        let user = self.user(&t.user).filter(|u| u.is_active())?;
         let mut effective = t.clone();
         effective.grants = intersect(&t.grants, &user.grants);
         Some(effective)

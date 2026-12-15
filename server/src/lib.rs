@@ -9,6 +9,9 @@
 //! - `view`, `render`: human viewer and markdown rendering; `docs`: `/llms.txt`, `/skill.md`
 //! - `audit`: append-only JSON-lines audit log
 
+pub mod access;
+pub mod admin_http;
+pub mod admin_view;
 pub mod api;
 pub mod audit;
 pub mod auth;
@@ -19,6 +22,7 @@ pub mod find;
 pub mod http;
 pub mod mcp;
 pub mod inbox;
+pub mod invites;
 pub mod note;
 pub mod paths;
 pub mod peer;
@@ -26,7 +30,9 @@ pub mod render;
 pub mod share;
 pub mod status;
 pub mod store;
+pub mod users_admin;
 pub mod util;
 pub mod view;
+pub mod webtokens;
 
 pub use error::{Result, ShelfError};

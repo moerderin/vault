@@ -191,7 +191,7 @@ pub fn share_create_on_mount(store: &Store, token: &Token, a: &Args) -> Result<V
         return Err(ShelfError::bad_request("the root of a mount cannot be shared; share a note or a folder inside it"));
     }
     let ctx = mounts::ctx(store)?;
-    let peer = ctx.active_peer(&m.alias)?.clone();
+    let peer = ctx.peer_for(&token.user, &m.alias)?;
     let acting = ctx.acting_user(token);
     let body = json!({ "path": m.remote_path, "expires": expiry.name(), "access": "read" });
     mounts::count_forward(&ctx.data_dir, 1);
@@ -236,7 +236,7 @@ pub fn share_revoke_on_mount(store: &Store, token: &Token, a: &Args) -> Result<V
     let m = mounts::resolve(&full).ok_or_else(|| ShelfError::bad_request("not a mount path"))?;
     mounts::check_scope(token, &full, Access::ReadWrite)?;
     let ctx = mounts::ctx(store)?;
-    let peer = ctx.active_peer(&m.alias)?.clone();
+    let peer = ctx.peer_for(&token.user, &m.alias)?;
     let acting = ctx.acting_user(token);
     mounts::count_forward(&ctx.data_dir, 1);
     let client = Arc::clone(&ctx.client);
@@ -311,8 +311,8 @@ pub(crate) fn render_mount(state: &AppState, headers: &HeaderMap, access: &ViewA
         Err(_) => return view::respond(StatusCode::INTERNAL_SERVER_ERROR, view::text_page("Error", "cannot load the peer settings"), &[]),
     };
     // 2. Alias: unknown or pending is the 404 page; revoked has its own page.
-    let peer = match ctx.active_peer(&m.alias) {
-        Ok(p) => p.clone(),
+    let peer = match ctx.peer_for(&token.user, &m.alias) {
+        Ok(p) => p,
         Err(e) => return failure_page(&e, &m.alias),
     };
     let acting = ctx.acting_user(token);

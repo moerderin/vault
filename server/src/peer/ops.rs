@@ -38,7 +38,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     audit,
-    config::{sha256_hex, Access, Grant, Token},
+    config::{sha256_hex, Access, Config, Grant, Token},
     error::{Kind, Result, ShelfError},
     http::{AppState, Peer, NOTE_BODY_LIMIT, SMALL_BODY_LIMIT},
     paths,
@@ -162,6 +162,19 @@ pub struct PeerGrant {
     pub expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<u64>,
+    /// Local user who handed this out through an access request or a direct delegation
+    /// (ACCESS-REQUESTS.md 6.5). Absent: an admin grant, no delegation check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_by: Option<String>,
+    /// The access request this grant came from, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delegated: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl PeerGrant {
@@ -245,7 +258,32 @@ impl PeerGrants {
         }
         let folder = paths::grant_folder(folder)?;
         let id = format!("pg_{}", util::b64url(&util::random_bytes::<9>()));
-        self.grants.push(PeerGrant { id, grantee: grantee.to_string(), folder, access, created_by: created_by.to_string(), created_at: now, expires_at, revoked_at: None });
+        self.grants.push(PeerGrant { id, grantee: grantee.to_string(), folder, access, created_by: created_by.to_string(), created_at: now, expires_at, revoked_at: None, granted_by: None, request_id: None, delegated: false });
+        Ok(self.grants.last().expect("just pushed"))
+    }
+
+    /// Add a grant a local user delegated (`granted_by = user`). The delegation check is the
+    /// caller's (`access::model::check_delegation`); `effective_grants` re-applies the granter's
+    /// current delegable grants on every call. `request_id` is absent for a direct grant.
+    pub fn add_delegated(&mut self, grantee: &str, folder: &str, access: Access, granted_by: &str, request_id: Option<&str>, now: u64, expires_at: Option<u64>) -> Result<&PeerGrant> {
+        if !valid_grantee(grantee) {
+            return Err(ShelfError::bad_request("grantee must be name@host"));
+        }
+        let folder = paths::grant_folder(folder)?;
+        let id = format!("pg_{}", util::b64url(&util::random_bytes::<9>()));
+        self.grants.push(PeerGrant {
+            id,
+            grantee: grantee.to_string(),
+            folder,
+            access,
+            created_by: granted_by.to_string(),
+            created_at: now,
+            expires_at,
+            revoked_at: None,
+            granted_by: Some(granted_by.to_string()),
+            request_id: request_id.map(str::to_string),
+            delegated: true,
+        });
         Ok(self.grants.last().expect("just pushed"))
     }
 
@@ -262,6 +300,37 @@ impl PeerGrants {
     pub fn active_for(&self, grantee: &str, now: u64) -> Vec<PeerGrant> {
         self.grants.iter().filter(|g| g.grantee == grantee && g.active_at(now)).cloned().collect()
     }
+}
+
+/// The grants a peer user effectively holds (ACCESS-REQUESTS.md 6.5, T16): each stored row is
+/// intersected with its granter's CURRENT delegable grants, so a row shrinks or vanishes when
+/// the granter loses a grant or its `delegate` mark, or is disabled or deleted. Rows without
+/// `granted_by` (admin grants) are kept as they are. When the calling peer is only `introduced`
+/// every row is capped at `read`. The result keeps the row ids; one stored row can become
+/// several narrower ones. Evaluated per call, so a race with an admin change resolves to deny.
+pub fn effective_grants(cfg: &Config, rows: Vec<PeerGrant>, peer_introduced: bool) -> Vec<PeerGrant> {
+    let mut out = Vec::new();
+    for row in rows {
+        let mut parts = match &row.granted_by {
+            None => vec![row],
+            Some(granter) => {
+                let Some(u) = cfg.user(granter).filter(|u| u.is_active()) else { continue };
+                let delegable = u.delegable_grants();
+                let stored = [Grant { folder: row.folder.clone(), access: row.access }];
+                crate::config::intersect(&stored, &delegable)
+                    .into_iter()
+                    .map(|g| PeerGrant { folder: g.folder, access: g.access, ..row.clone() })
+                    .collect()
+            }
+        };
+        if peer_introduced {
+            for p in &mut parts {
+                p.access = p.access.min(Access::Read);
+            }
+        }
+        out.extend(parts);
+    }
+    out
 }
 
 /// The grant that decides access to `rel`: among the grants covering it, the most specific
@@ -392,7 +461,10 @@ fn run_op(state: &AppState, octx: &OpsCtx, v: &Verified, host: &str, op: &str, b
     let args = parse_args(body)?;
     // Fresh from disk on every call. An unreadable file grants nothing (fail closed).
     let table = PeerGrants::load(&state.data_dir)?;
-    let grants = table.active_for(&actor, now);
+    // PROTOCOL 4 / ACCESS-REQUESTS 6.5: delegated rows are cut down to what the granting user
+    // may still delegate right now; an introduced peer never gets more than read.
+    let introduced = state.peer_registry.load(&state.data_dir)?.peer(&v.peer).is_some_and(|p| p.status == PeerStatus::Introduced);
+    let grants = effective_grants(&state.config(), table.active_for(&actor, now), introduced);
     let token = Token {
         label: format!("peer:{}", v.peer),
         user: actor.clone(),
@@ -641,7 +713,7 @@ impl Call<'_> {
     fn still_active(&self) -> Result<()> {
         let reg = self.state.peer_registry.load(&self.state.data_dir)?;
         match reg.peers.iter().find(|p| p.name == self.peer) {
-            Some(p) if p.status == PeerStatus::Active => Ok(()),
+            Some(p) if matches!(p.status, PeerStatus::Active | PeerStatus::Introduced) => Ok(()),
             _ => Err(ShelfError::forbidden("peer is not active").with_details(json!({ "reason": "peer_revoked" }))),
         }
     }

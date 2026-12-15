@@ -30,5 +30,5 @@ pub fn router(_state: Arc<AppState>) -> Router<Arc<AppState>> {
     // route above it can extract `Extension<Arc<handshake::PeerCtx>>`.
     let ctx = Arc::new(handshake::PeerCtx::new());
     let ops_ctx = Arc::new(ops::OpsCtx::new());
-    Router::new().merge(handshake::routes()).merge(ops::routes()).merge(rotate::routes()).layer(axum::Extension(ctx)).layer(axum::Extension(ops_ctx))
+    Router::new().merge(handshake::routes()).merge(ops::routes()).merge(rotate::routes()).merge(crate::access::inbound::routes()).merge(crate::access::outbound::routes()).layer(axum::Extension(ctx)).layer(axum::Extension(ops_ctx)).layer(axum::Extension(Arc::new(crate::access::inbound::AccessCtx::new())))
 }

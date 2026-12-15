@@ -444,7 +444,7 @@ async fn only_the_listed_routes_answer_without_credentials() {
             // `[peer] host` set (this fixture) it refuses with 403 instead of trusting Host.
             let want_redirect = *pat == "/";
             assert!(
-                if want_redirect { r.status == StatusCode::SEE_OTHER } else { matches!(r.status, StatusCode::OK | StatusCode::FORBIDDEN) },
+                if want_redirect { r.status == StatusCode::SEE_OTHER } else { matches!(r.status, StatusCode::OK | StatusCode::FORBIDDEN | StatusCode::GONE) },
                 "{pat}: {}",
                 r.status
             );
