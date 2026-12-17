@@ -12,7 +12,7 @@ use std::{
 
 use axum::http::StatusCode;
 use common::{cookie_header, form_headers, login, open, seed, send, setup, test_root, token, web_setup, ALICE, CSRF, PW};
-use shelf::error::{Kind, ShelfError};
+use vault::error::{Kind, VaultError};
 
 fn bearer(t: &str) -> (&'static str, String) {
     ("authorization", format!("Bearer {t}"))
@@ -23,8 +23,8 @@ fn bearer(t: &str) -> (&'static str, String) {
 #[tokio::test]
 async fn invalid_or_missing_config_denies_tokens_logins_and_sessions_but_keeps_public_pages() {
     let dir = web_setup("x1a_failclosed");
-    let app = shelf::http::app(&dir).unwrap();
-    let good = fs::read_to_string(dir.join("shelf.toml")).unwrap();
+    let app = vault::http::app(&dir).unwrap();
+    let good = fs::read_to_string(dir.join("vault.toml")).unwrap();
     let sess = login(&app, "alice", PW, "10.9.0.1").await;
     let whoami = |app: &axum::Router| {
         let app = app.clone();
@@ -35,8 +35,8 @@ async fn invalid_or_missing_config_denies_tokens_logins_and_sessions_but_keeps_p
 
     for broken in [Some("not = = toml [["), None] {
         match broken {
-            Some(t) => fs::write(dir.join("shelf.toml"), t).unwrap(),
-            None => fs::remove_file(dir.join("shelf.toml")).unwrap(),
+            Some(t) => fs::write(dir.join("vault.toml"), t).unwrap(),
+            None => fs::remove_file(dir.join("vault.toml")).unwrap(),
         }
         assert_eq!(whoami(&app).await, StatusCode::UNAUTHORIZED);
         let mcp = send(&app, "POST", "/mcp", &[bearer(ALICE)], r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
@@ -53,7 +53,7 @@ async fn invalid_or_missing_config_denies_tokens_logins_and_sessions_but_keeps_p
             assert_eq!(send(&app, "GET", uri, &[], "").await.status, StatusCode::OK, "{uri}");
         }
     }
-    fs::write(dir.join("shelf.toml"), good).unwrap();
+    fs::write(dir.join("vault.toml"), good).unwrap();
     assert_eq!(whoami(&app).await, StatusCode::OK, "recovers when the file is valid again");
 }
 
@@ -74,7 +74,7 @@ async fn multibyte_wikilinks_never_panic_anywhere() {
     store.backlinks(alice, "projects/a.md").unwrap();
     let bl = store.backlinks(alice, "projects/m.md").unwrap();
     assert!(bl.backlinks.iter().any(|b| b.path == "projects/€é.md"));
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let sess = login(&app, "alice", PW, "10.9.0.3").await;
     for p in ["m", "€é", "😀"] {
         let uri = format!("/view/projects/{}.md", p);
@@ -182,7 +182,7 @@ async fn notes_over_2_mib_are_refused_with_a_typed_error() {
     let dir = web_setup("x1a_size");
     let (store, cfg) = open(&dir);
     let alice = token(&cfg, "alice-rw");
-    let max = shelf::store::MAX_NOTE_BYTES;
+    let max = vault::store::MAX_NOTE_BYTES;
     assert_eq!(max, 2 * 1024 * 1024);
     store.write(alice, "projects/big.md", &"a".repeat(max), false, None).unwrap();
     let e = store.write(alice, "projects/big2.md", &"a".repeat(max + 1), false, None).unwrap_err();
@@ -192,13 +192,13 @@ async fn notes_over_2_mib_are_refused_with_a_typed_error() {
     assert_eq!(e.kind, Kind::TooLarge, "append past the cap");
     let e = store.edit(alice, "projects/big.md", "a", &"bb".to_string(), None).unwrap_err();
     assert_eq!(e.kind, Kind::BadRequest, "old matches many places comes first");
-    // A file made outside Shelf is reported, not loaded, and skipped by search.
+    // A file made outside Vault is reported, not loaded, and skipped by search.
     fs::write(dir.join("notes/projects/huge.md"), "needle ".repeat(500_000)).unwrap();
     assert_eq!(store.read(alice, "projects/huge.md").unwrap_err().kind, Kind::TooLarge);
     let hits = store.search(alice, "needle", None).unwrap();
     assert!(hits.hits.iter().all(|h| h.path != "projects/huge.md"));
     // Over HTTP: 413 with code too_large (body is inside the 4 MiB transport limit).
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let body = format!(r#"{{"path":"projects/w.md","content":"{}"}}"#, "a".repeat(max + 10));
     let r = send(&app, "POST", "/api/write", &[bearer(ALICE)], &body).await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.body);
@@ -208,7 +208,7 @@ async fn notes_over_2_mib_are_refused_with_a_typed_error() {
 #[tokio::test]
 async fn request_bodies_are_limited() {
     let dir = web_setup("x1a_limits");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let big = "x".repeat(70 * 1024);
     let r = send(&app, "POST", "/login", &form_headers(vec![]), &format!("username={big}&password=x&csrf={CSRF}")).await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -264,12 +264,12 @@ fn non_utf8_names_are_skipped_consistently() {
 
 #[tokio::test]
 async fn io_errors_do_not_expose_absolute_paths() {
-    let e: ShelfError = std::io::Error::new(std::io::ErrorKind::Other, "boom at $TMPDIR").into();
+    let e: VaultError = std::io::Error::new(std::io::ErrorKind::Other, "boom at $TMPDIR").into();
     assert_eq!(e.kind, Kind::Internal);
     assert!(!e.message.contains('/'), "{}", e.message);
     let dir = web_setup("x1a_ioerr");
     seed(&dir, "projects/f.md", "a file");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     // A folder cannot be made inside a file: an io error deep in the store.
     let r = send(&app, "POST", "/api/write", &[bearer(ALICE)], r#"{"path":"projects/f.md/inner.md","content":"x"}"#).await;
     assert!(r.status.is_server_error() || r.status.is_client_error());
@@ -282,7 +282,7 @@ async fn io_errors_do_not_expose_absolute_paths() {
 #[tokio::test]
 async fn mcp_notification_with_an_id_gets_an_error_reply() {
     let dir = web_setup("x1a_mcp");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let r = send(&app, "POST", "/mcp", &[bearer(ALICE)], r#"{"jsonrpc":"2.0","id":7,"method":"notifications/x"}"#).await;
     assert_eq!(r.status, StatusCode::OK);
     let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
@@ -294,8 +294,8 @@ async fn mcp_notification_with_an_id_gets_an_error_reply() {
 
 // ---- B11: token strength, CLI admin --------------------------------------------------------
 
-fn shelf_cli(args: &[&str], stdin: &str) -> (bool, String, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_shelf"))
+fn vault_cli(args: &[&str], stdin: &str) -> (bool, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vault"))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -312,15 +312,15 @@ fn shelf_cli(args: &[&str], stdin: &str) -> (bool, String, String) {
 
 #[test]
 fn hash_token_refuses_short_tokens_and_new_tokens_are_256_bit() {
-    let (ok, _, err) = shelf_cli(&["hash-token"], "short-human-token\n");
+    let (ok, _, err) = vault_cli(&["hash-token"], "short-human-token\n");
     assert!(!ok && err.contains("32"), "{err}");
-    let (ok, out, _) = shelf_cli(&["hash-token"], &format!("{}\n", "k".repeat(32)));
+    let (ok, out, _) = vault_cli(&["hash-token"], &format!("{}\n", "k".repeat(32)));
     assert!(ok && out.trim().len() == 64);
-    let (_, out, _) = shelf_cli(&["new-token"], "");
+    let (_, out, _) = vault_cli(&["new-token"], "");
     let tok = out.lines().find_map(|l| l.strip_prefix("token:")).unwrap().trim();
     assert_eq!(tok.len(), 64, "256 bits as hex");
-    assert!(shelf::config::check_token_strength(tok).is_ok());
-    assert!(shelf::config::check_token_strength("abc").is_err());
+    assert!(vault::config::check_token_strength(tok).is_ok());
+    assert!(vault::config::check_token_strength("abc").is_err());
 }
 
 #[test]
@@ -330,15 +330,15 @@ fn once_an_admin_exists_cli_management_needs_as_admin() {
     fs::create_dir_all(&dir).unwrap();
     let d = dir.to_str().unwrap();
     let pw = "long-enough-password\n";
-    assert!(shelf_cli(&["add-user", "root", "--admin", "--data", d], pw).0);
-    let (ok, _, err) = shelf_cli(&["add-user", "bob", "--data", d], pw);
+    assert!(vault_cli(&["add-user", "root", "--admin", "--data", d], pw).0);
+    let (ok, _, err) = vault_cli(&["add-user", "bob", "--data", d], pw);
     assert!(!ok && err.contains("--as"), "{err}");
-    assert!(shelf_cli(&["add-user", "bob", "--as", "root", "--data", d], pw).0);
-    let (ok, _, _) = shelf_cli(&["grant", "bob", "x", "read", "--as", "bob", "--data", d], "");
+    assert!(vault_cli(&["add-user", "bob", "--as", "root", "--data", d], pw).0);
+    let (ok, _, _) = vault_cli(&["grant", "bob", "x", "read", "--as", "bob", "--data", d], "");
     assert!(!ok, "a non-admin cannot act");
-    let (ok, _, _) = shelf_cli(&["grant", "bob", "x", "read", "--as", "ghost", "--data", d], "");
+    let (ok, _, _) = vault_cli(&["grant", "bob", "x", "read", "--as", "ghost", "--data", d], "");
     assert!(!ok);
-    assert!(shelf_cli(&["grant", "bob", "x", "read", "--as", "root", "--data", d], "").0);
+    assert!(vault_cli(&["grant", "bob", "x", "read", "--as", "root", "--data", d], "").0);
 }
 
 // ---- C: raw access, agent docs, headers ----------------------------------------------------
@@ -346,7 +346,7 @@ fn once_an_admin_exists_cli_management_needs_as_admin() {
 #[tokio::test]
 async fn raw_markdown_works_for_sessions_and_share_links_and_pages_advertise_it() {
     let dir = web_setup("x1a_raw");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let sess = login(&app, "alice", PW, "10.9.0.4").await;
     let raw = send(&app, "GET", "/view/projects/a.md?raw=1", &[cookie_header(&sess)], "").await;
     assert_eq!(raw.status, StatusCode::OK);
@@ -379,12 +379,12 @@ async fn raw_markdown_works_for_sessions_and_share_links_and_pages_advertise_it(
 #[tokio::test]
 async fn agents_md_is_public_and_built_from_the_tool_definitions() {
     let dir = web_setup("x1a_agents");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let r = send(&app, "GET", "/agents.md", &[], "").await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.header("content-type").starts_with("text/plain"));
     assert!(r.body.contains("?raw=1") && r.body.contains("Authorization: Bearer") && r.body.contains("/mcp"));
-    for t in shelf::mcp::tool_defs().as_array().unwrap() {
+    for t in vault::mcp::tool_defs().as_array().unwrap() {
         assert!(r.body.contains(&format!("`{}`", t["name"].as_str().unwrap())));
     }
     let llms = send(&app, "GET", "/llms.txt", &[], "").await.body;
@@ -397,22 +397,22 @@ async fn agents_md_is_public_and_built_from_the_tool_definitions() {
 #[tokio::test]
 async fn hsts_only_behind_a_trusted_https_proxy() {
     let trusting = web_setup("x1a_hsts_on"); // trust_proxy = true
-    let app = shelf::http::app(&trusting).unwrap();
+    let app = vault::http::app(&trusting).unwrap();
     let r = send(&app, "GET", "/healthz", &[("x-forwarded-proto", "https".into())], "").await;
     assert!(r.header("strict-transport-security").starts_with("max-age="));
     let r = send(&app, "GET", "/healthz", &[], "").await;
     assert_eq!(r.header("strict-transport-security"), "");
     let plain = setup("x1a_hsts_off"); // trust_proxy unset
-    let app = shelf::http::app(&plain).unwrap();
+    let app = vault::http::app(&plain).unwrap();
     let r = send(&app, "GET", "/healthz", &[("x-forwarded-proto", "https".into())], "").await;
     assert_eq!(r.header("strict-transport-security"), "");
 }
 
 #[tokio::test]
 async fn only_the_listed_routes_answer_without_credentials() {
-    use shelf::http::{PROTECTED_ROUTES, PUBLIC_ROUTES};
+    use vault::http::{PROTECTED_ROUTES, PUBLIC_ROUTES};
     let dir = web_setup("x1a_routes");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
 
     // The tables match the router source (every `.route(` is accounted for).
     let src = include_str!("../src/http.rs");
@@ -440,7 +440,7 @@ async fn only_the_listed_routes_answer_without_credentials() {
         let r = send(&app, method, pat, &[], "").await;
         assert!(!r.body.contains("alpha body") && !r.body.contains("needle"), "{pat}");
         if *method == "GET" {
-            // F1: /.well-known/shelf answers 200 with the discovery document; SR5 #5: with no
+            // F1: /.well-known/vault answers 200 with the discovery document; SR5 #5: with no
             // `[peer] host` set (this fixture) it refuses with 403 instead of trusting Host.
             let want_redirect = *pat == "/";
             assert!(
@@ -451,7 +451,7 @@ async fn only_the_listed_routes_answer_without_credentials() {
         }
     }
     // Everything else is a plain 404/405.
-    for uri in ["/admin", "/api", "/.env", "/mcp/", "/static/x", "/v1/admin/audit", "/shares.toml", "/shelf.toml", "/sessions.json", "/notes/projects/a.md"] {
+    for uri in ["/admin", "/api", "/.env", "/mcp/", "/static/x", "/v1/admin/audit", "/shares.toml", "/vault.toml", "/sessions.json", "/notes/projects/a.md"] {
         for method in ["GET", "POST"] {
             let r = send(&app, method, uri, &[], "").await;
             assert!(matches!(r.status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED), "{method} {uri}: {}", r.status);
@@ -465,22 +465,22 @@ async fn only_the_listed_routes_answer_without_credentials() {
 async fn sessions_persist_hashed_and_logout_removes_them() {
     use std::os::unix::fs::PermissionsExt;
     let dir = web_setup("x1a_sessions");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let pair = login(&app, "alice", PW, "10.9.0.5").await;
     let id = pair.split('=').nth(1).unwrap();
     let file = dir.join("sessions.json");
     let text = fs::read_to_string(&file).unwrap();
     assert!(!text.contains(id), "raw session id must not be stored");
-    assert!(text.contains(&shelf::config::sha256_hex(id.as_bytes())));
+    assert!(text.contains(&vault::config::sha256_hex(id.as_bytes())));
     assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
 
-    let app2 = shelf::http::app(&dir).unwrap(); // "restart"
+    let app2 = vault::http::app(&dir).unwrap(); // "restart"
     let v = send(&app2, "GET", "/view/projects/a.md", &[cookie_header(&pair)], "").await;
     assert_eq!(v.status, StatusCode::OK);
 
-    let out = send(&app2, "POST", "/logout", &form_headers(vec![cookie_header(&pair)]).into_iter().map(|(k, v)| if k == "cookie" { (k, format!("shelf_csrf={CSRF}; {pair}")) } else { (k, v) }).collect::<Vec<_>>(), &format!("csrf={CSRF}")).await;
+    let out = send(&app2, "POST", "/logout", &form_headers(vec![cookie_header(&pair)]).into_iter().map(|(k, v)| if k == "cookie" { (k, format!("vault_csrf={CSRF}; {pair}")) } else { (k, v) }).collect::<Vec<_>>(), &format!("csrf={CSRF}")).await;
     assert_eq!(out.status, StatusCode::SEE_OTHER);
-    let app3 = shelf::http::app(&dir).unwrap();
+    let app3 = vault::http::app(&dir).unwrap();
     let v = send(&app3, "GET", "/view/projects/a.md", &[cookie_header(&pair)], "").await;
     assert_eq!(v.status, StatusCode::SEE_OTHER, "logged out for good");
 }

@@ -18,7 +18,7 @@ use axum::{
     Router,
 };
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::{hash_token, Access},
     peer::{identity::Identity, mounts, ops::PeerGrants, registry::Registry},
     util,
@@ -32,7 +32,7 @@ const T_ALL: &str = "root-read-token-0123456789";
 const T_SCOPED: &str = "scoped-token-read-infinity-0123456789";
 
 fn tmp(label: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-fanout-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-fanout-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -50,7 +50,7 @@ fn seed(dir: &PathBuf, files: &[(&str, &str)]) {
 fn owner_dir(label: &str, grantee_pub: &str, files: &[(&str, &str)]) -> PathBuf {
     let dir = tmp(label);
     seed(&dir, files);
-    fs::write(dir.join("shelf.toml"), "[peer]\nallow_http_loopback = true\n").unwrap();
+    fs::write(dir.join("vault.toml"), "[peer]\nallow_http_loopback = true\n").unwrap();
     let now = util::now_secs();
     let mut reg = Registry::default();
     reg.add_pending(GRANTEE_HOST, grantee_pub, None, &[], now - 100).unwrap();
@@ -85,16 +85,16 @@ async fn world(label: &str) -> World {
     seed(&grantee_dir, &[("local/mine.md", "# Mine\nthe needle at home\n")]);
     let gid = Identity::load_or_create(&grantee_dir).unwrap().public_b64();
     let bob = owner_dir(&format!("{label}-bob"), &gid, &[("projects/demo/a.md", "# A\nneedle in bob one\n"), ("projects/demo/b.md", "# B\nneedle in bob two\n"), ("projects/other/x.md", "needle outside the grant\n")]);
-    let bro_host = serve_on("127.0.0.1:0", shelf::http::app(&bob).unwrap()).await;
+    let bro_host = serve_on("127.0.0.1:0", vault::http::app(&bob).unwrap()).await;
     let carl = owner_dir(&format!("{label}-carl"), &gid, &[("projects/demo/c.md", "# C\nneedle at carl\n")]);
-    let carl_app = shelf::http::app(&carl).unwrap();
+    let carl_app = vault::http::app(&carl).unwrap();
     // Reserve a port and release it: nothing listens there yet.
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let carl_addr = l.local_addr().unwrap().to_string();
     drop(l);
 
     fs::write(
-        grantee_dir.join("shelf.toml"),
+        grantee_dir.join("vault.toml"),
         format!(
             r#"[peer]
 allow_http_loopback = true
@@ -128,7 +128,7 @@ grants = [{{ folder = "@bob/projects/demo", access = "read" }}]
     reg.add_pending(&carl_addr, &Identity::from_seed([8; 32]).public_b64(), Some("carl"), &[], now - 100).unwrap();
     reg.approve(&carl_addr, "test", now - 90).unwrap();
     reg.save(&grantee_dir).unwrap();
-    let grantee = shelf::http::app(&grantee_dir).unwrap();
+    let grantee = vault::http::app(&grantee_dir).unwrap();
     World { grantee_dir, grantee, bro_host, carl_addr, carl_app }
 }
 

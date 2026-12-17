@@ -1,15 +1,15 @@
 ---
-name: shelf
-description: Use when reading, searching, writing or sharing notes on the user's Shelf server (MCP server `shelf`), including project notes, daily logs, inbox mail and notes from other people's servers under `@alias/`.
+name: vault
+description: Use when reading, searching, writing or sharing notes on the user's Vault server (MCP server `vault`), including project notes, daily logs, inbox mail and notes from other people's servers under `@alias/`.
 ---
 
-# Shelf
+# Vault
 
-Shelf is a self-hosted notes server (Markdown files, one tree). Notes are addressed by path from the root, e.g. `projects/demo/infinity.md`. The `project` argument on any tool is accepted and ignored; leave it out.
+Vault is a self-hosted notes server (Markdown files, one tree). Notes are addressed by path from the root, e.g. `projects/demo/infinity.md`. The `project` argument on any tool is accepted and ignored; leave it out.
 
 ## Setup
 
-The plugin reads `SHELF_URL` (server address, e.g. `https://your-shelf-host`) and `SHELF_TOKEN` from the environment; both must be set before Claude Code starts. If the `shelf` tools are missing or fail to connect, check these first.
+The plugin reads `VAULT_URL` (server address, e.g. `https://your-vault-host`) and `VAULT_TOKEN` from the environment; both must be set before Claude Code starts. If the `vault` tools are missing or fail to connect, check these first.
 
 ## Tools
 
@@ -26,7 +26,7 @@ The plugin reads `SHELF_URL` (server address, e.g. `https://your-shelf-host`) an
 - On `conflict` the note changed: `read` again, merge, retry. Never overwrite blindly.
 - `delete` moves a note to the trash (gone for everyone by path); tell the user. `move` refuses to overwrite unless `overwrite: true`; links in other notes are not rewritten.
 - Access is per folder. `forbidden` or `not_found` means no grant (read-only tokens cannot write). Do not try to work around it.
-- Notes from other Shelf servers appear under `@<alias>/`. Use them like any path; the owner's server decides. `peer_unreachable` means their server is offline: say so, do not guess contents.
+- Notes from other Vault servers appear under `@<alias>/`. Use them like any path; the owner's server decides. `peer_unreachable` means their server is offline: say so, do not guess contents.
 - Inbox: mail lives in `inbox/to-<name>/`. Notes carry frontmatter `from` (set by the server), `date`, `type` (`status`, `question`, `todo`, `fyi`) and `urgent`. Read urgent ones first. Do not delete mail; move filed notes to your own mail archive.
 - Never print or store the token.
 

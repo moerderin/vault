@@ -22,7 +22,7 @@ use tokio::{task::JoinSet, time::Instant};
 
 use crate::{
     config,
-    error::{Kind, Result, ShelfError},
+    error::{Kind, Result, VaultError},
     peer::{
         identity::Identity,
         limits::OpClass,
@@ -131,7 +131,7 @@ fn split_host_port(authority: &str) -> (&str, Option<&str>) {
 /// Names that resolve to a blocked address are caught again at connect time (`PolicyResolver`).
 pub fn check_peer_target(name: &str, allow_loopback: bool) -> Result<()> {
     let refuse = |why: &str| {
-        Err(ShelfError::bad_request(format!("peer {name:?} is not allowed: {why}")).with_details(json!({ "reason": "peer_address_not_allowed" })))
+        Err(VaultError::bad_request(format!("peer {name:?} is not allowed: {why}")).with_details(json!({ "reason": "peer_address_not_allowed" })))
     };
     let (host, _) = split_host_port(name);
     let host = host.trim_end_matches('.');
@@ -333,8 +333,8 @@ fn build_clients(cfg: rustls::ClientConfig, connect_timeout: Duration, policy: O
     (plain, tls)
 }
 
-fn invalid_url(msg: impl Into<String>) -> ShelfError {
-    ShelfError::bad_request(msg).with_details(json!({ "reason": "invalid_peer_url" }))
+fn invalid_url(msg: impl Into<String>) -> VaultError {
+    VaultError::bad_request(msg).with_details(json!({ "reason": "invalid_peer_url" }))
 }
 
 impl PeerClient {
@@ -395,12 +395,12 @@ impl PeerClient {
         let authority = self.check_url(base_url)?;
         match acting_user.rsplit_once('@') {
             Some((n, h)) if !n.is_empty() && h == self.my_host => {}
-            _ => return Err(ShelfError::bad_request(format!("acting user must be name@{}", self.my_host)).with_peer(&authority)),
+            _ => return Err(VaultError::bad_request(format!("acting user must be name@{}", self.my_host)).with_peer(&authority)),
         }
-        let raw = serde_json::to_vec(body).map_err(|_| ShelfError::bad_request("request body is not serializable"))?;
+        let raw = serde_json::to_vec(body).map_err(|_| VaultError::bad_request("request body is not serializable"))?;
         let path = format!("/v1/peer/op/{op}");
         let nonce = util::b64url(&util::random_bytes::<16>());
-        let h = sig::sign_shelf_request(
+        let h = sig::sign_vault_request(
             self.identity.signing_key(),
             &self.my_host,
             "POST",
@@ -427,21 +427,21 @@ impl PeerClient {
     /// `revoked` (S2 to S1) are signed by the server alone (`None`).
     pub fn build_access_request(&self, base_url: &str, kind: &str, acting_user: Option<&str>, body: &Value) -> Result<SignedRequest> {
         if !ACCESS_KINDS.contains(&kind) {
-            return Err(ShelfError::bad_request(format!("unknown access message {kind:?}; valid options: {}", ACCESS_KINDS.join(", "))));
+            return Err(VaultError::bad_request(format!("unknown access message {kind:?}; valid options: {}", ACCESS_KINDS.join(", "))));
         }
         let authority = self.check_url(base_url)?;
         match (acting_user, kind) {
             (Some(u), "request" | "status" | "withdraw" | "release") => match u.rsplit_once('@') {
                 Some((n, h)) if !n.is_empty() && h == self.my_host => {}
-                _ => return Err(ShelfError::bad_request(format!("acting user must be name@{}", self.my_host)).with_peer(&authority)),
+                _ => return Err(VaultError::bad_request(format!("acting user must be name@{}", self.my_host)).with_peer(&authority)),
             },
             (None, "answer" | "revoked") => {}
-            _ => return Err(ShelfError::bad_request("this access message needs (request, status, withdraw, release) or must not carry (answer, revoked) an acting user").with_peer(&authority)),
+            _ => return Err(VaultError::bad_request("this access message needs (request, status, withdraw, release) or must not carry (answer, revoked) an acting user").with_peer(&authority)),
         }
-        let raw = serde_json::to_vec(body).map_err(|_| ShelfError::bad_request("request body is not serializable"))?;
+        let raw = serde_json::to_vec(body).map_err(|_| VaultError::bad_request("request body is not serializable"))?;
         let path = format!("/v1/peer/access/{kind}");
         let nonce = util::b64url(&util::random_bytes::<16>());
-        let h = sig::sign_shelf_request(self.identity.signing_key(), &self.my_host, "POST", &authority, &path, None, &raw, acting_user, util::now_secs(), &nonce)?;
+        let h = sig::sign_vault_request(self.identity.signing_key(), &self.my_host, "POST", &authority, &path, None, &raw, acting_user, util::now_secs(), &nonce)?;
         let mut headers = vec![
             ("content-type".to_string(), "application/json".to_string()),
             ("content-digest".to_string(), h.content_digest),
@@ -521,7 +521,7 @@ impl PeerClient {
         if (200..300).contains(&status) {
             let outcome_after_send = if may_change { "unknown" } else { "not_applied" };
             return serde_json::from_slice(&bytes).map_err(|_| {
-                ShelfError::internal("peer answered with something that is not JSON").with_peer(peer).with_outcome(outcome_after_send)
+                VaultError::internal("peer answered with something that is not JSON").with_peer(peer).with_outcome(outcome_after_send)
             });
         }
         Err(remote_error(peer, status, &bytes))
@@ -540,14 +540,14 @@ impl PeerClient {
     }
 }
 
-// ---- `/.well-known/shelf` fetch (introduction, ACCESS-REQUESTS.md 6.2 step 4) -----------------------
+// ---- `/.well-known/vault` fetch (introduction, ACCESS-REQUESTS.md 6.2 step 4) -----------------------
 
 /// Time one discovery fetch gets (connect, send, answer).
 pub const WELL_KNOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest discovery document accepted; a bigger answer is dropped while it streams in.
 pub const WELL_KNOWN_MAX: usize = 8 * 1024;
 
-/// What `GET /.well-known/shelf` says about a server: the name it claims and its public key
+/// What `GET /.well-known/vault` says about a server: the name it claims and its public key
 /// (base64url raw Ed25519).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WellKnown {
@@ -555,11 +555,11 @@ pub struct WellKnown {
     pub public: String,
 }
 
-/// Fetch and parse `https://<host>/.well-known/shelf`, SSRF-safe: the name goes through
+/// Fetch and parse `https://<host>/.well-known/vault`, SSRF-safe: the name goes through
 /// `check_peer_target`, the connection only to an address `ip_allowed` accepts (resolved once,
 /// by the `PolicyResolver`), HTTPS only (plain http for a loopback host when `allow_loopback`),
 /// no redirect is followed (a 3xx is a refusal), 5 s, 8 KiB. A non-200 answer, a document that
-/// is not the Shelf discovery shape, or a transport failure is an error.
+/// is not the Vault discovery shape, or a transport failure is an error.
 pub async fn fetch_well_known(host: &str, allow_loopback: bool) -> Result<WellKnown> {
     check_peer_target(host, allow_loopback)?;
     let http = Http::for_peers(WELL_KNOWN_TIMEOUT, allow_loopback);
@@ -571,27 +571,27 @@ pub async fn fetch_well_known_with(http: &Http, host: &str, allow_loopback: bool
     check_peer_target(host, allow_loopback)?;
     let name = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
     let scheme = if allow_loopback && config::is_loopback_host(name) { "http" } else { "https" };
-    let url = format!("{scheme}://{host}/.well-known/shelf");
+    let url = format!("{scheme}://{host}/.well-known/vault");
     let headers = vec![("accept".to_string(), "application/json".to_string())];
     let (status, bytes) = http.request_limit("GET", &url, &headers, Vec::new(), host, false, WELL_KNOWN_MAX, WELL_KNOWN_TIMEOUT).await?;
-    let bad = |why: &str| ShelfError::forbidden(format!("the discovery document of {host} is not usable: {why}")).with_peer(host).with_details(json!({ "reason": "well_known_unusable" }));
+    let bad = |why: &str| VaultError::forbidden(format!("the discovery document of {host} is not usable: {why}")).with_peer(host).with_details(json!({ "reason": "well_known_unusable" }));
     if status != 200 {
         return Err(bad("it did not answer 200"));
     }
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| bad("not JSON"))?;
-    if v.get("protocol").and_then(Value::as_str) != Some("shelf/1") {
-        return Err(bad("not shelf/1"));
+    if v.get("protocol").and_then(Value::as_str) != Some("vault/1") {
+        return Err(bad("not vault/1"));
     }
     let server = v.get("server").and_then(Value::as_str).ok_or_else(|| bad("no server name"))?.to_string();
     let public = v.get("key").and_then(|k| k.get("public")).and_then(Value::as_str).ok_or_else(|| bad("no public key"))?.to_string();
     Ok(WellKnown { server, public })
 }
 
-fn timeout_error(peer: &str, may_change: bool) -> ShelfError {
+fn timeout_error(peer: &str, may_change: bool) -> VaultError {
     unreachable_error(peer, "timeout", if may_change { "unknown" } else { "not_applied" })
 }
 
-fn unreachable_error(peer: &str, cause: &str, outcome: &'static str) -> ShelfError {
+fn unreachable_error(peer: &str, cause: &str, outcome: &'static str) -> VaultError {
     debug_assert!(CAUSES.contains(&cause));
     let what = match cause {
         "timeout" => "did not answer in time",
@@ -599,7 +599,7 @@ fn unreachable_error(peer: &str, cause: &str, outcome: &'static str) -> ShelfErr
         "tls" => "failed the TLS check",
         _ => "refused or dropped the connection",
     };
-    ShelfError::peer_unreachable(peer, cause, format!("peer {peer} {what}")).with_outcome(outcome)
+    VaultError::peer_unreachable(peer, cause, format!("peer {peer} {what}")).with_outcome(outcome)
 }
 
 /// Map a transport error to `timeout | dns | tls | refused`. A connection that breaks after
@@ -649,7 +649,7 @@ fn static_outcome(s: &str) -> Option<&'static str> {
 
 /// Rebuild the owner's typed error from its answer, with `peer` set. Both wire shapes are read
 /// (flat `{"error":code,"message":..}` and nested `{"error":{code,message,retryable,outcome,details}}`).
-pub fn remote_error(peer: &str, status: u16, body: &[u8]) -> ShelfError {
+pub fn remote_error(peer: &str, status: u16, body: &[u8]) -> VaultError {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let s = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).map(str::to_string);
     let (code, message, details, outcome, retryable) = match v.get("error") {
@@ -680,7 +680,7 @@ pub fn remote_error(peer: &str, status: u16, body: &[u8]) -> ShelfError {
         _ => Kind::Internal,
     };
     let message = if message.is_empty() { format!("peer answered HTTP {status}") } else { message };
-    let mut e = ShelfError::new(kind, message).with_peer(peer);
+    let mut e = VaultError::new(kind, message).with_peer(peer);
     if let Some(d) = details {
         e = e.with_details(d);
     }

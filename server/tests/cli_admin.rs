@@ -1,4 +1,4 @@
-//! Provisioning CLI end to end: the real binary edits shelf.toml, a running server enforces it.
+//! Provisioning CLI end to end: the real binary edits vault.toml, a running server enforces it.
 
 use std::{
     fs,
@@ -11,12 +11,12 @@ use std::{
 };
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_shelf")
+    env!("CARGO_BIN_EXE_vault")
 }
 
 fn data_dir(name: &str) -> PathBuf {
     let base = std::env::temp_dir();
-    let d = base.join("shelf-tests").join(name);
+    let d = base.join("vault-tests").join(name);
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -120,10 +120,10 @@ fn nick_gets_a_scoped_token_and_revocation_bites() {
         None,
     );
     let token = token_from(&out);
-    assert!(token.starts_with("shelf_at_"), "{out}");
+    assert!(token.starts_with("vault_at_"), "{out}");
 
     // Stored hashes never printed; the token itself is not stored.
-    let toml = fs::read_to_string(dir.join("shelf.toml")).unwrap();
+    let toml = fs::read_to_string(dir.join("vault.toml")).unwrap();
     assert!(!toml.contains(&token));
     let lt = ok(&dir, &["list-tokens"], None);
     assert!(lt.contains("nick-agent") && lt.contains("expires_unix"), "{lt}");
@@ -162,25 +162,25 @@ fn admin_rule_and_set_password_and_expiry() {
     let (s, _, e) = cli(&dir, &["add-user", "nick"], Some("another password\n"));
     assert!(!s && e.contains("--as"), "{e}");
     ok(&dir, &["add-user", "nick", "--as", "sam"], Some("another password\n"));
-    let before = fs::read_to_string(dir.join("shelf.toml")).unwrap();
+    let before = fs::read_to_string(dir.join("vault.toml")).unwrap();
     ok(&dir, &["set-password", "nick", "--as", "sam"], Some("a third password\n"));
-    let after = fs::read_to_string(dir.join("shelf.toml")).unwrap();
+    let after = fs::read_to_string(dir.join("vault.toml")).unwrap();
     assert_ne!(before, after);
     assert!(after.contains("$argon2id$"));
-    assert!(fs::metadata(dir.join("shelf.toml")).unwrap().len() > 0);
-    assert!(!dir.join("shelf.toml.tmp").exists());
+    assert!(fs::metadata(dir.join("vault.toml")).unwrap().len() > 0);
+    assert!(!dir.join("vault.toml.tmp").exists());
 
     ok(&dir, &["grant", "add", "--user", "nick", "--folder", "a", "--access", "read", "--as", "sam"], None);
     let out = ok(&dir, &["new-token", "--user", "nick", "--root", "a", "--access", "read", "--label", "t1", "--expires-days", "1", "--as", "sam"], None);
     let token = token_from(&out);
     // Force the stored expiry into the past: the token must stop working.
-    let toml = fs::read_to_string(dir.join("shelf.toml")).unwrap();
+    let toml = fs::read_to_string(dir.join("vault.toml")).unwrap();
     let toml: String = toml
         .lines()
         .map(|l| if l.starts_with("expires_at") { "expires_at = 1".to_string() } else { l.to_string() })
         .collect::<Vec<_>>()
         .join("\n");
-    fs::write(dir.join("shelf.toml"), toml).unwrap();
+    fs::write(dir.join("vault.toml"), toml).unwrap();
     let srv = start(&dir);
     let (st, _) = post(srv.port, "/api/read", &token, r#"{"path":"a/x.md"}"#);
     assert_eq!(st, 401);
@@ -192,8 +192,8 @@ fn user_invite_list_disable_enable_delete_cli() {
     ok(&d, &["add-user", "sam", "--role", "owner"], Some("correct horse\n"));
     ok(&d, &["add-user", "nick", "--as", "sam"], Some("correct horse\n"));
     // invite for an account that has a password is a reset invite; link printed once, only hash kept
-    let out = ok(&d, &["user", "invite", "nick", "--as", "sam", "--host", "shelf.example"], None);
-    assert!(out.contains("reset-password") && out.contains("https://shelf.example/invite/inv_"), "{out}");
+    let out = ok(&d, &["user", "invite", "nick", "--as", "sam", "--host", "vault.example"], None);
+    assert!(out.contains("reset-password") && out.contains("https://vault.example/invite/inv_"), "{out}");
     let token = out.split("/invite/").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
     let secret = token.split_once('.').unwrap().1.to_string();
     let invites = fs::read_to_string(d.join("invites.toml")).unwrap();

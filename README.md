@@ -1,9 +1,9 @@
-# Shelf
+# Vault
 
-Shelf is a self-hostable, multi-user markdown notes server. Notes are plain files on disk. Each
+Vault is a self-hostable, multi-user markdown notes server. Notes are plain files on disk. Each
 user sees only the folders granted to them, agents reach the notes through an MCP and HTTP API with
 scoped tokens, and humans use a built-in viewer with login and share links. Federation between
-servers (granting a folder to a user on another Shelf server) is built but young; see the federation notes in [PROTOCOL.md](PROTOCOL.md).
+servers (granting a folder to a user on another Vault server) is built but young; see the federation notes in [PROTOCOL.md](PROTOCOL.md).
 
 **Status: ALPHA. Not security-audited.** The single-server features and the first federation phases are implemented
 (federation is described in [PROTOCOL.md](PROTOCOL.md)). Do not expose it to the internet without reading
@@ -14,7 +14,7 @@ servers (granting a folder to a user on another Shelf server) is built but young
 - Notes are `.md` files in a folder tree; no database. Wikilinks (`[[note]]`), frontmatter and backlinks.
 - Multiple users with argon2id password hashes, roles (`admin`, `user`) and per-folder grants
   (`read` or `readwrite`).
-- Agent tokens (`shelf_at_...`, only the SHA-256 is stored). A token never exceeds its user's grants.
+- Agent tokens (`vault_at_...`, only the SHA-256 is stored). A token never exceeds its user's grants.
 - MCP endpoint (`POST /mcp`, streamable HTTP with JSON responses) and an HTTP API (`POST /api/<tool>`)
   with the tools `list`, `read`, `find`, `search`, `write`, `edit`, `delete`, `move`, `backlinks`, `whoami`,
   `share_create`, `share_revoke`, `share_list`. Writes use checksums for optimistic concurrency.
@@ -36,16 +36,16 @@ cd server
 cargo build --release
 cargo test
 
-export SHELF_DATA=./data            # or pass --data DIR to each command
-./target/release/shelf init            # creates the data folder, shelf.toml and the server key; never overwrites
-./target/release/shelf add-user alice --admin     # prompts for a password
-./target/release/shelf grant alice projects/ readwrite
-./target/release/shelf add-token alice my-agent --grant projects/:readwrite   # prints the token once
-./target/release/shelf serve --bind 127.0.0.1:8787
+export VAULT_DATA=./data            # or pass --data DIR to each command
+./target/release/vault init            # creates the data folder, vault.toml and the server key; never overwrites
+./target/release/vault add-user alice --admin     # prompts for a password
+./target/release/vault grant alice projects/ readwrite
+./target/release/vault add-token alice my-agent --grant projects/:readwrite   # prints the token once
+./target/release/vault serve --bind 127.0.0.1:8787
 ```
 
-Then open `http://127.0.0.1:8787/login`. `shelf new-token` and `shelf hash-token` generate or hash a
-token without touching the config. Run `shelf` with no arguments for the full usage.
+Then open `http://127.0.0.1:8787/login`. `vault new-token` and `vault hash-token` generate or hash a
+token without touching the config. Run `vault` with no arguments for the full usage.
 
 Call the API with a token:
 
@@ -60,10 +60,10 @@ itself at `/llms.txt`.
 ## Security notes
 
 - Alpha software, no external audit. Review the code before trusting it with private notes.
-- Run behind a TLS reverse proxy; list the proxy's address in `shelf.toml`, for example `trust_proxy = ["192.0.2.5/32"]`. A plain
-  `trust_proxy = true` is refused. Set it only when the proxy is the sole way to reach Shelf.
-- The listen address comes from `--bind`, then `SHELF_BIND`, then `bind` in `shelf.toml`, else `127.0.0.1:8787`.
-- Keep the data folder, `shelf.toml`, `shares.toml`, `audit.log` and any backups private. See
+- Run behind a TLS reverse proxy; list the proxy's address in `vault.toml`, for example `trust_proxy = ["192.0.2.5/32"]`. A plain
+  `trust_proxy = true` is refused. Set it only when the proxy is the sole way to reach Vault.
+- The listen address comes from `--bind`, then `VAULT_BIND`, then `bind` in `vault.toml`, else `127.0.0.1:8787`.
+- Keep the data folder, `vault.toml`, `shares.toml`, `audit.log` and any backups private. See
   [docs/BACKUP.md](docs/BACKUP.md) and [docs/DEPLOY.md](docs/DEPLOY.md).
 - Share links are bearer secrets in the URL; treat proxy logs accordingly.
 - Known gaps and design decisions are listed in [server/ASSUMPTIONS.md](server/ASSUMPTIONS.md).

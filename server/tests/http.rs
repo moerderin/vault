@@ -30,7 +30,7 @@ async fn call(app: &Router, token: Option<&str>, op: &str, body: &str) -> (Statu
 #[tokio::test]
 async fn missing_or_wrong_token_is_unauthorized() {
     let dir = setup("http_auth");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
 
     let (s, v) = call(&app, None, "whoami", "{}").await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
@@ -44,7 +44,7 @@ async fn missing_or_wrong_token_is_unauthorized() {
 #[tokio::test]
 async fn whoami_reports_user_and_grants() {
     let dir = setup("http_whoami");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (s, v) = call(&app, Some(ALICE), "whoami", "").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["user"], "alice");
@@ -55,7 +55,7 @@ async fn whoami_reports_user_and_grants() {
 #[tokio::test]
 async fn forbidden_write_is_403_typed_and_not_applied() {
     let dir = setup("http_forbidden");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let body = json!({"path": "shared/x.md", "content": "hi"}).to_string();
     let (s, v) = call(&app, Some(BOB), "write", &body).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
@@ -67,7 +67,7 @@ async fn forbidden_write_is_403_typed_and_not_applied() {
 #[tokio::test]
 async fn identifier_alias_and_append_create_work_over_http() {
     let dir = setup("http_identifier");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let body = json!({"identifier": "projects/h.md", "content": "a\n", "append": true}).to_string();
     let (s, v) = call(&app, Some(ALICE), "write", &body).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -83,7 +83,7 @@ async fn identifier_alias_and_append_create_work_over_http() {
 #[tokio::test]
 async fn conflict_is_409_and_bad_input_is_400() {
     let dir = setup("http_codes");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
 
     let body = json!({"path": "projects/c.md", "content": "v1"}).to_string();
     assert_eq!(call(&app, Some(ALICE), "write", &body).await.0, StatusCode::OK);

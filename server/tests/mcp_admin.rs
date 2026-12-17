@@ -10,7 +10,7 @@ use axum::{
 };
 use common::test_root;
 use serde_json::{json, Value};
-use shelf::config::hash_token;
+use vault::config::hash_token;
 use tower::ServiceExt;
 
 const ADMIN: &str = "sam-admin-token-full-scope";
@@ -22,7 +22,7 @@ fn fixture(name: &str, second_admin: bool) -> (std::path::PathBuf, Router) {
     let dir = test_root().join(format!("a4-{name}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes/projects")).unwrap();
-    let h = shelf::auth::hash_password(PW).unwrap();
+    let h = vault::auth::hash_password(PW).unwrap();
     let root = r#"[{ folder = "", access = "readwrite" }]"#;
     let eve = if second_admin {
         format!(
@@ -71,8 +71,8 @@ grants = {root}
         a = hash_token(ADMIN),
         l = hash_token(ALICE_ROOT),
     );
-    fs::write(dir.join("shelf.toml"), cfg).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    fs::write(dir.join("vault.toml"), cfg).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     (dir, app)
 }
 
@@ -115,14 +115,14 @@ fn code(v: &Value) -> &str {
 }
 
 fn config_text(dir: &std::path::Path) -> String {
-    fs::read_to_string(dir.join("shelf.toml")).unwrap()
+    fs::read_to_string(dir.join("vault.toml")).unwrap()
 }
 
 #[tokio::test]
 async fn only_admin_capable_tokens_see_admin_tools() {
     let (_d, app) = fixture("list", true);
     let admin = names(&app, ADMIN).await;
-    for t in shelf::mcp::ADMIN_TOOLS {
+    for t in vault::mcp::ADMIN_TOOLS {
         assert!(admin.iter().any(|n| n == t), "admin token misses {t}");
     }
     assert!(admin.iter().any(|n| n == "read"));
@@ -213,10 +213,10 @@ async fn invite_link_and_token_are_shown_once() {
     assert!(!detail.contains(&secret));
 
     // Token: shown once.
-    let t = ok(&app, "admin_new_token", json!({"name":"alice","label":"alice-agent","expires_in_days":30,"idempotency_key":"token-key-0001"})).await;
+    let t = ok(&app, "admin_new_token", json!({"name":"alice","label":"alice-agent","grants":[{"folder":"shared","access":"read"}],"expires_in_days":30,"idempotency_key":"token-key-0001"})).await;
     let tok = t["token"].as_str().unwrap().to_string();
     assert!(tok.len() >= 20);
-    let replay = ok(&app, "admin_new_token", json!({"name":"alice","label":"alice-agent","expires_in_days":30,"idempotency_key":"token-key-0001"})).await;
+    let replay = ok(&app, "admin_new_token", json!({"name":"alice","label":"alice-agent","grants":[{"folder":"shared","access":"read"}],"expires_in_days":30,"idempotency_key":"token-key-0001"})).await;
     assert!(replay["token"].is_null());
     assert_eq!(replay["secret_already_shown"], true);
     let list = ok(&app, "admin_list_tokens", json!({})).await.to_string();
@@ -295,25 +295,38 @@ async fn users_grants_and_audit_through_mcp() {
 
 #[test]
 fn every_admin_tool_is_defined_documented_and_marks_secrets() {
-    let defs = shelf::mcp::tool_defs();
+    let defs = vault::mcp::tool_defs();
     let all: Vec<&str> = defs.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for t in shelf::mcp::ADMIN_TOOLS {
+    for t in vault::mcp::ADMIN_TOOLS {
         assert!(all.contains(&t), "{t} not in tool_defs");
     }
-    let user: Value = shelf::mcp::user_tool_defs();
+    let user: Value = vault::mcp::user_tool_defs();
     assert!(!user.to_string().contains("admin_"));
-    let skill = shelf::docs::render("x");
-    for t in shelf::mcp::ADMIN_TOOLS {
+    let skill = vault::docs::render("x");
+    for t in vault::mcp::ADMIN_TOOLS {
         assert!(skill.contains(&format!("`{t}`")), "docs lack {t}");
     }
     for t in defs.as_array().unwrap() {
         let n = t["name"].as_str().unwrap();
         let d = t["description"].as_str().unwrap();
-        if shelf::mcp::ADMIN_TOOLS.contains(&n) {
+        if vault::mcp::ADMIN_TOOLS.contains(&n) {
             assert!(d.starts_with("ADMIN ONLY"), "{n}");
         }
         if matches!(n, "admin_new_invite" | "admin_new_token" | "admin_create_users") {
             assert!(d.contains("SECRET") && d.contains("once"), "{n} must mark its secret");
         }
     }
+}
+
+#[tokio::test]
+async fn admin_create_users_refuses_case_variants_of_existing_names() {
+    let (dir, app) = fixture("case", false);
+    let before = config_text(&dir);
+    for users in [json!([{"name":"Alice"}]), json!([{"name":"SAM"}]), json!([{"name":"okuser"},{"name":"Okuser"}])] {
+        let (err, v) = tool(&app, ADMIN, "admin_create_users", json!({"users": users, "dry_run": false})).await;
+        assert!(err, "{v}");
+    }
+    assert_eq!(config_text(&dir), before);
+    ok(&app, "admin_create_users", json!({"users":[{"name":"okuser"}], "dry_run": false})).await;
+    assert!(config_text(&dir).contains("okuser"));
 }

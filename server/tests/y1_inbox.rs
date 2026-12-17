@@ -6,19 +6,19 @@ use std::{
     process::{Command, Stdio},
 };
 
-use shelf::{config::Config, error::Kind, store::Store};
+use vault::{config::Config, error::Kind, store::Store};
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_shelf")
+    env!("CARGO_BIN_EXE_vault")
 }
 
 fn data(label: &str, sam_grants: &str) -> PathBuf {
     let base = std::env::temp_dir();
-    let d = base.join("shelf-tests").join(format!("y1-inbox-{label}"));
+    let d = base.join("vault-tests").join(format!("y1-inbox-{label}"));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     fs::write(
-        d.join("shelf.toml"),
+        d.join("vault.toml"),
         format!("[[users]]\nname = \"sam\"\nrole = \"admin\"\n{sam_grants}\n[[users]]\nname = \"nick\"\n"),
     )
     .unwrap();
@@ -34,10 +34,10 @@ fn token_of(out: &str) -> String {
     out.split(": ").nth(1).unwrap().lines().next().unwrap().trim().to_string()
 }
 
-/// Run the printed `add-token` line for `user` (everything after `shelf `, minus `--data`).
+/// Run the printed `add-token` line for `user` (everything after `vault `, minus `--data`).
 fn run_printed(dir: &Path, out: &str, user: &str) -> String {
-    let line = out.lines().find(|l| l.trim_start().starts_with(&format!("shelf add-token {user} "))).expect("add-token line");
-    let args: Vec<&str> = line.trim().trim_start_matches("shelf ").split_whitespace().collect();
+    let line = out.lines().find(|l| l.trim_start().starts_with(&format!("vault add-token {user} "))).expect("add-token line");
+    let args: Vec<&str> = line.trim().trim_start_matches("vault ").split_whitespace().collect();
     let cut = args.iter().position(|a| *a == "--data").unwrap();
     let (ok, o, e) = cli(dir, &args[..cut]);
     assert!(ok, "printed command failed: {line}\n{e}");
@@ -53,19 +53,19 @@ fn printed_token_commands_carry_as_admin_and_work_as_printed() {
     let (ok, out, e) = cli(&d, &["inbox", "setup", "--a", "sam", "--b", "nick", "--as", "sam"]);
     assert!(ok, "{e}");
     for n in ["sam", "nick"] {
-        let l = out.lines().find(|l| l.contains(&format!("shelf add-token {n} "))).unwrap();
+        let l = out.lines().find(|l| l.contains(&format!("vault add-token {n} "))).unwrap();
         assert!(l.contains("--as sam"), "{l}");
     }
     let sam = run_printed(&d, &out, "sam");
     let nick = run_printed(&d, &out, "nick");
-    let cfg = Config::load(&d.join("shelf.toml")).unwrap();
+    let cfg = Config::load(&d.join("vault.toml")).unwrap();
     assert!(cfg.authenticate(&sam).is_some() && cfg.authenticate(&nick).is_some());
 }
 
 #[test]
 fn no_admin_means_no_as_flag() {
     let d = data("noadmin", "");
-    fs::write(d.join("shelf.toml"), "[[users]]\nname = \"sam\"\n\n[[users]]\nname = \"nick\"\n").unwrap();
+    fs::write(d.join("vault.toml"), "[[users]]\nname = \"sam\"\n\n[[users]]\nname = \"nick\"\n").unwrap();
     let (ok, out, e) = cli(&d, &["inbox", "setup", "--a", "sam", "--b", "nick"]);
     assert!(ok, "{e}");
     assert!(!out.contains("--as"), "{out}");
@@ -78,7 +78,7 @@ fn archive_is_owner_only_and_usable_for_filing() {
     assert!(ok, "{e}");
     assert!(d.join("notes/sam/mail-archive").is_dir() && d.join("notes/nick/mail-archive").is_dir());
     assert!(!out.contains("WARNING"), "{out}");
-    let cfg = Config::load(&d.join("shelf.toml")).unwrap();
+    let cfg = Config::load(&d.join("vault.toml")).unwrap();
     let folders = |n: &str| {
         let mut f: Vec<String> = cfg.user(n).unwrap().grants.iter().map(|g| g.folder.clone()).collect();
         f.sort();
@@ -88,7 +88,7 @@ fn archive_is_owner_only_and_usable_for_filing() {
     assert_eq!(folders("nick"), ["inbox/to-nick", "inbox/to-sam", "nick/mail-archive"]);
     let sam = run_printed(&d, &out, "sam");
     let nick = run_printed(&d, &out, "nick");
-    let cfg = Config::load(&d.join("shelf.toml")).unwrap();
+    let cfg = Config::load(&d.join("vault.toml")).unwrap();
     let (st, ts, tn) = (Store::open(&d).unwrap(), cfg.authenticate(&sam).unwrap(), cfg.authenticate(&nick).unwrap());
     // nick sends, sam files it into his own archive; nick cannot see or reach the archive.
     st.write(&tn, "inbox/to-sam/m.md", "---\ntype: status\n---\nhi\n", false, None).unwrap();
@@ -110,7 +110,8 @@ fn a_broader_existing_grant_is_named_in_a_warning() {
     let d = data("warn", "grants = [{ folder = \"\", access = \"readwrite\" }]\n");
     let (ok, out, e) = cli(&d, &["inbox", "setup", "--a", "sam", "--b", "nick", "--as", "sam"]);
     assert!(ok, "{e}");
-    assert!(out.contains("WARNING: user 'sam' can also read nick/mail-archive"), "{out}");
+    // Private homes: sam's root grant no longer reaches nick's archive, so no warning is due.
+    assert!(!out.contains("WARNING"), "{out}");
     assert!(!out.contains("WARNING: user 'nick'"), "{out}");
 }
 

@@ -2,7 +2,7 @@
 //! per-user mounts of introduced peers.
 //!
 //! S1 and S2 are real routers on 127.0.0.1:0 (loopback http, `allow_http_loopback`). S2's answers
-//! are made with the S2 functions of `shelf::access`; pushes are signed by hand. Temp dirs only,
+//! are made with the S2 functions of `vault::access`; pushes are signed by hand. Temp dirs only,
 //! no outward network. Time is a fake clock: every outbound function takes `now`.
 
 use std::{
@@ -14,7 +14,7 @@ use std::{
 
 use axum::{body::Body, http::Request, Router};
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     access::{
         answer_deny, answer_grant,
         model::{RequestStatus, Wish},
@@ -45,7 +45,7 @@ struct Srv {
 }
 
 fn tmp(label: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-access-out-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-access-out-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -56,8 +56,8 @@ async fn spawn(label: &str, cfg: impl FnOnce(&str) -> String) -> Srv {
     let dir = tmp(label);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
-    fs::write(dir.join("shelf.toml"), cfg(&host)).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    fs::write(dir.join("vault.toml"), cfg(&host)).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let serve = app.clone();
     tokio::spawn(async move {
         axum::serve(listener, serve.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
@@ -143,10 +143,10 @@ fn ctx(s: &Srv) -> OutCtx {
 }
 
 fn cfg_of(s: &Srv) -> Config {
-    Config::load(&s.dir.join("shelf.toml")).unwrap()
+    Config::load(&s.dir.join("vault.toml")).unwrap()
 }
 
-fn books(s: &Srv) -> shelf::access::model::Outgoing {
+fn books(s: &Srv) -> vault::access::model::Outgoing {
     AccessStore::open(&s.dir).unwrap().load_outgoing().unwrap()
 }
 
@@ -179,7 +179,7 @@ struct Signed {
 fn sign(s1: &Srv, kind: &str, keyid_host: &str, signer: &Identity, nonce: &str, body: &Value) -> Signed {
     let path = format!("/v1/peer/access/{kind}");
     let raw = body.to_string().into_bytes();
-    let h = sig::sign_shelf_request(signer.signing_key(), keyid_host, "POST", &s1.host, &path, None, &raw, None, util::now_secs(), nonce).unwrap();
+    let h = sig::sign_vault_request(signer.signing_key(), keyid_host, "POST", &s1.host, &path, None, &raw, None, util::now_secs(), nonce).unwrap();
     Signed {
         path,
         headers: vec![
@@ -296,7 +296,7 @@ async fn readwrite_is_refused_across_an_introduced_or_unknown_server_before_any_
 #[tokio::test(flavor = "multi_thread")]
 async fn ssrf_targets_are_refused_before_any_connection() {
     let dir = tmp("ssrf");
-    fs::write(dir.join("shelf.toml"), s1_cfg("me.example", "")).unwrap();
+    fs::write(dir.join("vault.toml"), s1_cfg("me.example", "")).unwrap();
     let c = OutCtx::load(&dir).unwrap();
     for target in ["zed@10.0.0.5", "zed@169.254.169.254", "zed@192.0.2.10:8080", "zed@localhost", "zed@127.0.0.1:9", "zed@[::1]:80", "zed@me.example", "bad user@x.example", "zed"] {
         let e = outbound::send_request(&c, args("amy", target), t0()).await.unwrap_err();
@@ -306,13 +306,13 @@ async fn ssrf_targets_are_refused_before_any_connection() {
     assert!(Registry::load(&dir).unwrap().peers.is_empty());
     // Loopback is allowed only with the test flag: with it a closed port is a connection error,
     // never an internal address reached; a private address is still refused.
-    let cfg = fs::read_to_string(dir.join("shelf.toml")).unwrap().replace("allow_http_loopback = true", "allow_http_loopback = false");
-    fs::write(dir.join("shelf.toml"), cfg).unwrap();
+    let cfg = fs::read_to_string(dir.join("vault.toml")).unwrap().replace("allow_http_loopback = true", "allow_http_loopback = false");
+    fs::write(dir.join("vault.toml"), cfg).unwrap();
     let c = OutCtx::load(&dir).unwrap();
     assert!(outbound::send_request(&c, args("amy", "zed@127.0.0.1:9"), t0()).await.is_err());
 }
 
-fn books_of(dir: &Path) -> shelf::access::model::Outgoing {
+fn books_of(dir: &Path) -> vault::access::model::Outgoing {
     AccessStore::open(dir).unwrap().load_outgoing().unwrap()
 }
 
@@ -584,7 +584,7 @@ async fn withdraw_ends_a_pending_request_on_both_servers_and_release_ends_a_gran
     let r = outbound::release(&c, "amy", &b.id, t + 80).await.unwrap();
     assert_eq!(r["status"], "withdrawn");
     assert_eq!(books(&s1).get(&b.id).unwrap().status, RequestStatus::Withdrawn);
-    let table = shelf::peer::ops::PeerGrants::load(&s2.dir).unwrap();
+    let table = vault::peer::ops::PeerGrants::load(&s2.dir).unwrap();
     assert!(table.grants.iter().filter(|g| g.request_id.as_deref() == Some(b.id.as_str())).all(|g| g.revoked_at.is_some()));
 }
 
@@ -691,7 +691,7 @@ async fn a_revoked_push_makes_the_mount_stop_listing_grants() {
     let (_, v) = api(&s1.app, T_AMY, "list", json!({})).await;
     assert_eq!(v["mounts"][0]["status"], "active");
     // S2 revokes (its own function), then tells S1.
-    shelf::access::revoke_request(&s2.dir, &sent.id, t).unwrap();
+    vault::access::revoke_request(&s2.dir, &sent.id, t).unwrap();
     let k = Identity::load_or_create(&s2.dir).unwrap();
     let rev = json!({ "v": 1, "request_id": sent.id, "grant_id": "x", "folder": "projects/demo/", "reason": "revoked" });
     assert_eq!(send(&s1, &sign(&s1, "revoked", &s2.host, &k, "rv1", &rev)).await.status, 200);

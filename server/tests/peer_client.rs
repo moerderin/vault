@@ -20,8 +20,8 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use shelf::{
-    error::{Kind, ShelfError},
+use vault::{
+    error::{Kind, VaultError},
     peer::{
         client::{classify_error, tls_config_with_roots, PeerCall, PeerClient, BUDGET, PER_PEER_TIMEOUT},
         identity::Identity,
@@ -64,7 +64,7 @@ async fn op(State(st): State<Arc<Stub>>, Path(op): Path<String>, headers: Header
     }
     let verified = match st.verifier.verify(&st.registry, &msg, &body, util::now_secs(), true) {
         Ok(v) => v,
-        Err(e) => return shelf::http::error_response(e),
+        Err(e) => return vault::http::error_response(e),
     };
     match op.as_str() {
         "read" => Json(json!({"ok": true, "acting": verified.acting_user, "echo": serde_json::from_slice::<Value>(&body).unwrap()})).into_response(),
@@ -119,7 +119,7 @@ fn client(allow_http: bool) -> PeerClient {
     PeerClient::new(client_identity(), ME, allow_http).with_timeouts(Duration::from_millis(400), Duration::from_millis(800))
 }
 
-fn cause(e: &ShelfError) -> String {
+fn cause(e: &VaultError) -> String {
     e.details.as_ref().and_then(|d| d.get("cause")).and_then(|c| c.as_str()).unwrap_or("").to_string()
 }
 
@@ -223,7 +223,7 @@ async fn a_write_killed_mid_flight_reports_outcome_unknown() {
     let e = client(true).call(&host, "write", USER, &json!({"path": "a.md", "content": "x".repeat(2000)})).await.unwrap_err();
     assert_eq!(e.kind, Kind::PeerUnreachable);
     assert_eq!(e.outcome(), "unknown", "{e:?}");
-    assert!(shelf::peer::client::CAUSES.contains(&cause(&e).as_str()));
+    assert!(vault::peer::client::CAUSES.contains(&cause(&e).as_str()));
     // Same break on a read: nothing could have changed.
     let e = client(true).call(&host, "read", USER, &json!({"path": "a.md"})).await.unwrap_err();
     assert_eq!(e.kind, Kind::PeerUnreachable);

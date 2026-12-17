@@ -12,7 +12,7 @@ use std::fs;
 
 use common::{e2e::*, *};
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     access::{
         answer::{self, AnswerInput, Channel, Ctx, Decision},
         model::{Applied, RequestStatus},
@@ -71,7 +71,7 @@ fn in_count(w: &World) -> usize {
     AccessStore::open(&w.s2.dir).unwrap().load_incoming().unwrap().requests.len()
 }
 
-fn peer_grants(w: &World) -> Vec<shelf::peer::ops::PeerGrant> {
+fn peer_grants(w: &World) -> Vec<vault::peer::ops::PeerGrant> {
     PeerGrants::load(&w.s2.dir).unwrap().grants
 }
 
@@ -100,7 +100,7 @@ async fn bob_web(w: &World) -> Web<'_> {
 const GRANT_PUB: &str = "decision=grant&folder=projects%2Fpub&level=read&duration=7&message=welcome";
 
 fn cfg_of(s: &Srv) -> Config {
-    Config::load(&s.dir.join("shelf.toml")).unwrap()
+    Config::load(&s.dir.join("vault.toml")).unwrap()
 }
 
 fn viewer_ctx<'a>(w: &'a World, cfg: &'a Config, now: u64) -> Ctx<'a> {
@@ -112,7 +112,7 @@ fn viewer_ctx<'a>(w: &'a World, cfg: &'a Config, now: u64) -> Ctx<'a> {
 #[tokio::test(flavor = "multi_thread")]
 async fn unpaired_request_grant_mount_for_alice_only_then_revoke() {
     let w = World::new("e1", "", S2Cfg::default()).await;
-    let s2_cfg_bytes = fs::read(w.s2.dir.join("shelf.toml")).unwrap();
+    let s2_cfg_bytes = fs::read(w.s2.dir.join("vault.toml")).unwrap();
 
     // (1) alice asks bob@S2 over the introduction path: S2 fetched S1's well-known and pinned it.
     let sent = ask(&w, "alice", &["projects"], REASON).await;
@@ -129,7 +129,7 @@ async fn unpaired_request_grant_mount_for_alice_only_then_revoke() {
     let book = AccessStore::open(&w.s2.dir).unwrap().load_incoming().unwrap();
     assert_eq!(book.requests.len(), 1);
     assert_eq!((book.requests[0].to.as_str(), book.requests[0].from.clone()), ("bob", w.acting("alice")));
-    assert_eq!(fs::read(w.s2.dir.join("shelf.toml")).unwrap(), s2_cfg_bytes, "S2's config untouched");
+    assert_eq!(fs::read(w.s2.dir.join("vault.toml")).unwrap(), s2_cfg_bytes, "S2's config untouched");
     assert!(w.s2.dir.join("notes/access-requests/bob").join(format!("{id}.md")).is_file());
     assert!(!w.s2.dir.join("notes/access-requests/root").exists() && !w.s2.dir.join("notes/access-requests/erin").exists());
     let root = Web::login(&w.s2, "root", "10.90.0.1").await;
@@ -568,7 +568,7 @@ async fn admin_creates_a_user_who_redeems_the_invite_logs_in_and_answers_a_reque
     let ok = send(&w.s2.app, "POST", &format!("/invite/{token}"), &form_headers(vec![("x-forwarded-for", "10.91.0.2".into()), ("host", w.s2.host.clone())]), &body).await;
     assert_eq!(ok.status.as_u16(), 200, "{}", ok.body);
     let session = login(&w.s2.app, "nick", "nicks-own-password", "10.91.0.3").await;
-    assert!(session.starts_with("shelf_session="));
+    assert!(session.starts_with("vault_session="));
     let again = send(&w.s2.app, "POST", &format!("/invite/{token}"), &form_headers(vec![("x-forwarded-for", "10.91.0.4".into()), ("host", w.s2.host.clone())]), &body).await;
     assert_eq!(again.status.as_u16(), 410, "single use");
 
@@ -632,13 +632,13 @@ async fn attack_malformed_ids_never_reach_storage_or_a_500() {
     }
     assert_eq!(in_count(&w), before);
     // Ids in status calls are lookups only: 400 or 404, nothing else.
-    for (i, bad) in ["../../shelf.toml", "ar_%00"].iter().enumerate() {
+    for (i, bad) in ["../../vault.toml", "ar_%00"].iter().enumerate() {
         let r = signed(&w.s2, "status", &h1, &k1, &alice, &format!("s-{i}"), json!({ "v": 1, "request_id": bad }).to_string().into_bytes()).await;
         assert!([400, 404, 429].contains(&r.status), "{bad}: {}", r.status);
     }
     // In the viewer the id is a path segment: traversal and huge ids are plain 404s.
     let bob = bob_web(&w).await;
-    for uri in ["/access/..%2f..%2fshelf.toml".to_string(), "/access/%2e%2e".to_string(), format!("/access/{}", "A".repeat(3000)), "/access/ar_%00".to_string()] {
+    for uri in ["/access/..%2f..%2fvault.toml".to_string(), "/access/%2e%2e".to_string(), format!("/access/{}", "A".repeat(3000)), "/access/ar_%00".to_string()] {
         let r = bob.get(&uri).await;
         assert!([400, 404, 414].contains(&r.status.as_u16()), "{}: {}", &uri[..uri.len().min(40)], r.status);
         assert!(!r.body.contains("password_hash"));

@@ -813,33 +813,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shelf"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "axum",
- "base64",
- "ed25519-dalek",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "pulldown-cmark",
- "rand_core",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2",
- "tokio",
- "tokio-rustls",
- "toml",
- "tower",
- "webpki-roots",
-]
-
-[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1102,6 +1075,33 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "vault"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64",
+ "ed25519-dalek",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "pulldown-cmark",
+ "rand_core",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tower",
+ "webpki-roots",
+]
 
 [[package]]
 name = "version_check"

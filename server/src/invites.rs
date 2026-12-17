@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     auth,
     config::{ct_eq, sha256_hex, Config},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
+    users_admin::{self, CreateCtx, NewUser},
     util::{b64url, random_bytes},
 };
 
@@ -34,6 +35,10 @@ pub enum InviteKind {
     /// Replaces the password of an existing account (ends its sessions).
     #[serde(rename = "reset-password")]
     ResetPassword,
+    /// No account yet: the person who opens the link chooses their own name and password, and the
+    /// account is created when they submit. `Invite.user` is empty.
+    #[serde(rename = "new-user")]
+    NewUser,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,8 +105,8 @@ pub struct InviteStore {
     pub invites: Vec<Invite>,
 }
 
-fn storage_err(path: &Path, e: impl std::fmt::Display) -> ShelfError {
-    ShelfError::internal(format!("invites file {}: {e}", path.display()))
+fn storage_err(path: &Path, e: impl std::fmt::Display) -> VaultError {
+    VaultError::internal(format!("invites file {}: {e}", path.display()))
 }
 
 impl InviteStore {
@@ -123,6 +128,9 @@ impl InviteStore {
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         let path = Self::path(data_dir);
+        if crate::util::fault_hit(data_dir, "invites") {
+            return Err(storage_err(&path, "injected test failure"));
+        }
         let text = toml::to_string_pretty(self).map_err(|e| storage_err(&path, e))?;
         let tmp = data_dir.join(format!(".invites.toml.{}.tmp", b64url(&random_bytes::<6>())));
         let result = (|| -> std::io::Result<()> {
@@ -176,22 +184,22 @@ pub fn create(
     ttl_hours: Option<u64>,
     now: u64,
 ) -> Result<IssuedInvite> {
-    let u = cfg.user(user).ok_or_else(|| ShelfError::not_found(format!("no user '{user}'")))?;
+    let u = cfg.user(user).ok_or_else(|| VaultError::not_found(format!("no user '{user}'")))?;
     if !u.is_active() {
-        return Err(ShelfError::conflict(format!("user '{user}' is disabled; enable it first")));
+        return Err(VaultError::conflict(format!("user '{user}' is disabled; enable it first")));
     }
     match (kind, u.password_hash.is_some()) {
         (InviteKind::SetPassword, true) => {
-            return Err(ShelfError::conflict(format!("user '{user}' already has a password; use a reset-password invite")))
+            return Err(VaultError::conflict(format!("user '{user}' already has a password; use a reset-password invite")))
         }
         (InviteKind::ResetPassword, false) => {
-            return Err(ShelfError::conflict(format!("user '{user}' has no password yet; use a set-password invite")))
+            return Err(VaultError::conflict(format!("user '{user}' has no password yet; use a set-password invite")))
         }
         _ => {}
     }
     let ttl = ttl_hours.unwrap_or(cfg.user_settings.invite_ttl_hours);
     if !TTL_RANGE_HOURS.contains(&ttl) {
-        return Err(ShelfError::bad_request(format!("invite lifetime must be 1 to 336 hours, got {ttl}")));
+        return Err(VaultError::bad_request(format!("invite lifetime must be 1 to 336 hours, got {ttl}")));
     }
     let id = loop {
         let id = format!("inv_{}", b64url(&random_bytes::<8>()));
@@ -220,9 +228,95 @@ pub fn create(
     Ok(IssuedInvite { token: format!("{id}.{secret}"), id, user: user.to_string(), kind, expires_at })
 }
 
+/// Create a name-less invite: the invitee will pick the user name. Defaults of the account that
+/// redeeming makes: member role, home folder, server default quota. It does not revoke other
+/// open invites (there is no user to scope them to). `ttl_hours` as in `create`.
+pub fn create_new_user(store: &mut InviteStore, cfg: &Config, actor: Option<&str>, ttl_hours: Option<u64>, now: u64) -> Result<IssuedInvite> {
+    let ttl = ttl_hours.unwrap_or(cfg.user_settings.invite_ttl_hours);
+    if !TTL_RANGE_HOURS.contains(&ttl) {
+        return Err(VaultError::bad_request(format!("invite lifetime must be 1 to 336 hours, got {ttl}")));
+    }
+    let id = loop {
+        let id = format!("inv_{}", b64url(&random_bytes::<8>()));
+        if !store.invites.iter().any(|i| i.id == id) {
+            break id;
+        }
+    };
+    let secret = b64url(&random_bytes::<32>());
+    let expires_at = now + ttl * 3600;
+    store.invites.push(Invite {
+        id: id.clone(),
+        secret_sha256: sha256_hex(secret.as_bytes()),
+        user: String::new(),
+        kind: InviteKind::NewUser,
+        created_by: actor.unwrap_or("cli").to_string(),
+        created_at: now,
+        expires_at,
+        used_at: None,
+        revoked_at: None,
+    });
+    Ok(IssuedInvite { token: format!("{id}.{secret}"), id, user: String::new(), kind: InviteKind::NewUser, expires_at })
+}
+
+/// The one error a refused name returns, whatever the reason (bad characters, reserved, taken,
+/// a peer alias, a page name): it must not tell which, nor list who exists.
+pub fn name_unavailable() -> VaultError {
+    VaultError::conflict("That name is not available. Choose another.")
+}
+
+/// Redeem a name-less invite: create the member `name` (home folder `<name>/`, read-write,
+/// delegable, server default quota), set its password and mark the invite used, all on the
+/// config and store the caller holds under `Config::lock`. `reserved` are extra taken names (peer
+/// aliases) and `page_names` the admin page names. A bad token is `invalid_invite()`, a short
+/// password a `bad_request`, any refused name `name_unavailable()` with the invite left open.
+/// Returns the new user name.
+#[allow(clippy::too_many_arguments)]
+pub fn redeem_new_user(
+    store: &mut InviteStore,
+    cfg: &mut Config,
+    token: &str,
+    name: &str,
+    password: &str,
+    reserved: &[String],
+    page_names: &[&str],
+    now: u64,
+) -> Result<String> {
+    if (password.chars().count() as u64) < cfg.user_settings.min_password_len {
+        return Err(VaultError::bad_request(format!(
+            "the password must be at least {} characters",
+            cfg.user_settings.min_password_len
+        )));
+    }
+    let hash = auth::hash_password(password)?;
+    let (id, secret) = token.split_once('.').unwrap_or(("", ""));
+    let want = sha256_hex(secret.as_bytes());
+    let mut hit: Option<usize> = None;
+    for (n, i) in store.invites.iter().enumerate() {
+        let same = ct_eq(i.secret_sha256.as_bytes(), want.as_bytes()) & ct_eq(i.id.as_bytes(), id.as_bytes());
+        if same && hit.is_none() {
+            hit = Some(n);
+        }
+    }
+    let n = hit.ok_or_else(invalid_invite)?;
+    let inv = &store.invites[n];
+    if inv.state(now) != InviteState::Open || inv.kind != InviteKind::NewUser {
+        return Err(invalid_invite());
+    }
+    let name = name.trim();
+    if page_names.contains(&name) || users_admin::name_taken(cfg, name) {
+        return Err(name_unavailable());
+    }
+    let ctx = CreateCtx { actor: Some(inv.created_by.clone()), now, reserved_names: reserved.to_vec(), confirm_root: false };
+    let mut user = users_admin::build_user(cfg, &NewUser::new(name), &ctx).map_err(|_| name_unavailable())?;
+    user.password_hash = Some(hash);
+    cfg.users.push(user);
+    store.invites[n].used_at = Some(now);
+    Ok(name.to_string())
+}
+
 /// The one error every failed redeem returns (not_found, one message).
-pub fn invalid_invite() -> ShelfError {
-    ShelfError::not_found("this invite link is invalid, used, expired or revoked")
+pub fn invalid_invite() -> VaultError {
+    VaultError::not_found("this invite link is invalid, used, expired or revoked")
 }
 
 /// Redeem `token` (`<id>.<secret>`): set the account's password and mark the invite used.
@@ -232,7 +326,7 @@ pub fn invalid_invite() -> ShelfError {
 /// always `invalid_invite()`.
 pub fn redeem(store: &mut InviteStore, cfg: &mut Config, token: &str, password: &str, now: u64) -> Result<String> {
     if (password.chars().count() as u64) < cfg.user_settings.min_password_len {
-        return Err(ShelfError::bad_request(format!(
+        return Err(VaultError::bad_request(format!(
             "the password must be at least {} characters",
             cfg.user_settings.min_password_len
         )));
@@ -271,9 +365,9 @@ pub fn revoke(store: &mut InviteStore, id: &str, now: u64) -> Result<()> {
         .invites
         .iter_mut()
         .find(|i| i.id == id)
-        .ok_or_else(|| ShelfError::not_found(format!("no invite '{id}'")))?;
+        .ok_or_else(|| VaultError::not_found(format!("no invite '{id}'")))?;
     if inv.used_at.is_some() {
-        return Err(ShelfError::conflict(format!("invite '{id}' was already used")));
+        return Err(VaultError::conflict(format!("invite '{id}' was already used")));
     }
     if inv.revoked_at.is_none() {
         inv.revoked_at = Some(now);

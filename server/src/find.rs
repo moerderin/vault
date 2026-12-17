@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 
 use crate::{
     config::Token,
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     note, paths,
     store::{access_for, visible_dir, Store},
 };
@@ -53,7 +53,7 @@ impl Kind {
             None | Some("all") => Ok(Kind::All),
             Some("note") => Ok(Kind::Note),
             Some("folder") => Ok(Kind::Folder),
-            Some(other) => Err(ShelfError::bad_request(format!(
+            Some(other) => Err(VaultError::bad_request(format!(
                 "type must be one of: {}; got '{other}'",
                 TYPES.join(", ")
             ))
@@ -77,7 +77,7 @@ pub struct FindQuery {
 
 /// Turn the `fm` argument (object or list of `key=value`) into filters.
 pub fn parse_fm(v: Option<&Value>) -> Result<Vec<(String, Option<String>)>> {
-    let bad = |m: String| ShelfError::bad_request(m);
+    let bad = |m: String| VaultError::bad_request(m);
     let scalar = |v: &Value| -> Result<Option<String>> {
         match v {
             Value::Null => Ok(None),
@@ -255,7 +255,7 @@ fn scan(token: &Token, rel_dir: &str, abs_dir: &Path, out: &mut Vec<Node>, scann
                 out.push(Node { rel: rel.clone(), dir: true, abs: ent.path() });
                 scan(token, &rel, &ent.path(), out, scanned)?;
             }
-        } else if ft.is_file() && name.ends_with(".md") && access_for(&token.grants, &rel).is_some() {
+        } else if ft.is_file() && name.ends_with(".md") && access_for(token, &rel).is_some() {
             out.push(Node { rel, dir: false, abs: ent.path() });
         }
     }
@@ -268,12 +268,12 @@ impl Store {
         let folder = paths::normalize(&q.folder)?;
         for (name, p) in [("glob", &q.glob), ("prefix", &q.prefix)] {
             if p.as_ref().is_some_and(|p| p.chars().count() > MAX_PATTERN) {
-                return Err(ShelfError::bad_request(format!("{name} is limited to {MAX_PATTERN} characters")));
+                return Err(VaultError::bad_request(format!("{name} is limited to {MAX_PATTERN} characters")));
             }
         }
         let limit = match q.limit {
             None => DEFAULT_LIMIT,
-            Some(0) => return Err(ShelfError::bad_request(format!("limit must be 1 to {MAX_LIMIT}"))),
+            Some(0) => return Err(VaultError::bad_request(format!("limit must be 1 to {MAX_LIMIT}"))),
             Some(n) => n.min(MAX_LIMIT),
         };
         let after = match q.cursor.as_deref().filter(|c| !c.is_empty()) {
@@ -283,12 +283,12 @@ impl Store {
                     .decode(c)
                     .ok()
                     .and_then(|b| String::from_utf8(b).ok())
-                    .ok_or_else(|| ShelfError::bad_request("cursor is not one returned by find"))?,
+                    .ok_or_else(|| VaultError::bad_request("cursor is not one returned by find"))?,
             ),
         };
         let base = self.dir_target(token, &folder)?;
         if !base.is_dir() {
-            return Err(ShelfError::not_found(format!("no folder '{folder}'")));
+            return Err(VaultError::not_found(format!("no folder '{folder}'")));
         }
         let mut nodes = Vec::new();
         let mut scan_truncated = false;

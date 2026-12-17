@@ -13,7 +13,7 @@ use std::{
 
 use axum::{body::Body, http::Request, Router};
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::hash_token,
     peer::{
         handshake::{decode_invite, encode_invite},
@@ -40,11 +40,11 @@ fn now() -> u64 {
 }
 
 async fn srv(label: &str) -> Srv {
-    let dir = std::env::temp_dir().join(format!("shelf-pairing-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("vault-pairing-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes")).unwrap();
     fs::write(
-        dir.join("shelf.toml"),
+        dir.join("vault.toml"),
         format!(
             "[peer]\nallow_http_loopback = true\n\n[[users]]\nname = \"root\"\nrole = \"admin\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\n[[users]]\nname = \"sam\"\n\n\
              [[tokens]]\nlabel = \"root\"\nuser = \"root\"\nsha256 = \"{}\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\n[[tokens]]\nlabel = \"sam\"\nuser = \"sam\"\nsha256 = \"{}\"\n",
@@ -53,7 +53,7 @@ async fn srv(label: &str) -> Srv {
         ),
     )
     .unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let serve = app.clone();
@@ -102,7 +102,7 @@ impl Srv {
     async fn peer_post(&self, path: &str, key: &Identity, signer_host: &str, body: &Value) -> (u16, Value) {
         let raw = body.to_string();
         let nonce = format!("t{}", N.fetch_add(1, Ordering::SeqCst));
-        let h = sig::sign_shelf_request(key.signing_key(), signer_host, "POST", &self.host, path, None, raw.as_bytes(), None, now(), &nonce).unwrap();
+        let h = sig::sign_vault_request(key.signing_key(), signer_host, "POST", &self.host, path, None, raw.as_bytes(), None, now(), &nonce).unwrap();
         let req = Request::builder()
             .method("POST")
             .uri(path)
@@ -170,8 +170,8 @@ async fn happy_path_ends_active_on_both_sides() {
     // Pinned keys are the real ones; no private key in either registry file.
     let ida = Identity::load_or_create(&a.dir).unwrap();
     assert_eq!(rb.peer(&a.host).unwrap().public, ida.public_b64());
-    let seed = fs::read_to_string(shelf::peer::identity::key_path(&a.dir)).unwrap();
-    assert!(!fs::read_to_string(shelf::peer::registry::registry_path(&b.dir)).unwrap().contains(seed.trim()));
+    let seed = fs::read_to_string(vault::peer::identity::key_path(&a.dir)).unwrap();
+    assert!(!fs::read_to_string(vault::peer::registry::registry_path(&b.dir)).unwrap().contains(seed.trim()));
     // The list endpoint shows it.
     let (s, v) = a.admin("GET", "/v1/admin/peers", json!({})).await;
     assert_eq!(s, 200);
@@ -237,10 +237,10 @@ async fn expired_invite_is_refused_by_both_sides() {
     // A side: the stored record is expired although the invite string claims otherwise.
     let ida = Identity::load_or_create(&a.dir).unwrap();
     let mut reg = a.registry();
-    let nonce = reg.create_invite_with(now() - 2 * 3600, shelf::peer::registry::InviteExpiry::OneHour);
+    let nonce = reg.create_invite_with(now() - 2 * 3600, vault::peer::registry::InviteExpiry::OneHour);
     // create_invite_with prunes on creation only; the record stays until used or pruned.
     reg.save(&a.dir).unwrap();
-    let forged = shelf::peer::handshake::InviteInfo {
+    let forged = vault::peer::handshake::InviteInfo {
         server: a.host.clone(),
         public: ida.public_b64(),
         fingerprint: ida.fingerprint(),
@@ -251,7 +251,7 @@ async fn expired_invite_is_refused_by_both_sides() {
     assert_eq!(s, 403, "{v}");
     assert!(b.registry().peers.is_empty() && a.registry().peers.is_empty());
     // B side: an invite string whose own `expires` has passed never leaves B.
-    let past = shelf::peer::handshake::InviteInfo { expires: now() - 5, ..forged };
+    let past = vault::peer::handshake::InviteInfo { expires: now() - 5, ..forged };
     let (s, v) = b.admin("POST", "/v1/admin/peers/accept", json!({"invite": encode_invite(&past), "fingerprint": ida.fingerprint_groups()})).await;
     assert_eq!(s, 403, "{v}");
     assert_eq!(reason(&v), "invite_expired");
@@ -284,12 +284,12 @@ async fn handshake_with_a_swapped_public_key_in_the_body_fails_and_keeps_the_inv
     let info = decode_invite(&invite).unwrap();
     let signer = Identity::generate();
     let other = Identity::generate();
-    let body = json!({"protocol": "shelf/1", "server": "127.0.0.1:1", "public": other.public_b64(), "fingerprint": other.fingerprint(), "invite_nonce": info.nonce});
+    let body = json!({"protocol": "vault/1", "server": "127.0.0.1:1", "public": other.public_b64(), "fingerprint": other.fingerprint(), "invite_nonce": info.nonce});
     let (s, v) = a.peer_post("/v1/peer/handshake", &signer, "127.0.0.1:1", &body).await;
     assert_eq!(s, 401, "{v}");
     assert_eq!(code(&v), "key_mismatch");
     // Signed with the body's key but announcing someone else's fingerprint.
-    let body = json!({"protocol": "shelf/1", "server": "127.0.0.1:1", "public": signer.public_b64(), "fingerprint": other.fingerprint(), "invite_nonce": info.nonce});
+    let body = json!({"protocol": "vault/1", "server": "127.0.0.1:1", "public": signer.public_b64(), "fingerprint": other.fingerprint(), "invite_nonce": info.nonce});
     let (s, v) = a.peer_post("/v1/peer/handshake", &signer, "127.0.0.1:1", &body).await;
     assert_eq!(s, 403, "{v}");
     assert_eq!(reason(&v), "fingerprint_mismatch");
@@ -303,13 +303,13 @@ async fn unsigned_or_unknown_peer_calls_are_refused() {
     let a = srv("a").await;
     // No signature at all.
     let k0 = Identity::generate();
-    let body = json!({"protocol": "shelf/1", "server": "127.0.0.1:3", "public": k0.public_b64(), "fingerprint": k0.fingerprint(), "invite_nonce": "x"});
+    let body = json!({"protocol": "vault/1", "server": "127.0.0.1:3", "public": k0.public_b64(), "fingerprint": k0.fingerprint(), "invite_nonce": "x"});
     let (s, v) = a.call("POST", "/v1/peer/handshake", None, body).await;
     assert_eq!(s, 401, "{v}");
     assert_eq!(code(&v), "bad_signature");
     // `established` from a server nobody invited.
     let k = Identity::generate();
-    let (s, v) = a.peer_post("/v1/peer/established", &k, "127.0.0.1:2", &json!({"protocol": "shelf/1", "server": "127.0.0.1:2"})).await;
+    let (s, v) = a.peer_post("/v1/peer/established", &k, "127.0.0.1:2", &json!({"protocol": "vault/1", "server": "127.0.0.1:2"})).await;
     assert_eq!(s, 403, "{v}");
     assert_eq!(reason(&v), "peer_unknown");
     a.assert_nothing_active();
@@ -322,7 +322,7 @@ async fn established_signed_with_another_key_cannot_activate_a_pending_peer() {
     pair_pending(&a, &b).await;
     // An impostor claims to be A's server on B.
     let evil = Identity::generate();
-    let (s, v) = b.peer_post("/v1/peer/established", &evil, &a.host, &json!({"protocol": "shelf/1", "server": a.host})).await;
+    let (s, v) = b.peer_post("/v1/peer/established", &evil, &a.host, &json!({"protocol": "vault/1", "server": a.host})).await;
     assert_eq!(s, 401, "{v}");
     assert_eq!(code(&v), "key_mismatch");
     assert_eq!(b.registry().peer(&a.host).unwrap().status, PeerStatus::Pending);
@@ -375,7 +375,7 @@ async fn unreachable_peer_gives_a_typed_error_and_no_record() {
 #[test]
 fn invite_strings_round_trip_and_reject_garbage() {
     let id = Identity::generate();
-    let info = shelf::peer::handshake::InviteInfo {
+    let info = vault::peer::handshake::InviteInfo {
         server: "host-b.example".into(),
         public: id.public_b64(),
         fingerprint: id.fingerprint(),
@@ -383,7 +383,7 @@ fn invite_strings_round_trip_and_reject_garbage() {
         expires: 123,
     };
     assert_eq!(decode_invite(&encode_invite(&info)).unwrap(), info);
-    for bad in ["", "shelf-invite-v1.", "shelf-invite-v1.!!!", "nonsense", "shelf-invite-v2.e30"] {
+    for bad in ["", "vault-invite-v1.", "vault-invite-v1.!!!", "nonsense", "vault-invite-v2.e30"] {
         assert!(decode_invite(bad).is_err(), "{bad}");
     }
     // A fingerprint that is not the key's hash is refused.

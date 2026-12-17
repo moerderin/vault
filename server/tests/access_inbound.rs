@@ -1,8 +1,8 @@
 //! B2: the S2 side of access requests, `/v1/peer/access/{request,status,withdraw,release}`.
 //!
 //! S2 is a real router on 127.0.0.1:0 (loopback http, `allow_http_loopback`). Senders sign by
-//! hand with `sig::sign_shelf_request`. An introduced sender is a second real server (S1) whose
-//! `/.well-known/shelf` S2 fetches. Temp dirs only, no outward network.
+//! hand with `sig::sign_vault_request`. An introduced sender is a second real server (S1) whose
+//! `/.well-known/vault` S2 fetches. Temp dirs only, no outward network.
 
 use std::{
     fs,
@@ -13,7 +13,7 @@ use std::{
 
 use axum::{body::Body, http::Request, Router};
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     access::store::AccessStore,
     peer::{identity::Identity, registry::Registry, sig},
     util,
@@ -32,7 +32,7 @@ struct Server {
 }
 
 fn tmp(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("shelf-access-in-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("vault-access-in-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes")).unwrap();
     dir
@@ -43,8 +43,8 @@ fn key() -> Identity {
 }
 
 async fn start(dir: PathBuf, cfg: &str) -> Server {
-    fs::write(dir.join("shelf.toml"), cfg).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    fs::write(dir.join("vault.toml"), cfg).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let serve = app.clone();
@@ -103,7 +103,7 @@ impl Server {
     /// Signed POST. `keyid_host` and `signer` are what the sender claims to be.
     async fn post_as(&self, op: &str, keyid_host: &str, signer: &Identity, acting: &str, nonce: &str, raw: Vec<u8>) -> Resp {
         let path = format!("/v1/peer/access/{op}");
-        let h = sig::sign_shelf_request(signer.signing_key(), keyid_host, "POST", &self.host, &path, None, &raw, Some(acting), util::now_secs(), nonce).unwrap();
+        let h = sig::sign_vault_request(signer.signing_key(), keyid_host, "POST", &self.host, &path, None, &raw, Some(acting), util::now_secs(), nonce).unwrap();
         let req = Request::builder()
             .method("POST")
             .uri(&path)
@@ -126,11 +126,11 @@ impl Server {
         self.post_as(op, PEER, &key(), BRO, nonce, body.to_string().into_bytes()).await
     }
 
-    fn book(&self) -> shelf::access::model::Incoming {
+    fn book(&self) -> vault::access::model::Incoming {
         AccessStore::open(&self.dir).unwrap().load_incoming().unwrap()
     }
 
-    fn silent(&self) -> shelf::access::model::Incoming {
+    fn silent(&self) -> vault::access::model::Incoming {
         AccessStore::open(&self.dir).unwrap().load_silent().unwrap()
     }
 }
@@ -268,7 +268,7 @@ async fn an_unknown_server_is_introduced_by_its_well_known_and_is_pinned() {
     assert!(q.intro);
     let reg = Registry::load(&s.dir).unwrap();
     let p = reg.peer(&one.host).expect("introduced peer recorded");
-    assert_eq!(p.status, shelf::peer::registry::PeerStatus::Introduced);
+    assert_eq!(p.status, vault::peer::registry::PeerStatus::Introduced);
     // A known introduced peer needs no introduction block the second time, and may poll.
     let st = s.post_as("status", &one.host, &one_key, &acting, "i2", json!({ "v": 1, "request_id": rid(40) }).to_string().into_bytes()).await;
     assert_eq!(st.status, 200);

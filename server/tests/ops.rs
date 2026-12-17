@@ -1,8 +1,8 @@
 mod common;
 
 use common::{open, read_raw, seed, setup, token};
-use shelf::config::sha256_hex;
-use shelf::error::Kind;
+use vault::config::sha256_hex;
+use vault::error::Kind;
 
 // --- grant enforcement -------------------------------------------------------
 
@@ -213,7 +213,7 @@ fn search_and_list_only_cover_granted_folders() {
     assert_eq!(store.search(carol, "needle", None).unwrap_err().kind, Kind::Forbidden);
 
     // Root listing shows only the granted top folder; symlinks are never listed.
-    let names = |l: shelf::store::ListResult| -> Vec<String> {
+    let names = |l: vault::store::ListResult| -> Vec<String> {
         l.entries.into_iter().map(|e| e.name).collect()
     };
     assert_eq!(names(store.list(alice, "").unwrap()), vec!["projects"]);
@@ -228,7 +228,7 @@ fn search_and_list_only_cover_granted_folders() {
 #[test]
 fn multi_word_search_falls_back_to_words() {
     let dir = setup("search_fallback");
-    seed(&dir, "projects/p.md", "Projects I work on\nsecond line about shelf");
+    seed(&dir, "projects/p.md", "Projects I work on\nsecond line about vault");
     seed(&dir, "shared/s.md", "unrelated");
     let (store, cfg) = open(&dir);
     let alice = token(&cfg, "alice-rw");
@@ -238,9 +238,9 @@ fn multi_word_search_falls_back_to_words() {
     assert_eq!(r.hits.len(), 1);
 
     // Not a phrase anywhere; all words are in the note, so its lines with any word come back.
-    let r = store.search(alice, "what shelf WORK", None).unwrap();
+    let r = store.search(alice, "what vault WORK", None).unwrap();
     assert_eq!(r.match_mode, "any_word");
-    let r = store.search(alice, "shelf work", None).unwrap();
+    let r = store.search(alice, "vault work", None).unwrap();
     assert_eq!(r.match_mode, "all_words");
     assert_eq!(r.hits.len(), 2);
 

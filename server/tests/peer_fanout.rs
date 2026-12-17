@@ -1,7 +1,7 @@
 //! F10a: pure RRF merge, cursor and `sources[]` assembly. No I/O.
 
 use serde_json::{json, Value};
-use shelf::peer::fanout::*;
+use vault::peer::fanout::*;
 
 fn hits(source: &str, paths: &[&str]) -> Vec<Hit> {
     paths.iter().map(|p| Hit { path: p.to_string(), item: json!({"path": p, "source": source}) }).collect()
@@ -138,5 +138,5 @@ fn named_options_are_checked() {
     assert_eq!(SourceStatus::parse("rate_limited").unwrap(), SourceStatus::RateLimited);
     let e = SourceStatus::parse("down").unwrap_err();
     assert!(e.message.contains("ok, peer_unreachable, forbidden, rate_limited, invalid"), "{e:?}");
-    assert_eq!(merge(&Cursor::start(), 0, &[]).unwrap_err().kind, shelf::error::Kind::BadRequest);
+    assert_eq!(merge(&Cursor::start(), 0, &[]).unwrap_err().kind, vault::error::Kind::BadRequest);
 }

@@ -1,19 +1,19 @@
-//! Federation: `shelf peer ...` CLI. A thin client over the admin endpoints of a RUNNING server
+//! Federation: `vault peer ...` CLI. A thin client over the admin endpoints of a RUNNING server
 //! (`/v1/admin/peers/...`, handshake.rs); it never touches `peers.toml` itself, so the server's
 //! registry lock and audit trail always apply.
 //!
 //! ```text
-//! shelf peer invite  [--expires 1h|6h|24h]
-//! shelf peer accept  INVITE [--alias A] [--fingerprint FP] [--yes]
-//! shelf peer approve NAME   [--alias A] [--fingerprint FP] [--yes]
-//! shelf peer list    [--format table|json]
-//! shelf peer revoke  NAME [--yes]
-//! shelf peer alias   NAME ALIAS
-//! shelf peer grant add  --peer P --user U --folder F --access read|readwrite [--expires-days N]
-//! shelf peer grant list [--peer P] [--user U] [--all] [--format table|json]
-//! shelf peer grant rm   --id ID | --peer P --user U --folder F
-//! common: --url URL (default $SHELF_URL or http://127.0.0.1:8787)
-//!         --token-file F (else $SHELF_TOKEN: bearer token of an admin user)
+//! vault peer invite  [--expires 1h|6h|24h]
+//! vault peer accept  INVITE [--alias A] [--fingerprint FP] [--yes]
+//! vault peer approve NAME   [--alias A] [--fingerprint FP] [--yes]
+//! vault peer list    [--format table|json]
+//! vault peer revoke  NAME [--yes]
+//! vault peer alias   NAME ALIAS
+//! vault peer grant add  --peer P --user U --folder F --access read|readwrite [--expires-days N]
+//! vault peer grant list [--peer P] [--user U] [--all] [--format table|json]
+//! vault peer grant rm   --id ID | --peer P --user U --folder F
+//! common: --url URL (default $VAULT_URL or http://127.0.0.1:8787)
+//!         --token-file F (else $VAULT_TOKEN: bearer token of an admin user)
 //!         --server NAME  (this server's public name; default: the Host of --url)
 //! ```
 //!
@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 
 use crate::{
     config,
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     peer::{
         client::{remote_error, Http},
         handshake::decode_invite,
@@ -49,17 +49,17 @@ const FORMATS: &[&str] = &["table", "json"];
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 const USAGE: &str = "usage:
-  shelf peer invite  [--expires 1h|6h|24h]
-  shelf peer accept  INVITE [--alias A] [--fingerprint FP] [--yes]
-  shelf peer approve NAME   [--alias A] [--fingerprint FP] [--yes]
-  shelf peer list    [--format table|json]
-  shelf peer revoke  NAME [--yes]
-  shelf peer alias   NAME ALIAS
-  shelf peer rotate-key [--force]   (new server key, announced to every active peer; old key works 24 h more)
-  shelf peer grant add  --peer P --user U --folder F --access read|readwrite [--expires-days N]
-  shelf peer grant list [--peer P] [--user U] [--all] [--format table|json]
-  shelf peer grant rm   --id ID | --peer P --user U --folder F   (revokes; takes effect on the peer's next call)
-  common: --url URL (or $SHELF_URL; default http://127.0.0.1:8787), --token-file F (or $SHELF_TOKEN),
+  vault peer invite  [--expires 1h|6h|24h]
+  vault peer accept  INVITE [--alias A] [--fingerprint FP] [--yes]
+  vault peer approve NAME   [--alias A] [--fingerprint FP] [--yes]
+  vault peer list    [--format table|json]
+  vault peer revoke  NAME [--yes]
+  vault peer alias   NAME ALIAS
+  vault peer rotate-key [--force]   (new server key, announced to every active peer; old key works 24 h more)
+  vault peer grant add  --peer P --user U --folder F --access read|readwrite [--expires-days N]
+  vault peer grant list [--peer P] [--user U] [--all] [--format table|json]
+  vault peer grant rm   --id ID | --peer P --user U --folder F   (revokes; takes effect on the peer's next call)
+  common: --url URL (or $VAULT_URL; default http://127.0.0.1:8787), --token-file F (or $VAULT_TOKEN),
           --server NAME (this server's public name; default: the host of --url)";
 
 /// Settings that normally come from the environment (a struct so tests need no env vars).
@@ -69,9 +69,9 @@ pub struct Env {
     pub token: Option<String>,
 }
 
-/// Run `shelf peer <args>` against the real environment, stdin and stdout.
+/// Run `vault peer <args>` against the real environment, stdin and stdout.
 pub fn run(args: &[String]) -> i32 {
-    let env = Env { url: std::env::var("SHELF_URL").ok(), token: std::env::var("SHELF_TOKEN").ok() };
+    let env = Env { url: std::env::var("VAULT_URL").ok(), token: std::env::var("VAULT_TOKEN").ok() };
     let stdin = std::io::stdin();
     run_with(args, &env, &mut stdin.lock(), &mut std::io::stdout(), &mut std::io::stderr())
 }
@@ -81,16 +81,16 @@ pub fn run_with(args: &[String], env: &Env, input: &mut dyn BufRead, out: &mut d
     match dispatch(args, env, input, out) {
         Ok(code) => code,
         Err(Fail::Usage(m)) => {
-            let _ = writeln!(err, "shelf peer: {m}\n{USAGE}");
+            let _ = writeln!(err, "vault peer: {m}\n{USAGE}");
             2
         }
         Err(Fail::Refused(m)) => {
-            let _ = writeln!(err, "shelf peer: {m}");
+            let _ = writeln!(err, "vault peer: {m}");
             1
         }
         Err(Fail::Api(e)) => {
             let reason = e.details.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str).map(|r| format!(" ({r})")).unwrap_or_default();
-            let _ = writeln!(err, "shelf peer: {}{reason}: {}", e.code(), e.message);
+            let _ = writeln!(err, "vault peer: {}{reason}: {}", e.code(), e.message);
             1
         }
     }
@@ -99,11 +99,11 @@ pub fn run_with(args: &[String], env: &Env, input: &mut dyn BufRead, out: &mut d
 enum Fail {
     Usage(String),
     Refused(String),
-    Api(ShelfError),
+    Api(VaultError),
 }
 
-impl From<ShelfError> for Fail {
-    fn from(e: ShelfError) -> Fail {
+impl From<VaultError> for Fail {
+    fn from(e: VaultError) -> Fail {
         Fail::Api(e)
     }
 }
@@ -188,7 +188,7 @@ impl Api {
             None => env.token.clone().unwrap_or_default().trim().to_string(),
         };
         if token.is_empty() {
-            return Err(usage("no admin token: set SHELF_TOKEN or pass --token-file FILE"));
+            return Err(usage("no admin token: set VAULT_TOKEN or pass --token-file FILE"));
         }
         let server = a.get("--server").map(str::to_string);
         Ok(Api { base: url.trim_end_matches('/').to_string(), authority, token, server })
@@ -207,7 +207,7 @@ impl Api {
         let method = method.to_string();
         let res = std::thread::scope(|s| {
             s.spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| ShelfError::internal(format!("cannot start a runtime: {e}")))?;
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| VaultError::internal(format!("cannot start a runtime: {e}")))?;
                 rt.block_on(async {
                     let http = Http::new(TIMEOUT);
                     http.request(&method, &url, &headers, raw, &authority, true, TIMEOUT).await
@@ -215,9 +215,9 @@ impl Api {
             })
             .join()
         });
-        let (status, bytes) = res.map_err(|_| ShelfError::internal("the request thread panicked"))??;
+        let (status, bytes) = res.map_err(|_| VaultError::internal("the request thread panicked"))??;
         if (200..300).contains(&status) {
-            serde_json::from_slice(&bytes).map_err(|_| ShelfError::internal("the server answered with something that is not JSON"))
+            serde_json::from_slice(&bytes).map_err(|_| VaultError::internal("the server answered with something that is not JSON"))
         } else {
             Err(remote_error(&self.authority, status, &bytes))
         }
@@ -315,7 +315,7 @@ fn dispatch(args: &[String], env: &Env, input: &mut dyn BufRead, out: &mut dyn W
             }
             let v = api.call("POST", "/v1/admin/peers/accept", Some(api.with_server(body)))?;
             let _ = writeln!(out, "Handshake sent. {} is {} here (alias '{}').", v["peer"].as_str().unwrap_or("?"), v["status"].as_str().unwrap_or("?"), v["alias"].as_str().unwrap_or(""));
-            let _ = writeln!(out, "Next: the other admin runs `shelf peer approve` for this server.");
+            let _ = writeln!(out, "Next: the other admin runs `vault peer approve` for this server.");
             Ok(0)
         }
         "approve" => {
@@ -324,7 +324,7 @@ fn dispatch(args: &[String], env: &Env, input: &mut dyn BufRead, out: &mut dyn W
             let api = Api::from_args(&a, env)?;
             let list = api.call("GET", "/v1/admin/peers", None)?;
             let peer = list["peers"].as_array().and_then(|p| p.iter().find(|p| p["name"] == json!(name))).cloned();
-            let Some(peer) = peer else { return Err(Fail::Refused(format!("no peer named {name}; `shelf peer list` shows the known peers"))) };
+            let Some(peer) = peer else { return Err(Fail::Refused(format!("no peer named {name}; `vault peer list` shows the known peers"))) };
             if peer["status"] != json!("pending") {
                 return Err(Fail::Refused(format!("peer {name} is {}; only pending peers can be approved", peer["status"].as_str().unwrap_or("?"))));
             }
@@ -411,7 +411,7 @@ fn dispatch(args: &[String], env: &Env, input: &mut dyn BufRead, out: &mut dyn W
     }
 }
 
-/// `shelf peer grant add|list|rm`: the owner's grants to users of a peer (`peer-grants.toml`,
+/// `vault peer grant add|list|rm`: the owner's grants to users of a peer (`peer-grants.toml`,
 /// edited by the server through `/v1/admin/peer-grants`; the peer's next call sees the change).
 fn grant(args: &[String], env: &Env, out: &mut dyn Write) -> std::result::Result<i32, Fail> {
     let Some(sub) = args.first() else { return Err(usage("grant needs add, list or rm")) };

@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use shelf::{
+use vault::{
     error::Kind,
     peer::{
         identity::Identity,
@@ -18,7 +18,7 @@ use shelf::{
 static N: AtomicU32 = AtomicU32::new(0);
 
 fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-peer-registry-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-peer-registry-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d

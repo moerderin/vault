@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use shelf::{
+use vault::{
     auth,
     config::{now_secs, check_token_strength, hash_token, sha256_hex, Access, Config, Grant, Role},
     http,
@@ -15,34 +15,34 @@ use shelf::{
 };
 
 const USAGE: &str = "usage:
-  shelf --version | healthcheck [--bind ADDR]   (healthcheck: GET /healthz, exit 0 or 1)
-  shelf init --data DIR [--bind ADDR] [--host NAME] [--public]   (--public: https site, needs --host; first run: data dir, shelf.toml, server key; never overwrites)
-  shelf serve --data DIR [--bind ADDR]          (SHELF_DATA; address: --bind, SHELF_BIND, `bind` in shelf.toml, else 127.0.0.1:8787)
-  shelf add-user NAME [--admin] [--as ADMIN] [--data DIR]   (password: prompt, or one line on stdin)
-  shelf set-password NAME [--as ADMIN] [--data DIR]         (password: prompt, or one line on stdin)
-  shelf grant NAME FOLDER read|readwrite [--as ADMIN] [--data DIR]
-  shelf add-token USER LABEL [--grant FOLDER:read|readwrite]... [--as ADMIN] [--data DIR]
-  shelf add-user NAME [--role owner|member]     (owner = admin role, member = user)
-  shelf new-token --user U --root P[,P] --access read|readwrite --label L [--expires-days N] [--as ADMIN] [--data DIR]
-  shelf list-tokens [--user U]  |  shelf revoke-token LABEL (or --label L)
-  shelf grant add|list|rm --user U --folder F --access A     (rm and list need no --access)
-  shelf user invite NAME [--as ADMIN] [--host H] [--ttl-hours N] [--data DIR]   (one-time link to set or reset the password; shown once)
-  shelf user list | disable NAME | enable NAME | delete NAME --confirm NAME [--as ADMIN] [--data DIR]
-  shelf hash-token                              (token on stdin, min 32 chars, prints sha256)
+  vault --version | healthcheck [--bind ADDR]   (healthcheck: GET /healthz, exit 0 or 1)
+  vault init --data DIR [--bind ADDR] [--host NAME] [--public]   (--public: https site, needs --host; first run: data dir, vault.toml, server key; never overwrites)
+  vault serve --data DIR [--bind ADDR]          (VAULT_DATA; address: --bind, VAULT_BIND, `bind` in vault.toml, else 127.0.0.1:8787)
+  vault add-user NAME [--admin] [--as ADMIN] [--data DIR]   (password: prompt, or one line on stdin)
+  vault set-password NAME [--as ADMIN] [--data DIR]         (password: prompt, or one line on stdin)
+  vault grant NAME FOLDER read|readwrite [--as ADMIN] [--data DIR]
+  vault add-token USER LABEL [--grant FOLDER:read|readwrite]... [--as ADMIN] [--data DIR]
+  vault add-user NAME [--role owner|member]     (owner = admin role, member = user)
+  vault new-token --user U --root P[,P] --access read|readwrite --label L [--expires-days N] [--as ADMIN] [--data DIR]
+  vault list-tokens [--user U]  |  vault revoke-token LABEL (or --label L)
+  vault grant add|list|rm --user U --folder F --access A     (rm and list need no --access)
+  vault user invite NAME [--as ADMIN] [--host H] [--ttl-hours N] [--data DIR]   (one-time link to set or reset the password; shown once)
+  vault user list | disable NAME | enable NAME | delete NAME --confirm NAME [--as ADMIN] [--data DIR]
+  vault hash-token                              (token on stdin, min 32 chars, prints sha256)
   Once any admin user exists, user/grant commands need --as <admin>. There is no web admin.
-  shelf peer ...  |  shelf inbox ...            (federation; inbox: setup --a U --b U [--pattern inbox/to-{name}/] [--archive {name}/mail-archive/|off])
-  shelf new-token                               (prints a fresh token and its sha256)";
+  vault peer ...  |  vault inbox ...            (federation; inbox: setup --a U --b U [--pattern inbox/to-{name}/] [--archive {name}/mail-archive/|off])
+  vault new-token                               (prints a fresh token and its sha256)";
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().collect();
     let code = match args.get(1).map(String::as_str) {
         Some("--version") | Some("-V") | Some("version") => {
-            println!("shelf {}", env!("CARGO_PKG_VERSION"));
+            println!("vault {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        Some("peer") => shelf::peer::cli::run(&args[2..]),
-        Some("inbox") => shelf::inbox::run(&args[2..]),
+        Some("peer") => vault::peer::cli::run(&args[2..]),
+        Some("inbox") => vault::inbox::run(&args[2..]),
         Some("healthcheck") => healthcheck(&args[2..]),
         Some("init") => init(&args[2..]),
         Some("serve") => serve(&args[2..]).await,
@@ -64,7 +64,7 @@ async fn main() {
     std::process::exit(code);
 }
 
-/// Split `--data DIR` (or SHELF_DATA) and `--admin` etc. from positional arguments.
+/// Split `--data DIR` (or VAULT_DATA) and `--admin` etc. from positional arguments.
 struct Opts {
     data: Option<PathBuf>,
     positional: Vec<String>,
@@ -87,7 +87,7 @@ struct Opts {
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
-        data: env::var("SHELF_DATA").ok().map(PathBuf::from),
+        data: env::var("VAULT_DATA").ok().map(PathBuf::from),
         positional: Vec::new(),
         admin: false,
         acting: None,
@@ -163,7 +163,7 @@ fn parse_grant(folder: &str, access: &str) -> Result<Grant, String> {
     Ok(Grant { folder, access: parse_access(access)? })
 }
 
-/// Load `shelf.toml`, run the command on it, and save on success.
+/// Load `vault.toml`, run the command on it, and save on success.
 fn with_config(args: &[String], f: fn(&mut Config, &Opts, &Path) -> Result<String, String>) -> i32 {
     let opts = match parse_opts(args) {
         Ok(o) => o,
@@ -173,14 +173,14 @@ fn with_config(args: &[String], f: fn(&mut Config, &Opts, &Path) -> Result<Strin
         }
     };
     let Some(data) = opts.data.clone() else {
-        eprintln!("--data DIR or SHELF_DATA is required");
+        eprintln!("--data DIR or VAULT_DATA is required");
         return 2;
     };
     if let Err(e) = fs::create_dir_all(&data) {
         eprintln!("cannot create {}: {e}", data.display());
         return 1;
     }
-    let path = data.join("shelf.toml");
+    let path = data.join("vault.toml");
     let _lock = match Config::lock(&path) {
         Ok(l) => l,
         Err(e) => {
@@ -263,8 +263,8 @@ fn name_arg(o: &Opts) -> Result<String, String> {
 
 fn cmd_add_user(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, String> {
     let name = name_arg(o)?;
-    shelf::config::check_user_name(&name).map_err(|e| e.message)?;
-    if cfg.user(&name).is_some() {
+    vault::config::check_user_name(&name).map_err(|e| e.message)?;
+    if users_admin::name_taken(cfg, &name) {
         return Err(format!("user '{name}' already exists (use set-password)"));
     }
     let role = match o.role.as_deref() {
@@ -294,7 +294,7 @@ fn cmd_set_password(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, 
 fn cmd_grant(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, String> {
     let (name, folder, access) = match o.positional.as_slice() {
         [n, f, a] => (n.clone(), f.clone(), a.clone()),
-        _ => return Err("usage: shelf grant NAME FOLDER read|readwrite".to_string()),
+        _ => return Err("usage: vault grant NAME FOLDER read|readwrite".to_string()),
     };
     let grant = parse_grant(&folder, &access)?;
     users_admin::add_grant(cfg, &name, grant.clone(), None).map_err(|e| e.message)?;
@@ -305,7 +305,7 @@ fn cmd_grant(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, String>
 fn cmd_add_token(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, String> {
     let (user, label) = match o.positional.as_slice() {
         [u, l] => (u.clone(), l.clone()),
-        _ => return Err("usage: shelf add-token USER LABEL [--grant FOLDER:read|readwrite]...".to_string()),
+        _ => return Err("usage: vault add-token USER LABEL [--grant FOLDER:read|readwrite]...".to_string()),
     };
     let mut grants = Vec::new();
     for spec in &o.grants {
@@ -314,11 +314,12 @@ fn cmd_add_token(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, Str
             .ok_or_else(|| format!("--grant needs FOLDER:ACCESS, got '{spec}'"))?;
         grants.push(parse_grant(folder, access)?);
     }
-    let token = users_admin::issue_token(cfg, &user, &label, grants, None, false, now_secs()).map_err(|e| e.message)?;
+    let caller = o.acting.clone().unwrap_or_else(|| user.clone());
+    let token = users_admin::issue_token_by(cfg, Some(&caller), &user, &label, grants, None, false, now_secs()).map_err(|e| e.message)?;
     Ok(format!("token for {user} ({label}): {token}\nstore it now; only its hash is kept"))
 }
 
-/// `shelf healthcheck [--bind ADDR]`: GET /healthz on the bind address (default `SHELF_BIND` or
+/// `vault healthcheck [--bind ADDR]`: GET /healthz on the bind address (default `VAULT_BIND` or
 /// 127.0.0.1:8787; a wildcard host becomes loopback). Exit 0 when it answers 200 with `"ok":true`.
 fn healthcheck(args: &[String]) -> i32 {
     use std::net::{TcpStream, ToSocketAddrs};
@@ -330,8 +331,8 @@ fn healthcheck(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let cfg_bind = opts.data.as_ref().and_then(|d| Config::load(&d.join("shelf.toml")).ok()).and_then(|c| c.bind);
-    let bind = shelf::config::resolve_bind(opts.bind.as_deref(), env::var("SHELF_BIND").ok().as_deref(), cfg_bind.as_deref());
+    let cfg_bind = opts.data.as_ref().and_then(|d| Config::load(&d.join("vault.toml")).ok()).and_then(|c| c.bind);
+    let bind = vault::config::resolve_bind(opts.bind.as_deref(), env::var("VAULT_BIND").ok().as_deref(), cfg_bind.as_deref());
     let (host, port) = match bind.rsplit_once(':') {
         Some((h, p)) => (h.trim_matches(['[', ']']).to_string(), p.to_string()),
         None => ("127.0.0.1".to_string(), bind.clone()),
@@ -458,7 +459,8 @@ fn cmd_new_token(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, Str
         }
         None => None,
     };
-    let token = users_admin::issue_token(cfg, &user, &label, grants, expires, false, now_secs()).map_err(|e| e.message)?;
+    let caller = o.acting.clone().unwrap_or_else(|| user.clone());
+    let token = users_admin::issue_token_by(cfg, Some(&caller), &user, &label, grants, expires, false, now_secs()).map_err(|e| e.message)?;
     Ok(format!("token for {user} ({label}): {token}\nstore it now; only its hash is kept"))
 }
 
@@ -486,13 +488,13 @@ fn cmd_revoke_token(cfg: &mut Config, o: &Opts, _data: &Path) -> Result<String, 
     Ok(format!("revoked token {label}"))
 }
 
-/// `shelf user invite|list|disable|enable|delete`: calls `users_admin` and `invites`.
+/// `vault user invite|list|disable|enable|delete`: calls `users_admin` and `invites`.
 fn cmd_user(cfg: &mut Config, o: &Opts, data: &Path) -> Result<String, String> {
     let now = now_secs();
-    let (sub, rest) = o.positional.split_first().ok_or("usage: shelf user invite|list|disable|enable|delete NAME")?;
+    let (sub, rest) = o.positional.split_first().ok_or("usage: vault user invite|list|disable|enable|delete NAME")?;
     let name = rest.first().cloned();
-    let need_name = || name.clone().ok_or_else(|| format!("usage: shelf user {sub} NAME"));
-    let e = |e: shelf::ShelfError| e.message;
+    let need_name = || name.clone().ok_or_else(|| format!("usage: vault user {sub} NAME"));
+    let e = |e: vault::VaultError| e.message;
     match sub.as_str() {
         "list" => {
             let store = InviteStore::load(data).map_err(e)?;
@@ -503,7 +505,7 @@ fn cmd_user(cfg: &mut Config, o: &Opts, data: &Path) -> Result<String, String> {
                         "{}\t{}\t{}\t{}\tgrants={}\ttokens={}\tinvites={}",
                         u.name,
                         if u.role == Role::Admin { "owner" } else { "member" },
-                        if u.status == shelf::config::UserStatus::Active { "active" } else { "disabled" },
+                        if u.status == vault::config::UserStatus::Active { "active" } else { "disabled" },
                         if u.has_password { "password" } else { "no-password" },
                         u.grants,
                         u.tokens,
@@ -556,7 +558,7 @@ fn cmd_user(cfg: &mut Config, o: &Opts, data: &Path) -> Result<String, String> {
             let rep = users_admin::delete_user(cfg, &mut store, &name, &confirm).map_err(e)?;
             store.save(data).map_err(e)?;
             users_admin::purge_sessions(data, &name);
-            let fr = shelf::access::forget_user(data, &name, shelf::util::now_secs()).map_err(e)?;
+            let fr = vault::access::forget_user(data, &name, vault::util::now_secs()).map_err(e)?;
             Ok(format!(
                 "deleted {name} ({} token(s), {} invite(s) removed; {} delegated grant(s) revoked, {} request(s) and {} mount alias(es) dropped; notes stay on disk)",
                 rep.tokens_removed,
@@ -579,31 +581,31 @@ async fn serve(args: &[String]) -> i32 {
         }
     };
     let Some(data) = opts.data else {
-        eprintln!("--data DIR or SHELF_DATA is required");
+        eprintln!("--data DIR or VAULT_DATA is required");
         return 2;
     };
-    let cfg_loaded = Config::load(&data.join("shelf.toml"));
-    // Precedence: --bind, SHELF_BIND, `bind` in shelf.toml, 127.0.0.1:8787.
-    let bind = shelf::config::resolve_bind(
+    let cfg_loaded = Config::load(&data.join("vault.toml"));
+    // Precedence: --bind, VAULT_BIND, `bind` in vault.toml, 127.0.0.1:8787.
+    let bind = vault::config::resolve_bind(
         opts.bind.as_deref(),
-        env::var("SHELF_BIND").ok().as_deref(),
+        env::var("VAULT_BIND").ok().as_deref(),
         cfg_loaded.as_ref().ok().and_then(|c| c.bind.as_deref()),
     );
-    if let Err(e) = shelf::config::check_bind(&bind) {
+    if let Err(e) = vault::config::check_bind(&bind) {
         eprintln!("bad bind address: {e}");
         return 2;
     }
     let mut trust_proxy = Vec::new();
     if let Ok(cfg) = cfg_loaded {
-        if let Err(e) = shelf::config::check_http_loopback(cfg.allow_http_loopback, &bind) {
+        if let Err(e) = vault::config::check_http_loopback(cfg.allow_http_loopback, &bind) {
             eprintln!("{e}");
             return 1;
         }
-        for w in shelf::config::public_warnings(&bind, &cfg) {
+        for w in vault::config::public_warnings(&bind, &cfg) {
             if w.starts_with("WARNING") {
-                eprintln!("shelf: {w}");
+                eprintln!("vault: {w}");
             } else {
-                eprintln!("shelf: warning: {w}");
+                eprintln!("vault: warning: {w}");
             }
         }
         trust_proxy = cfg.trust_proxy.clone();
@@ -623,9 +625,9 @@ async fn serve(args: &[String]) -> i32 {
         }
     };
     let addr = listener.local_addr().map(|a| a.to_string()).unwrap_or(bind);
-    println!("shelf listening on {addr}, data dir {}", data.display());
+    println!("vault listening on {addr}, data dir {}", data.display());
     // The background tick (access request expiry, answer pushes); it ends with the server.
-    let tick = shelf::access::answer::spawn_tick(data.clone(), vec![shelf::access::outbound::poll_hook()]);
+    let tick = vault::access::answer::spawn_tick(data.clone(), vec![vault::access::outbound::poll_hook()]);
     let code = match http::serve_with(listener, app, http::ServeLimits { exempt: trust_proxy, ..Default::default() }).await {
         Ok(()) => 0,
         Err(e) => {
@@ -637,10 +639,10 @@ async fn serve(args: &[String]) -> i32 {
     code
 }
 
-/// `shelf init --data DIR [--bind ADDR] [--host NAME]`: first-run setup. Creates the data
-/// directory, `notes/`, a default `shelf.toml` (no users, no tokens, no secrets, `trust_proxy`
+/// `vault init --data DIR [--bind ADDR] [--host NAME]`: first-run setup. Creates the data
+/// directory, `notes/`, a default `vault.toml` (no users, no tokens, no secrets, `trust_proxy`
 /// empty) and the server key, then prints the next steps. Safe to run again: an existing
-/// `shelf.toml` and key are kept untouched.
+/// `vault.toml` and key are kept untouched.
 fn init(args: &[String]) -> i32 {
     let opts = match parse_opts(args) {
         Ok(o) => o,
@@ -650,7 +652,7 @@ fn init(args: &[String]) -> i32 {
         }
     };
     let Some(data) = opts.data.clone() else {
-        eprintln!("--data DIR or SHELF_DATA is required");
+        eprintln!("--data DIR or VAULT_DATA is required");
         return 2;
     };
     match init_at(&data, opts.bind.as_deref(), opts.host.as_deref(), opts.public) {
@@ -672,12 +674,12 @@ fn init_at(data: &Path, bind: Option<&str>, host: Option<&str>, public: bool) ->
         return Err("--public needs --host NAME (the public DNS name of this server, for example notes.example.com)".to_string());
     }
     if let Some(b) = bind {
-        shelf::config::check_bind(b)?;
+        vault::config::check_bind(b)?;
     }
     let host = match host {
         Some(h) => {
             let h = h.trim().to_ascii_lowercase();
-            if !shelf::peer::registry::valid_peer_name(&h) {
+            if !vault::peer::registry::valid_peer_name(&h) {
                 return Err(format!("--host '{h}' must be a lowercase DNS name (optional :port), for example notes.example.com"));
             }
             Some(h)
@@ -691,28 +693,28 @@ fn init_at(data: &Path, bind: Option<&str>, host: Option<&str>, public: bool) ->
             lines.push(format!("created {}", d.display()));
         }
     }
-    let path = data.join("shelf.toml");
+    let path = data.join("vault.toml");
     let path_existed = path.exists();
     if path_existed {
         let cfg = Config::load(&path).map_err(|e| format!("existing {} is not valid, left untouched: {e}", path.display()))?;
         lines.push(format!("kept existing {} ({} user(s)); --bind and --host were not applied, edit the file to change them", path.display(), cfg.users.len()));
     } else {
         let mut text = String::from(
-            "# Shelf config. Created by `shelf init`. `shelf add-user`, `grant` and `add-token` rewrite this file\n\
+            "# Vault config. Created by `vault init`. `vault add-user`, `grant` and `add-token` rewrite this file\n\
 # (comments are not kept), so keep notes elsewhere. No secrets belong here except password hashes.\n\n",
         );
         match bind {
-            Some(b) => text.push_str(&format!("# Address `shelf serve` listens on (--bind and SHELF_BIND override it).\nbind = \"{b}\"\n\n")),
-            None => text.push_str("# Address `shelf serve` listens on (--bind and SHELF_BIND override it). Default 127.0.0.1:8787.\n# bind = \"0.0.0.0:8787\"\n\n"),
+            Some(b) => text.push_str(&format!("# Address `vault serve` listens on (--bind and VAULT_BIND override it).\nbind = \"{b}\"\n\n")),
+            None => text.push_str("# Address `vault serve` listens on (--bind and VAULT_BIND override it). Default 127.0.0.1:8787.\n# bind = \"0.0.0.0:8787\"\n\n"),
         }
         if public {
             text.push_str(
-                "# Public https site (`shelf init --public`): every cookie is Secure and HSTS is sent.\n\
+                "# Public https site (`vault init --public`): every cookie is Secure and HSTS is sent.\n\
 # Logging in over plain http (for example the LAN address) will not work; use the public name.\n\
 public_https = true\n\n\
 # !!! MUST be set to the reverse proxy's / tunnel's address (as the server sees it) before real use !!!\n\
 # Until then every visitor looks like one client: one person can rate-limit or lock out everybody, and\n\
-# the audit log names the proxy. `shelf serve` prints a WARNING while this is empty. Measure the address\n\
+# the audit log names the proxy. `vault serve` prints a WARNING while this is empty. Measure the address\n\
 # first, then list it as a single /32, for example trust_proxy = [\"172.17.0.1/32\"]; avoid wide ranges.\n\
 # trust_proxy = []\n\n",
             );
@@ -724,8 +726,8 @@ trust_proxy = []\n\n",
             );
         }
         match &host {
-            Some(h) => text.push_str(&format!("[peer]\n# This server's public name as other Shelf servers address it.\nhost = \"{h}\"\n")),
-            None => text.push_str("# [peer]\n# host = \"notes.example.com\"   # this server's public name, needed before pairing with another Shelf\n"),
+            Some(h) => text.push_str(&format!("[peer]\n# This server's public name as other Vault servers address it.\nhost = \"{h}\"\n")),
+            None => text.push_str("# [peer]\n# host = \"notes.example.com\"   # this server's public name, needed before pairing with another Vault\n"),
         }
         Config::parse(&text).map_err(|e| format!("internal error, default config does not parse: {}", e.message))?;
         {
@@ -741,20 +743,20 @@ trust_proxy = []\n\n",
         }
         lines.push(format!("wrote {}", path.display()));
     }
-    let key_existed = shelf::peer::identity::key_path(data).exists();
-    let id = shelf::peer::identity::Identity::load_or_create(data).map_err(|e| format!("server key: {}", e.message))?;
+    let key_existed = vault::peer::identity::key_path(data).exists();
+    let id = vault::peer::identity::Identity::load_or_create(data).map_err(|e| format!("server key: {}", e.message))?;
     lines.push(format!(
         "{} server key {} (fingerprint {})",
         if key_existed { "kept" } else { "created" },
-        shelf::peer::identity::key_path(data).display(),
+        vault::peer::identity::key_path(data).display(),
         id.fingerprint_groups()
     ));
     let d = data.display();
     lines.push("next steps:".to_string());
-    lines.push(format!("  1. shelf add-user NAME --admin --data {d}     (first user; the password is asked, never typed on the command line)"));
-    lines.push(format!("  2. shelf grant add --user NAME --folder / --access readwrite --as NAME --data {d}     (/ is the whole tree)"));
-    lines.push(format!("  3. shelf add-token NAME agent --grant /:readwrite --as NAME --data {d}     (a bearer token for agents, shown once)"));
-    lines.push(format!("  4. shelf serve --data {d}{}", bind.map(|b| format!(" --bind {b}")).unwrap_or_default()));
+    lines.push(format!("  1. vault add-user NAME --admin --data {d}     (first user; the password is asked, never typed on the command line)"));
+    lines.push(format!("  2. vault grant add --user NAME --folder / --access readwrite --as NAME --data {d}     (/ is the whole tree)"));
+    lines.push(format!("  3. vault add-token NAME agent --grant /:readwrite --as NAME --data {d}     (a bearer token for agents, shown once)"));
+    lines.push(format!("  4. vault serve --data {d}{}", bind.map(|b| format!(" --bind {b}")).unwrap_or_default()));
     if public && !path_existed {
         lines.push(format!("  !! before real use: set trust_proxy = [\"<proxy address>/32\"] in {} (uncomment the line); serve warns until it is set", path.display()));
     }

@@ -8,7 +8,7 @@ use std::{sync::Arc, time::{Duration, Instant}};
 use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
-use shelf::{config::Config, http::app_with_state, peer::limits::SystemClock, store::Limits};
+use vault::{config::Config, http::app_with_state, peer::limits::SystemClock, store::Limits};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn alice_hdr() -> Vec<(&'static str, String)> {
@@ -19,7 +19,7 @@ fn lines(dir: &std::path::Path, file: &str) -> Vec<String> {
     std::fs::read_to_string(dir.join(file)).unwrap_or_default().lines().map(String::from).collect()
 }
 
-fn alice_token(state: &shelf::http::AppState) -> shelf::config::Token {
+fn alice_token(state: &vault::http::AppState) -> vault::config::Token {
     state.config().tokens.iter().find(|t| t.label == "alice-rw").unwrap().clone()
 }
 
@@ -27,7 +27,7 @@ fn alice_token(state: &shelf::http::AppState) -> shelf::config::Token {
 #[tokio::test]
 async fn a01_big_bodies_without_valid_auth_are_refused_fast() {
     let dir = web_setup("p6a_01");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let big = "x".repeat(4 * 1024 * 1024);
     let t = Instant::now();
     for i in 0..20 {
@@ -44,7 +44,7 @@ async fn a01_big_bodies_without_valid_auth_are_refused_fast() {
     let (app, _s) = app_with_state(&dir, Arc::new(SystemClock)).unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
-    tokio::spawn(async move { shelf::http::serve(l, app).await.unwrap() });
+    tokio::spawn(async move { vault::http::serve(l, app).await.unwrap() });
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     s.write_all(b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 4194304\r\n\r\n").await.unwrap();
     let mut b = [0u8; 256];
@@ -86,14 +86,14 @@ async fn a02_floods_get_429_without_reparsing_the_config() {
 #[tokio::test]
 async fn a03_lockout_dos_does_not_reach_the_owner_on_another_address() {
     let dir = web_setup("p6a_03");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let bad = format!("username=alice&password=wrong&csrf={CSRF}");
     for _ in 0..30 {
         send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.72.0.1".into())]), &bad).await;
     }
     let t = Instant::now();
     let c = login(&app, "alice", PW, "10.72.0.2").await;
-    assert!(c.starts_with("shelf_session="));
+    assert!(c.starts_with("vault_session="));
     assert!(t.elapsed() < Duration::from_secs(5));
 }
 
@@ -105,12 +105,12 @@ fn a04_share_list_and_revoke_follow_token_scope() {
     seed(&dir, "projects/b.md", "b");
     let (store, cfg) = open(&dir);
     let rw = token(&cfg, "alice-rw");
-    let a = shelf::share::create(&store, rw, "projects/a.md", None, false).unwrap()["id"].as_str().unwrap().to_string();
+    let a = vault::share::create(&store, rw, "projects/a.md", None, false).unwrap()["id"].as_str().unwrap().to_string();
     let mut ro = rw.clone();
-    ro.grants = vec![shelf::config::Grant { folder: "projects/b.md".into(), access: shelf::config::Access::Read }];
-    assert!(shelf::share::list(&store, &ro).unwrap()["shares"].as_array().unwrap().is_empty());
-    assert!(shelf::share::revoke(&store, &ro, &a).is_err());
-    assert!(shelf::share::revoke(&store, rw, &a).is_ok());
+    ro.grants = vec![vault::config::Grant { folder: "projects/b.md".into(), access: vault::config::Access::Read }];
+    assert!(vault::share::list(&store, &ro).unwrap()["shares"].as_array().unwrap().is_empty());
+    assert!(vault::share::revoke(&store, &ro, &a).is_err());
+    assert!(vault::share::revoke(&store, rw, &a).is_ok());
 }
 
 // 5
@@ -121,7 +121,7 @@ async fn a05_share_views_cannot_push_security_events_out_of_the_log() {
     let (app, state) = app_with_state(&dir, Arc::new(SystemClock)).unwrap();
     let url = {
         let (store, cfg) = open(&dir);
-        shelf::share::create(&store, token(&cfg, "alice-rw"), "projects/a.md", None, false).unwrap()["url"].as_str().unwrap().to_string()
+        vault::share::create(&store, token(&cfg, "alice-rw"), "projects/a.md", None, false).unwrap()["url"].as_str().unwrap().to_string()
     };
     let _ = state;
     let mut ok = 0;
@@ -151,7 +151,7 @@ async fn a06_mcp_batch_of_10000_is_refused_and_other_clients_stay_fast() {
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"q":"x"}}});
     let body = serde_json::to_vec(&vec![call; 10_000]).unwrap();
     let t = Instant::now();
-    let out = shelf::mcp::handle_authed(&state, &tok, &body, "127.0.0.1", Duration::from_secs(20)).unwrap().unwrap();
+    let out = vault::mcp::handle_authed(&state, &tok, &body, "127.0.0.1", Duration::from_secs(20)).unwrap().unwrap();
     assert_eq!(out["error"]["code"], -32600);
     assert!(t.elapsed() < Duration::from_secs(2));
     let r = send(&app, "POST", "/api/whoami", &alice_hdr(), "{}").await;
@@ -170,7 +170,7 @@ fn a07_link_amplification_is_bounded() {
     let rw = token(&cfg, "alice-rw");
     let t = Instant::now();
     let v = serde_json::to_value(store.read(rw, "projects/n0.md").unwrap()).unwrap();
-    assert!(v["links"].as_array().unwrap().len() <= shelf::note::MAX_LINKS_PER_NOTE);
+    assert!(v["links"].as_array().unwrap().len() <= vault::note::MAX_LINKS_PER_NOTE);
     let _ = store.backlinks(rw, "projects/a.md");
     assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
 }
@@ -207,10 +207,10 @@ fn a08_trash_stays_under_its_cap_and_quota_refuses_clearly() {
     }
     assert_eq!(refused.expect("quota reached").code(), "quota_exceeded");
     // Config and audit writes are not subject to the notes quota.
-    let mut c = Config::load(&dir.join("shelf.toml")).unwrap();
+    let mut c = Config::load(&dir.join("vault.toml")).unwrap();
     c.public_https = true;
-    c.save(&dir.join("shelf.toml")).unwrap();
-    shelf::audit::record(&dir, &shelf::audit::Event { action: "write", actor: "alice", via: "token:x", path: Some("p"), result: "ok", ip: "1.1.1.1" });
+    c.save(&dir.join("vault.toml")).unwrap();
+    vault::audit::record(&dir, &vault::audit::Event { action: "write", actor: "alice", via: "token:x", path: Some("p"), result: "ok", ip: "1.1.1.1" });
     assert!(!lines(&dir, "audit.log").is_empty());
 }
 
@@ -221,8 +221,8 @@ async fn a09_per_ip_connection_cap() {
     let (app, _s) = app_with_state(&dir, Arc::new(SystemClock)).unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
-    let limits = shelf::http::ServeLimits { per_ip: 3, ..Default::default() };
-    tokio::spawn(async move { shelf::http::serve_with(l, app, limits).await.unwrap() });
+    let limits = vault::http::ServeLimits { per_ip: 3, ..Default::default() };
+    tokio::spawn(async move { vault::http::serve_with(l, app, limits).await.unwrap() });
     let mut held = Vec::new();
     for _ in 0..3 {
         held.push(tokio::net::TcpStream::connect(addr).await.unwrap());
@@ -254,11 +254,11 @@ async fn a09_per_ip_connection_cap() {
 #[test]
 fn a10_public_bind_warns_and_spoofed_forwarding_headers_do_not_change_the_ip() {
     let open = Config::parse("").unwrap();
-    assert_eq!(shelf::config::public_warnings("0.0.0.0:8787", &open).len(), 2);
-    assert!(shelf::config::public_warnings("127.0.0.1:8787", &open).is_empty());
-    assert!(shelf::config::public_warnings("[::1]:8787", &open).is_empty());
+    assert_eq!(vault::config::public_warnings("0.0.0.0:8787", &open).len(), 2);
+    assert!(vault::config::public_warnings("127.0.0.1:8787", &open).is_empty());
+    assert!(vault::config::public_warnings("[::1]:8787", &open).is_empty());
     let safe = Config::parse("trust_proxy = [\"10.0.0.1\"]\npublic_https = true\n[peer]\nhost = \"notes.example.com\"\n").unwrap();
-    assert!(shelf::config::public_warnings("0.0.0.0:8787", &safe).is_empty());
+    assert!(vault::config::public_warnings("0.0.0.0:8787", &safe).is_empty());
 
     use axum::http::HeaderMap;
     let peer = |s: &str| Some(s.parse::<std::net::SocketAddr>().unwrap());
@@ -266,28 +266,28 @@ fn a10_public_bind_warns_and_spoofed_forwarding_headers_do_not_change_the_ip() {
     h.append("x-forwarded-for", "6.6.6.6".parse().unwrap());
     h.append("cf-connecting-ip", "7.7.7.7".parse().unwrap());
     // Untrusted peer: all headers ignored.
-    assert_eq!(shelf::util::client_ip(&safe.trust_proxy, &h, peer("203.0.113.9:1")), "203.0.113.9");
+    assert_eq!(vault::util::client_ip(&safe.trust_proxy, &h, peer("203.0.113.9:1")), "203.0.113.9");
     // No proxies configured: ignored.
-    assert_eq!(shelf::util::client_ip(&open.trust_proxy, &h, peer("10.0.0.1:1")), "10.0.0.1");
+    assert_eq!(vault::util::client_ip(&open.trust_proxy, &h, peer("10.0.0.1:1")), "10.0.0.1");
     // Trusted proxy: the right-most untrusted hop, never a spoofed left one.
     let mut h = HeaderMap::new();
     h.append("x-forwarded-for", "6.6.6.6, 198.51.100.7".parse().unwrap());
     h.append("x-forwarded-for", "10.0.0.1".parse().unwrap());
-    assert_eq!(shelf::util::client_ip(&safe.trust_proxy, &h, peer("10.0.0.1:1")), "198.51.100.7");
+    assert_eq!(vault::util::client_ip(&safe.trust_proxy, &h, peer("10.0.0.1:1")), "198.51.100.7");
     let mut h = HeaderMap::new();
     h.append("x-forwarded-for", "2001:db8::1".parse().unwrap());
-    assert_eq!(shelf::util::client_ip(&safe.trust_proxy, &h, peer("10.0.0.1:1")), "2001:db8::1");
+    assert_eq!(vault::util::client_ip(&safe.trust_proxy, &h, peer("10.0.0.1:1")), "2001:db8::1");
 }
 
 // 11
 #[tokio::test]
 async fn a11_duplicate_cookies_are_handled_safely() {
     let dir = web_setup("p6a_11");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let good = login(&app, "alice", PW, "10.74.0.1").await;
     for cookie in [
-        format!("shelf_session=attacker-guess; {good}"),
-        format!("{good}; shelf_session=attacker-guess"),
+        format!("vault_session=attacker-guess; {good}"),
+        format!("{good}; vault_session=attacker-guess"),
     ] {
         let r = send(&app, "GET", "/view/", &[("cookie", cookie)], "").await;
         assert!(r.status.as_u16() < 500, "{}", r.status);
@@ -296,7 +296,7 @@ async fn a11_duplicate_cookies_are_handled_safely() {
     let body = format!("username=alice&password={PW}&csrf=forged");
     let r = send(&app, "POST", "/login", &[
         ("content-type", "application/x-www-form-urlencoded".into()),
-        ("cookie", format!("shelf_csrf={CSRF}; shelf_csrf=other")),
+        ("cookie", format!("vault_csrf={CSRF}; vault_csrf=other")),
         ("x-forwarded-for", "10.74.0.2".into()),
     ], &body).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
@@ -307,9 +307,9 @@ async fn a11_duplicate_cookies_are_handled_safely() {
 #[test]
 fn a12_private_modes() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = shelf_tmp("p6a_12").join("fresh");
-    let store = shelf::store::Store::open(&dir).unwrap();
-    let cfg = Config::parse(&format!("[[users]]\nname=\"a\"\n[[tokens]]\nlabel=\"t\"\nuser=\"a\"\nsha256=\"{}\"\ngrants=[{{folder=\"p\",access=\"readwrite\"}}]\n", shelf::config::hash_token("x"))).unwrap();
+    let dir = vault_tmp("p6a_12").join("fresh");
+    let store = vault::store::Store::open(&dir).unwrap();
+    let cfg = Config::parse(&format!("[[users]]\nname=\"a\"\n[[tokens]]\nlabel=\"t\"\nuser=\"a\"\nsha256=\"{}\"\ngrants=[{{folder=\"p\",access=\"readwrite\"}}]\n", vault::config::hash_token("x"))).unwrap();
     let tok = cfg.tokens[0].clone();
     store.write(&tok, "p/sub/x.md", "hi", false, None).unwrap();
     store.delete(&tok, "p/sub/x.md").unwrap();
@@ -324,7 +324,7 @@ fn a12_private_modes() {
     assert_eq!(mode(trashed), 0o600);
 }
 
-fn shelf_tmp(name: &str) -> std::path::PathBuf {
+fn vault_tmp(name: &str) -> std::path::PathBuf {
     let d = test_root().join(name);
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -335,20 +335,20 @@ fn shelf_tmp(name: &str) -> std::path::PathBuf {
 #[test]
 fn a13_concurrent_config_writers_never_leave_a_broken_file_or_resurrect_a_token() {
     let dir = setup("p6a_13");
-    let path = dir.join("shelf.toml");
+    let path = dir.join("vault.toml");
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader = {
         let (path, stop) = (path.clone(), stop.clone());
         std::thread::spawn(move || {
             let mut n = 0;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                Config::load(&path).expect("shelf.toml parses at every moment");
+                Config::load(&path).expect("vault.toml parses at every moment");
                 n += 1;
             }
             n
         })
     };
-    let h = shelf::auth::hash_password(PW).unwrap();
+    let h = vault::auth::hash_password(PW).unwrap();
     let writers: Vec<_> = (0..2)
         .map(|w| {
             let (path, h) = (path.clone(), h.clone());
@@ -386,22 +386,22 @@ async fn a14_share_cap_generic_errors_and_encoded_urls() {
     seed(&dir, "projects/a?b#c.md", "# odd name\n");
     let (app, state) = app_with_state(&dir, Arc::new(SystemClock)).unwrap();
     let tok = alice_token(&state);
-    let v = shelf::share::create(&state.store, &tok, "projects/a?b#c.md", None, false).unwrap();
+    let v = vault::share::create(&state.store, &tok, "projects/a?b#c.md", None, false).unwrap();
     let url = v["url"].as_str().unwrap().to_string();
     assert!(!url.contains('#') && !url.split('?').next().unwrap().contains('?'), "{url}");
     let r = send(&app, "GET", &url, &[("x-forwarded-for", "10.75.0.1".into())], "").await;
     assert_eq!(r.status, StatusCode::OK, "{url}: {}", r.body);
     for _ in 0..600 {
-        if shelf::share::create(&state.store, &tok, "projects/a.md", None, false).is_err() {
+        if vault::share::create(&state.store, &tok, "projects/a.md", None, false).is_err() {
             break;
         }
     }
-    let e = shelf::share::create(&state.store, &tok, "projects/a.md", None, false).unwrap_err();
+    let e = vault::share::create(&state.store, &tok, "projects/a.md", None, false).unwrap_err();
     assert_eq!(e.code(), "too_large");
     // A corrupt shares file gives a generic error, no TOML text.
     let sp = dir.join("shares.toml");
     std::fs::write(&sp, "[[shares]]\nid = \"SECRET-TOML-TEXT\nbroken = = =\n").unwrap();
-    let e = shelf::share::list(&state.store, &tok).unwrap_err();
+    let e = vault::share::list(&state.store, &tok).unwrap_err();
     assert!(!e.message.contains("SECRET-TOML-TEXT") && !e.message.contains("="), "{}", e.message);
 }
 
@@ -428,7 +428,7 @@ async fn a16_viewer_escapes_hostile_content_and_sets_csp() {
     seed(&dir, "projects/x.md", &format!("---\ntitle: \"><script>alert(2)</script>\n---\n{hostile}\n"));
     seed(&dir, "projects/q\"<b>.md", "# ok\n");
     seed(&dir, "projects/f\"<i>/n.md", "# ok\n");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let c = login(&app, "alice", PW, "10.76.0.1").await;
     let pages = ["/view/projects/x.md", "/view/projects/", "/view/", "/view/?q=%3Cscript%3E", "/view/projects/x.md?raw=1"];
     for p in pages {
@@ -453,7 +453,7 @@ async fn a17_mcp_protocol_edge_cases_never_panic() {
     let dir = web_setup("p6a_17");
     let (_app, state) = app_with_state(&dir, Arc::new(SystemClock)).unwrap();
     let tok = alice_token(&state);
-    let run = |body: String| shelf::mcp::handle_authed(&state, &tok, body.as_bytes(), "127.0.0.1", Duration::from_secs(5));
+    let run = |body: String| vault::mcp::handle_authed(&state, &tok, body.as_bytes(), "127.0.0.1", Duration::from_secs(5));
     // Empty batch: invalid request.
     let out = run("[]".into()).unwrap().unwrap();
     assert_eq!(out["error"]["code"], -32600, "{out}");

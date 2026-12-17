@@ -1,7 +1,7 @@
-//! Shelf: single-server notes core. Markdown files on disk are the source of truth.
+//! Vault: single-server notes core. Markdown files on disk are the source of truth.
 //!
 //! - `paths`: client path normalization
-//! - `config`: users, hashed agent tokens, grants (`shelf.toml`)
+//! - `config`: users, hashed agent tokens, grants (`vault.toml`)
 //! - `store`: file operations, each checked against the caller's grants
 //! - `http`: axum router, `POST /api/<op>` with bearer auth and typed JSON errors
 //! - `auth`: users' passwords (argon2), login sessions, CSRF, login rate limits
@@ -35,4 +35,4 @@ pub mod util;
 pub mod view;
 pub mod webtokens;
 
-pub use error::{Result, ShelfError};
+pub use error::{Result, VaultError};

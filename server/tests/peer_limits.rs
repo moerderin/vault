@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use shelf::{
+use vault::{
     error::Kind,
     peer::limits::{FakeClock, LimitConfig, Limiter, OpClass, Rate},
 };
@@ -12,7 +12,7 @@ fn limiter() -> (Arc<FakeClock>, Limiter) {
     (clock.clone(), Limiter::new(clock, LimitConfig::default()))
 }
 
-fn retry_after(e: &shelf::error::ShelfError) -> u64 {
+fn retry_after(e: &vault::error::VaultError) -> u64 {
     assert_eq!(e.kind, Kind::RateLimited);
     assert_eq!(e.status(), 429);
     e.retry_after().expect("retry_after")

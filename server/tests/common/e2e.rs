@@ -12,7 +12,7 @@ use std::{
 
 use axum::{body::Body, http::Request, Router};
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::hash_token,
     peer::{identity::Identity, sig},
     util,
@@ -38,7 +38,7 @@ pub struct Srv {
 }
 
 pub fn tmp(label: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-e2e-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-e2e-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -49,8 +49,8 @@ pub async fn spawn(label: &str, cfg: impl FnOnce(&str) -> String) -> Srv {
     let dir = tmp(label);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
-    fs::write(dir.join("shelf.toml"), cfg(&host)).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    fs::write(dir.join("vault.toml"), cfg(&host)).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let serve = app.clone();
     tokio::spawn(async move {
         axum::serve(listener, serve.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
@@ -60,7 +60,7 @@ pub async fn spawn(label: &str, cfg: impl FnOnce(&str) -> String) -> Srv {
 
 /// S1 config: users alice and carol (root scope, so the alias is the only barrier), an admin.
 pub fn s1_cfg(host: &str, extra: &str) -> String {
-    let h = shelf::auth::hash_password(PW).unwrap();
+    let h = vault::auth::hash_password(PW).unwrap();
     format!(
         r#"trust_proxy = ["127.0.0.1"]
 
@@ -128,7 +128,7 @@ impl Default for S2Cfg {
 
 impl S2Cfg {
     pub fn text(&self, host: &str) -> String {
-        let h = shelf::auth::hash_password(PW).unwrap();
+        let h = vault::auth::hash_password(PW).unwrap();
         let mut grants = String::new();
         for d in &self.delegate {
             grants.push_str(&format!("[[users.grants]]\nfolder = \"{d}\"\naccess = \"readwrite\"\ndelegate = true\n"));
@@ -193,7 +193,7 @@ grants = [{{ folder = "", access = "readwrite" }}]
     }
 
     pub fn write(&self, s2: &Srv) {
-        fs::write(s2.dir.join("shelf.toml"), self.text(&s2.host)).unwrap();
+        fs::write(s2.dir.join("vault.toml"), self.text(&s2.host)).unwrap();
     }
 }
 
@@ -279,7 +279,7 @@ impl<'a> Web<'a> {
     fn headers(&self, extra: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
         let mut v = vec![
             ("content-type", "application/x-www-form-urlencoded".to_string()),
-            ("cookie", format!("shelf_csrf={CSRF}; {}", self.session)),
+            ("cookie", format!("vault_csrf={CSRF}; {}", self.session)),
             ("x-forwarded-for", self.ip.clone()),
             ("host", self.srv.host.clone()),
         ];
@@ -339,7 +339,7 @@ pub async fn signed(srv: &Srv, op: &str, keyid_host: &str, signer: &Identity, ac
 /// `sent` replaces the body after signing (a tampered message); `created` is the signature time.
 pub async fn signed_at(srv: &Srv, op: &str, keyid_host: &str, signer: &Identity, acting: &str, nonce: &str, raw: Vec<u8>, sent: Option<Vec<u8>>, created: u64) -> Raw {
     let path = format!("/v1/peer/access/{op}");
-    let h = sig::sign_shelf_request(signer.signing_key(), keyid_host, "POST", &srv.host, &path, None, &raw, Some(acting), created, nonce).unwrap();
+    let h = sig::sign_vault_request(signer.signing_key(), keyid_host, "POST", &srv.host, &path, None, &raw, Some(acting), created, nonce).unwrap();
     let req = Request::builder()
         .method("POST")
         .uri(&path)

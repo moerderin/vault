@@ -13,7 +13,7 @@
 //! grants (`config::allows`), and `Config::authenticate` still intersects at use time, so a token
 //! cannot keep a grant its user lost.
 //!
-//! Storage and reload: the CLI rewrites `shelf.toml` under the flock `shelf.toml.lock`
+//! Storage and reload: the CLI rewrites `vault.toml` under the flock `vault.toml.lock`
 //! (`Config::lock`, load, change, `Config::save` = temp file, fsync, rename). The running server
 //! has no in-memory token table: `AppState::config()` re-reads the file on every request
 //! (cached against the file's mtime, ctime, size and inode), so a rename is seen at once and no
@@ -21,8 +21,8 @@
 //! mutex `CONFIG_REWRITE`, then the file lock, load, change, save) and the new or revoked token
 //! applies on the next request. Tokens made here are stored under the label
 //! `web/<user>/<label>`, so labels are unique per user while the file keeps its global
-//! uniqueness, and they show up in `shelf list-tokens` and can be revoked with
-//! `shelf revoke-token` like any other.
+//! uniqueness, and they show up in `vault list-tokens` and can be revoked with
+//! `vault revoke-token` like any other.
 //!
 //! Limits: at most 20 unexpired tokens per user (CLI-made ones count), at most 10 creations per
 //! user per hour, and the password check goes through the login throttle under its own key
@@ -44,7 +44,7 @@ use crate::{
     audit,
     auth::{self, csrf_ok, now_ms, session_user, CONFIG_REWRITE},
     config::{allows, hash_token, now_secs, Access, Config, Grant, Token},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     http::{AppState, Peer},
     paths,
     util::{b64url, ip_bucket, random_bytes, rfc3339},
@@ -282,7 +282,7 @@ fn create(state: &AppState, user: &str, w: &Wanted) -> Result<Created> {
         return Ok(Created::WrongPassword);
     }
     let _g = CONFIG_REWRITE.lock().unwrap_or_else(|p| p.into_inner());
-    let path = state.data_dir.join("shelf.toml");
+    let path = state.data_dir.join("vault.toml");
     let _lock = Config::lock(&path)?;
     let mut cfg = Config::load(&path)?;
     let Some(u) = cfg.user(user).filter(|u| u.is_active()) else {
@@ -301,6 +301,9 @@ fn create(state: &AppState, user: &str, w: &Wanted) -> Result<Created> {
             Err(_) => return Ok(Created::Refused(StatusCode::BAD_REQUEST, "that folder name is not valid".into())),
         };
         let g = Grant { folder, access: w.access };
+        if let Err(m) = crate::config::check_home_grant(&cfg, user, &g.folder) {
+            return Ok(Created::Refused(StatusCode::FORBIDDEN, m));
+        }
         if !allows(&owner, &g) {
             return Ok(Created::Refused(
                 StatusCode::FORBIDDEN,
@@ -320,8 +323,8 @@ fn create(state: &AppState, user: &str, w: &Wanted) -> Result<Created> {
     if recent_creates(user, now) >= CREATES_PER_HOUR {
         return Ok(Created::Refused(StatusCode::TOO_MANY_REQUESTS, "too many tokens created in the last hour; try again later".into()));
     }
-    let token = format!("shelf_at_{}", b64url(&random_bytes::<32>()));
-    cfg.tokens.push(Token { label: full.clone(), user: user.to_string(), sha256: hash_token(&token), grants });
+    let token = format!("vault_at_{}", b64url(&random_bytes::<32>()));
+    cfg.tokens.push(Token { label: full.clone(), user: user.to_string(), sha256: hash_token(&token), grants, private: Default::default() });
     cfg.token_created.insert(full.clone(), now);
     if let Some(d) = w.days {
         cfg.token_expiry.insert(full, now + d * 86_400);
@@ -384,7 +387,7 @@ pub async fn create_post(State(state): State<Arc<AppState>>, peer: Peer, headers
         create(&st, &u, &w)
     })
     .await
-    .unwrap_or_else(|_| Err(ShelfError::internal("request worker failed")));
+    .unwrap_or_else(|_| Err(VaultError::internal("request worker failed")));
     // Only a wrong password counts against the throttle.
     let wrong = matches!(outcome, Ok(Created::WrongPassword));
     state.guard.lock().unwrap_or_else(|p| p.into_inner()).finish(&ip_key, &user_key, !wrong, now_ms());
@@ -426,7 +429,7 @@ pub async fn revoke_post(State(state): State<Arc<AppState>>, peer: Peer, headers
     let (st, u, l) = (state.clone(), user.clone(), label.clone());
     let done = tokio::task::spawn_blocking(move || -> Result<bool> {
         let _g = CONFIG_REWRITE.lock().unwrap_or_else(|p| p.into_inner());
-        let path = st.data_dir.join("shelf.toml");
+        let path = st.data_dir.join("vault.toml");
         let _lock = Config::lock(&path)?;
         let mut cfg = Config::load(&path)?;
         // Only the signed-in user's own tokens; any other label looks like a missing one.
@@ -441,7 +444,7 @@ pub async fn revoke_post(State(state): State<Arc<AppState>>, peer: Peer, headers
         Ok(true)
     })
     .await
-    .unwrap_or_else(|_| Err(ShelfError::internal("request worker failed")));
+    .unwrap_or_else(|_| Err(VaultError::internal("request worker failed")));
     match done {
         Ok(true) => {
             tok_audit(&state, "token.revoke", &user, Some(&label), "ok", &ip);

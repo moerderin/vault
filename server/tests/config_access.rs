@@ -1,7 +1,7 @@
 //! Step Z0: model fields for user management and access requests, config defaults, and
-//! compatibility of old and new `shelf.toml` files.
+//! compatibility of old and new `vault.toml` files.
 
-use shelf::config::{hash_token, AccessConfig, Config, UserStatus, UsersConfig};
+use vault::config::{hash_token, AccessConfig, Config, UserStatus, UsersConfig};
 
 const TOK: &str = "tok-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -82,9 +82,9 @@ x = 1
 }
 
 fn temp(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-cfgacc-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("vault-cfgacc-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
-    d.join("shelf.toml")
+    d.join("vault.toml")
 }
 
 #[test]
@@ -182,12 +182,12 @@ fn quota_fields() {
 
 #[test]
 fn reserved_names_refused() {
-    for n in ["shelf", "system", "Shelf", "SYSTEM"] {
-        assert!(shelf::config::check_user_name(n).is_err(), "{n}");
+    for n in ["vault", "system", "Vault", "SYSTEM"] {
+        assert!(vault::config::check_user_name(n).is_err(), "{n}");
         let t = format!("[[users]]\nname = \"{n}\"\n");
         assert!(Config::parse(&t).is_err(), "{n}");
     }
-    assert!(shelf::config::check_user_name("shelfy").is_ok());
+    assert!(vault::config::check_user_name("vaulty").is_ok());
 }
 
 #[test]

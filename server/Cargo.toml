@@ -1,5 +1,5 @@
 [package]
-name = "shelf"
+name = "vault"
 version = "0.1.0"
 edition = "2021"
 publish = false
@@ -8,7 +8,7 @@ publish = false
 path = "src/lib.rs"
 
 [[bin]]
-name = "shelf"
+name = "vault"
 path = "src/main.rs"
 
 [dependencies]

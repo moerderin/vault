@@ -15,9 +15,9 @@ use std::{
 use axum::{body::Body, http::Request, Router};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use shelf::{
+use vault::{
     config::Access,
-    error::{Kind, ShelfError},
+    error::{Kind, VaultError},
     peer::{client::PeerClient, identity::Identity, ops::PeerGrants, registry::Registry, sig},
     util,
 };
@@ -46,7 +46,7 @@ fn sha(bytes: &[u8]) -> String {
 }
 
 async fn owner(label: &str) -> Owner {
-    let dir = std::env::temp_dir().join(format!("shelf-ops-write-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("vault-ops-write-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&dir);
     let notes = dir.join("notes");
     for (p, text) in [
@@ -58,14 +58,14 @@ async fn owner(label: &str) -> Owner {
         fs::create_dir_all(notes.join(p).parent().unwrap()).unwrap();
         fs::write(notes.join(p), text).unwrap();
     }
-    fs::write(dir.join("shelf.toml"), "[peer]\nallow_http_loopback = true\n").unwrap();
+    fs::write(dir.join("vault.toml"), "[peer]\nallow_http_loopback = true\n").unwrap();
     // The grantee's server is a known, active peer.
     let now = util::now_secs();
     let mut reg = Registry::default();
     reg.add_pending(PEER, &grantee_identity().public_b64(), None, &[], now - 100).unwrap();
     reg.approve(PEER, "test", now - 90).unwrap();
     reg.save(&dir).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let serve = app.clone();
@@ -84,7 +84,7 @@ impl Owner {
         id
     }
 
-    async fn call(&self, who: &str, op: &str, body: Value) -> Result<Value, ShelfError> {
+    async fn call(&self, who: &str, op: &str, body: Value) -> Result<Value, VaultError> {
         self.client.call_url(&self.url, op, who, &body).await
     }
 
@@ -93,7 +93,7 @@ impl Owner {
     async fn raw(&self, op: &str, acting: &str, nonce: &str, body: &Value) -> (u16, Value) {
         let path = format!("/v1/peer/op/{op}");
         let raw = body.to_string();
-        let h = sig::sign_shelf_request(grantee_identity().signing_key(), PEER, "POST", &self.host, &path, None, raw.as_bytes(), Some(acting), util::now_secs(), nonce).unwrap();
+        let h = sig::sign_vault_request(grantee_identity().signing_key(), PEER, "POST", &self.host, &path, None, raw.as_bytes(), Some(acting), util::now_secs(), nonce).unwrap();
         let req = Request::builder()
             .method("POST")
             .uri(&path)
@@ -121,7 +121,7 @@ fn exists(o: &Owner, rel: &str) -> bool {
     o.dir.join("notes").join(rel).exists()
 }
 
-fn detail<'a>(e: &'a ShelfError, k: &str) -> Option<&'a Value> {
+fn detail<'a>(e: &'a VaultError, k: &str) -> Option<&'a Value> {
     e.details.as_ref().and_then(|d| d.get(k))
 }
 
@@ -182,7 +182,7 @@ async fn write_conditions_absent_checksum_and_unconditional() {
     assert_eq!(read_disk(&o, p), "v2\n");
     // ... and allowed once the owner's admin allows it.
     let mut t = PeerGrants::load(&o.dir).unwrap();
-    t.unconditional_write = shelf::peer::ops::UnconditionalWrite::parse("allow").unwrap();
+    t.unconditional_write = vault::peer::ops::UnconditionalWrite::parse("allow").unwrap();
     t.save(&o.dir).unwrap();
     o.call(BRO, "write", json!({"path": p, "content": "forced"})).await.unwrap();
     assert_eq!(read_disk(&o, p), "forced");

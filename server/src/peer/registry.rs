@@ -14,7 +14,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     peer::identity,
     util,
 };
@@ -59,7 +59,7 @@ impl PeerStatus {
             "active" => Ok(PeerStatus::Active),
             "revoked" => Ok(PeerStatus::Revoked),
             "introduced" => Ok(PeerStatus::Introduced),
-            other => Err(ShelfError::bad_request(format!(
+            other => Err(VaultError::bad_request(format!(
                 "unknown status {other:?}; valid options: {}",
                 Self::OPTIONS.join(", ")
             ))),
@@ -91,7 +91,7 @@ impl InviteExpiry {
             "1h" => Ok(InviteExpiry::OneHour),
             "6h" => Ok(InviteExpiry::SixHours),
             "24h" => Ok(InviteExpiry::TwentyFourHours),
-            other => Err(ShelfError::bad_request(format!(
+            other => Err(VaultError::bad_request(format!(
                 "unknown invite expiry {other:?}; valid options: {}",
                 Self::OPTIONS.join(", ")
             ))),
@@ -164,9 +164,9 @@ pub struct Registry {
     pub invites: Vec<Invite>,
 }
 
-fn storage_err(path: &Path, e: impl std::fmt::Display) -> ShelfError {
-    eprintln!("shelf: peers registry {}: {e}", path.display());
-    ShelfError::internal("storage error")
+fn storage_err(path: &Path, e: impl std::fmt::Display) -> VaultError {
+    eprintln!("vault: peers registry {}: {e}", path.display());
+    VaultError::internal("storage error")
 }
 
 /// `[a-z0-9-]{2,32}`, the shape of user names and aliases.
@@ -276,7 +276,7 @@ impl Registry {
     }
 
     fn peer_mut(&mut self, name: &str) -> Result<&mut Peer> {
-        self.peers.iter_mut().find(|p| p.name == name).ok_or_else(|| ShelfError::not_found(format!("no peer named {name}")))
+        self.peers.iter_mut().find(|p| p.name == name).ok_or_else(|| VaultError::not_found(format!("no peer named {name}")))
     }
 
     // ---- invites --------------------------------------------------------------------------
@@ -306,12 +306,12 @@ impl Registry {
         let pos = self.invites.iter().position(|i| i.nonce_hash == h);
         let Some(pos) = pos else {
             self.prune_invites(now);
-            return Err(ShelfError::forbidden("invite is unknown or already used"));
+            return Err(VaultError::forbidden("invite is unknown or already used"));
         };
         let inv = self.invites.remove(pos);
         self.prune_invites(now);
         if inv.expires_at <= now {
-            return Err(ShelfError::forbidden("invite has expired"));
+            return Err(VaultError::forbidden("invite has expired"));
         }
         Ok(())
     }
@@ -321,13 +321,13 @@ impl Registry {
     /// Check an alias: shape, not equal to a local user name, not used by another peer.
     pub fn check_alias(&self, alias: &str, local_users: &[String], except_peer: Option<&str>) -> Result<()> {
         if !valid_alias(alias) {
-            return Err(ShelfError::bad_request("alias must be 2-32 characters of a-z, 0-9 and -"));
+            return Err(VaultError::bad_request("alias must be 2-32 characters of a-z, 0-9 and -"));
         }
         if local_users.iter().any(|u| u == alias) {
-            return Err(ShelfError::conflict(format!("alias {alias:?} is the name of a local user")));
+            return Err(VaultError::conflict(format!("alias {alias:?} is the name of a local user")));
         }
         if self.peers.iter().any(|p| p.alias == alias && Some(p.name.as_str()) != except_peer) {
-            return Err(ShelfError::conflict(format!("alias {alias:?} is already used by another peer")));
+            return Err(VaultError::conflict(format!("alias {alias:?} is already used by another peer")));
         }
         Ok(())
     }
@@ -338,7 +338,7 @@ impl Registry {
     /// (`key_mismatch` otherwise); the same key again is a conflict.
     pub fn add_pending(&mut self, name: &str, public: &str, alias: Option<&str>, local_users: &[String], now: u64) -> Result<&Peer> {
         if !valid_peer_name(name) {
-            return Err(ShelfError::bad_request("peer name must be a lowercase DNS host"));
+            return Err(VaultError::bad_request("peer name must be a lowercase DNS host"));
         }
         let key = identity::decode_public(public)?;
         let public = base64_url(&key.to_bytes());
@@ -350,9 +350,9 @@ impl Registry {
         let revoked_idx = match self.peer(name) {
             Some(p) if p.status != PeerStatus::Revoked => {
                 if p.public != public {
-                    return Err(ShelfError::key_mismatch(format!("peer {name} is already known with a different key")).with_peer(name));
+                    return Err(VaultError::key_mismatch(format!("peer {name} is already known with a different key")).with_peer(name));
                 }
-                return Err(ShelfError::conflict(format!("peer {name} is already {}", p.status.as_str())));
+                return Err(VaultError::conflict(format!("peer {name} is already {}", p.status.as_str())));
             }
             Some(_) => self.peers.iter().position(|p| p.name == name),
             None => None,
@@ -391,16 +391,16 @@ impl Registry {
     /// unchanged; a different key is `key_mismatch`. A revoked peer cannot be introduced again.
     pub fn add_introduced(&mut self, name: &str, public: &str, alias: Option<&str>, local_users: &[String], for_user: &str, via: &str, now: u64) -> Result<&Peer> {
         if !valid_peer_name(name) {
-            return Err(ShelfError::bad_request("peer name must be a lowercase DNS host"));
+            return Err(VaultError::bad_request("peer name must be a lowercase DNS host"));
         }
         let key = identity::decode_public(public)?;
         let public = base64_url(&key.to_bytes());
         if let Some(p) = self.peer(name) {
             if p.status == PeerStatus::Revoked {
-                return Err(ShelfError::forbidden(format!("peer {name} is revoked")).with_peer(name));
+                return Err(VaultError::forbidden(format!("peer {name} is revoked")).with_peer(name));
             }
             if p.public != public {
-                return Err(ShelfError::key_mismatch(format!("peer {name} is already known with a different key")).with_peer(name));
+                return Err(VaultError::key_mismatch(format!("peer {name} is already known with a different key")).with_peer(name));
             }
             return Ok(self.peer(name).expect("exists"));
         }
@@ -440,7 +440,7 @@ impl Registry {
     pub fn approve(&mut self, name: &str, by: &str, now: u64) -> Result<&Peer> {
         let p = self.peer_mut(name)?;
         if !matches!(p.status, PeerStatus::Pending | PeerStatus::Introduced) {
-            return Err(ShelfError::conflict(format!("peer {name} is {}, only pending or introduced peers can be approved", p.status.as_str())));
+            return Err(VaultError::conflict(format!("peer {name} is {}, only pending or introduced peers can be approved", p.status.as_str())));
         }
         p.status = PeerStatus::Active;
         p.alias_scope = None;
@@ -453,7 +453,7 @@ impl Registry {
     pub fn revoke(&mut self, name: &str) -> Result<&Peer> {
         let p = self.peer_mut(name)?;
         if p.status == PeerStatus::Revoked {
-            return Err(ShelfError::conflict(format!("peer {name} is already revoked")));
+            return Err(VaultError::conflict(format!("peer {name} is already revoked")));
         }
         p.status = PeerStatus::Revoked;
         Ok(self.peer(name).expect("exists"))
@@ -461,7 +461,7 @@ impl Registry {
 
     /// Change a peer's local alias.
     pub fn set_alias(&mut self, name: &str, alias: &str, local_users: &[String]) -> Result<()> {
-        self.peer(name).ok_or_else(|| ShelfError::not_found(format!("no peer named {name}")))?;
+        self.peer(name).ok_or_else(|| VaultError::not_found(format!("no peer named {name}")))?;
         self.check_alias(alias, local_users, Some(name))?;
         self.peer_mut(name)?.alias = alias.to_string();
         Ok(())
@@ -479,11 +479,11 @@ impl Registry {
         let key = identity::decode_public(new_public)?;
         let p = self.peer_mut(name)?;
         if !matches!(p.status, PeerStatus::Active | PeerStatus::Introduced) {
-            return Err(ShelfError::conflict(format!("peer {name} is {}, only active or introduced peers can rotate", p.status.as_str())));
+            return Err(VaultError::conflict(format!("peer {name} is {}, only active or introduced peers can rotate", p.status.as_str())));
         }
         let new_b64 = base64_url(&key.to_bytes());
         if new_b64 == p.public {
-            return Err(ShelfError::conflict("new key equals the current key"));
+            return Err(VaultError::conflict("new key equals the current key"));
         }
         p.key_history.push(KeyRecord {
             public: std::mem::replace(&mut p.public, new_b64),

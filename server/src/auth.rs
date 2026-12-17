@@ -6,7 +6,7 @@
 //!   The body is capped at 8 KiB.
 //! - Every successful login gets a new random session id (no fixation): any session cookie the
 //!   request carried is dropped first. Only sha256(id) is stored.
-//! - Session cookie: `shelf_session`, HttpOnly, SameSite=Lax, Secure when https. A session ends
+//! - Session cookie: `vault_session`, HttpOnly, SameSite=Lax, Secure when https. A session ends
 //!   after 8 h without use or 14 days after login (both configurable), when the user's password
 //!   hash changes, when the user is removed, and at logout (deleted server-side).
 //! - Throttling (X2a/PH1, X6a), in memory: an attempt slot is RESERVED under one lock before any
@@ -50,14 +50,14 @@ use serde_json::json;
 use crate::{
     audit,
     config::{ct_eq, sha256_hex, Config},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     http::{AppState, Peer, Session, MAP_CAP},
     util::{b64url, cookie_value, ip_bucket, is_https, now_secs, random_bytes, rfc3339},
     view,
 };
 
-pub const SESSION_COOKIE: &str = "shelf_session";
-pub const CSRF_COOKIE: &str = "shelf_csrf";
+pub const SESSION_COOKIE: &str = "vault_session";
+pub const CSRF_COOKIE: &str = "vault_csrf";
 pub const SESSION_TTL: u64 = 14 * 86_400;
 pub const MIN_PASSWORD_LEN: usize = 8;
 /// Failures in the window that are free; the next one starts the delay.
@@ -92,11 +92,11 @@ fn argon2() -> Argon2<'static> {
 /// parameters are part of the string.
 pub fn hash_password(password: &str) -> Result<String> {
     let salt = SaltString::encode_b64(&random_bytes::<16>())
-        .map_err(|e| ShelfError::internal(format!("salt: {e}")))?;
+        .map_err(|e| VaultError::internal(format!("salt: {e}")))?;
     argon2()
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
-        .map_err(|e| ShelfError::internal(format!("hash: {e}")))
+        .map_err(|e| VaultError::internal(format!("hash: {e}")))
 }
 
 /// Verify against a PHC string. The parameters come from the hash itself, so hashes made with
@@ -515,18 +515,18 @@ pub fn save_sessions(data_dir: &Path, map: &HashMap<String, Session>) {
         fs::rename(&tmp, data_dir.join("sessions.json"))
     })();
     if let Err(e) = result {
-        eprintln!("shelf: cannot save sessions: {e}");
+        eprintln!("vault: cannot save sessions: {e}");
     }
 }
 
 /// Serializes the config rewrite done by a rehash.
 pub(crate) static CONFIG_REWRITE: Mutex<()> = Mutex::new(());
 
-/// Replace `old` by `new` as `user`'s password hash in `shelf.toml`, only if the file still
+/// Replace `old` by `new` as `user`'s password hash in `vault.toml`, only if the file still
 /// holds `old` (a concurrent `set-password` wins). Failures are logged, never fatal.
 pub(crate) fn store_rehash(data_dir: &Path, user: &str, old: &str, new: &str) -> bool {
     let _g = CONFIG_REWRITE.lock().unwrap_or_else(|p| p.into_inner());
-    let path = data_dir.join("shelf.toml");
+    let path = data_dir.join("vault.toml");
     let result = (|| -> Result<bool> {
         let _lock = Config::lock(&path)?;
         let mut cfg = Config::load(&path)?;
@@ -541,7 +541,7 @@ pub(crate) fn store_rehash(data_dir: &Path, user: &str, old: &str, new: &str) ->
     match result {
         Ok(done) => done,
         Err(e) => {
-            eprintln!("shelf: cannot store rehashed password for {user}: {}", e.message);
+            eprintln!("vault: cannot store rehashed password for {user}: {}", e.message);
             false
         }
     }
@@ -906,7 +906,7 @@ pub async fn password_post(
         change_password(&st, &u, &cur, &new, &session_id)
     })
     .await;
-    let outcome = outcome.unwrap_or_else(|_| Err(ShelfError::internal("request worker failed")));
+    let outcome = outcome.unwrap_or_else(|_| Err(VaultError::internal("request worker failed")));
     let ok = matches!(outcome, Ok(PwOutcome::Changed));
     state.guard.lock().unwrap_or_else(|p| p.into_inner()).finish(&ip_key, &user_key, ok, now_ms());
     match outcome {

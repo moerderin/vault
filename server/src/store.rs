@@ -30,11 +30,11 @@ use serde::Serialize;
 
 use crate::{
     config::{sha256_hex, Access, Grant, Token},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     note, paths, status,
 };
 
-/// Largest note Shelf will write or serve (2 MiB). Larger files made outside Shelf are
+/// Largest note Vault will write or serve (2 MiB). Larger files made outside Vault are
 /// reported as `too_large` by `read` and skipped by search and link resolution.
 pub const MAX_NOTE_BYTES: usize = 2 * 1024 * 1024;
 /// Message shared by every "this path cannot be used" case reached through a symlink, so a
@@ -48,7 +48,7 @@ const USAGE_TTL: Duration = Duration::from_secs(30);
 /// Entries looked at when measuring a user's usage.
 const USAGE_MAX_ENTRIES: usize = 500_000;
 
-/// Limits that depend on the config (`shelf.toml`), set by the server on every config load
+/// Limits that depend on the config (`vault.toml`), set by the server on every config load
 /// and defaulted for a bare `Store` (SR6 #6, #8).
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -178,8 +178,8 @@ fn read_capped(max: usize, abs: &Path, rel: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn too_large(max: usize, rel: &str) -> ShelfError {
-    ShelfError::too_large(format!("note '{rel}' is larger than {}", fmt_limit(max)))
+fn too_large(max: usize, rel: &str) -> VaultError {
+    VaultError::too_large(format!("note '{rel}' is larger than {}", fmt_limit(max)))
 }
 
 /// `2 MiB` for whole MiB, else `N KiB`.
@@ -404,8 +404,15 @@ pub struct WhoAmI {
 }
 
 /// Highest access any grant gives to `rel`, if any covers it.
-pub(crate) fn access_for(grants: &[Grant], rel: &str) -> Option<Access> {
-    grants
+///
+/// Private homes: a path inside another user's home has no access whatever the grants say
+/// (`Private::blocks`). Every read, list, search, find and write check goes through here.
+pub(crate) fn access_for(token: &Token, rel: &str) -> Option<Access> {
+    if token.private.blocks(rel) {
+        return None;
+    }
+    token
+        .grants
         .iter()
         .filter(|g| paths::covers(&g.folder, rel))
         .map(|g| g.access)
@@ -413,13 +420,13 @@ pub(crate) fn access_for(grants: &[Grant], rel: &str) -> Option<Access> {
 }
 
 fn require(token: &Token, rel: &str, need: Access) -> Result<()> {
-    match access_for(&token.grants, rel) {
+    match access_for(token, rel) {
         Some(have) if have >= need => Ok(()),
-        Some(_) => Err(ShelfError::forbidden(format!(
+        Some(_) => Err(VaultError::forbidden(format!(
             "token '{}' is read-only for '{rel}'",
             token.label
         ))),
-        None => Err(ShelfError::forbidden(format!(
+        None => Err(VaultError::forbidden(format!(
             "token '{}' has no grant covering '{rel}'",
             token.label
         ))),
@@ -428,7 +435,8 @@ fn require(token: &Token, rel: &str, need: Access) -> Result<()> {
 
 /// A folder is visible if it is inside a grant or is an ancestor of one.
 pub(crate) fn visible_dir(token: &Token, rel: &str) -> bool {
-    token.grants.iter().any(|g| paths::related(rel, &g.folder))
+    !token.private.hides_dir(rel)
+        && token.grants.iter().any(|g| paths::related(rel, &g.folder))
 }
 
 /// `create_dir_all` with mode 0700 for every folder it creates (SR6 #12). Existing folders keep
@@ -445,14 +453,14 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn write_atomic(abs: &Path, bytes: &[u8]) -> Result<()> {
     let parent = abs
         .parent()
-        .ok_or_else(|| ShelfError::internal("note has no parent folder"))?;
+        .ok_or_else(|| VaultError::internal("note has no parent folder"))?;
     create_private_dirs(parent)?;
     let name = abs
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| ShelfError::internal("note name is not UTF-8"))?;
+        .ok_or_else(|| VaultError::internal("note name is not UTF-8"))?;
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.{}.{n}.shelf-tmp", std::process::id()));
+    let tmp = parent.join(format!(".{name}.{}.{n}.vault-tmp", std::process::id()));
     let result = (|| -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
@@ -474,7 +482,7 @@ pub(crate) fn write_atomic(abs: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Total size of regular files under `dir` (no symlinks, no dot-names), looking at no more
 /// than `USAGE_MAX_ENTRIES` entries in all.
-fn dir_bytes(dir: &Path, seen: &mut usize) -> u64 {
+fn dir_bytes(dir: &Path, rel: &str, private: &crate::config::Private, seen: &mut usize) -> u64 {
     let Ok(rd) = fs::read_dir(dir) else { return 0 };
     let mut total = 0;
     for ent in rd.flatten() {
@@ -487,7 +495,12 @@ fn dir_bytes(dir: &Path, seen: &mut usize) -> u64 {
         }
         let Ok(ft) = ent.file_type() else { continue };
         if ft.is_dir() {
-            total += dir_bytes(&ent.path(), seen);
+            // Other users' private homes do not count against this principal (and are not read).
+            let child = paths::join(rel, ent.file_name().to_str().unwrap_or(""));
+            if private.hides_dir(&child) {
+                continue;
+            }
+            total += dir_bytes(&ent.path(), &child, private, seen);
         } else if ft.is_file() {
             total += ent.metadata().map(|m| m.len()).unwrap_or(0);
         }
@@ -592,7 +605,7 @@ impl Store {
         let mut seen = 0usize;
         let total: u64 = folders
             .iter()
-            .map(|f| dir_bytes(&if f.is_empty() { self.root.clone() } else { self.root.join(f) }, &mut seen))
+            .map(|f| dir_bytes(&if f.is_empty() { self.root.clone() } else { self.root.join(f) }, f, &token.private, &mut seen))
             .sum();
         self.usage.lock().unwrap_or_else(|e| e.into_inner()).insert(token.user.clone(), (Instant::now(), total));
         total
@@ -610,7 +623,7 @@ impl Store {
         }
         let used = self.usage_of(token);
         if used.saturating_add(growth) > quota {
-            return Err(ShelfError::quota_exceeded(format!(
+            return Err(VaultError::quota_exceeded(format!(
                 "storage quota reached for user '{}': {} KiB used of {} KiB; delete notes or ask the admin to raise quota_mb",
                 token.user,
                 used / 1024,
@@ -648,14 +661,14 @@ impl Store {
     fn rel_of(&self, abs: &Path) -> Result<String> {
         let rest = abs
             .strip_prefix(&self.root)
-            .map_err(|_| ShelfError::forbidden(NOT_ACCESSIBLE))?;
+            .map_err(|_| VaultError::forbidden(NOT_ACCESSIBLE))?;
         let mut parts: Vec<&str> = Vec::new();
         for c in rest.components() {
             match c {
                 Component::Normal(s) => parts.push(
-                    s.to_str().ok_or_else(|| ShelfError::forbidden(NOT_ACCESSIBLE))?,
+                    s.to_str().ok_or_else(|| VaultError::forbidden(NOT_ACCESSIBLE))?,
                 ),
-                _ => return Err(ShelfError::internal("unexpected path component")),
+                _ => return Err(VaultError::internal("unexpected path component")),
             }
         }
         Ok(parts.join("/"))
@@ -668,13 +681,13 @@ impl Store {
         let mut probe = lexical.clone();
         while fs::symlink_metadata(&probe).is_err() {
             if !probe.pop() || !probe.starts_with(&self.root) {
-                return Err(ShelfError::internal("cannot resolve path under notes root"));
+                return Err(VaultError::internal("cannot resolve path under notes root"));
             }
         }
         let anchor = fs::canonicalize(&probe)
-            .map_err(|_| ShelfError::forbidden(NOT_ACCESSIBLE))?;
+            .map_err(|_| VaultError::forbidden(NOT_ACCESSIBLE))?;
         if !anchor.starts_with(&self.root) {
-            return Err(ShelfError::forbidden(NOT_ACCESSIBLE));
+            return Err(VaultError::forbidden(NOT_ACCESSIBLE));
         }
         let target = match lexical.strip_prefix(&probe) {
             Ok(rest) if !rest.as_os_str().is_empty() => anchor.join(rest),
@@ -689,7 +702,7 @@ impl Store {
         require(token, rel, need)?;
         let (abs, canon) = self.locate(rel)?;
         if canon != rel {
-            require(token, &canon, need).map_err(|_| ShelfError::forbidden(NOT_ACCESSIBLE))?;
+            require(token, &canon, need).map_err(|_| VaultError::forbidden(NOT_ACCESSIBLE))?;
         }
         Ok(abs)
     }
@@ -697,14 +710,14 @@ impl Store {
     /// Checked target for a folder operation (list, search).
     pub(crate) fn dir_target(&self, token: &Token, rel: &str) -> Result<PathBuf> {
         if !visible_dir(token, rel) {
-            return Err(ShelfError::forbidden(format!(
+            return Err(VaultError::forbidden(format!(
                 "token '{}' has no grant covering folder '{rel}'",
                 token.label
             )));
         }
         let (abs, canon) = self.locate(rel)?;
         if !visible_dir(token, &canon) {
-            return Err(ShelfError::forbidden(NOT_ACCESSIBLE));
+            return Err(VaultError::forbidden(NOT_ACCESSIBLE));
         }
         Ok(abs)
     }
@@ -714,7 +727,7 @@ impl Store {
         let name = victim
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| ShelfError::internal("note name is not UTF-8"))?;
+            .ok_or_else(|| VaultError::internal("note name is not UTF-8"))?;
         create_private_dirs(&self.trash_dir)?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -784,21 +797,21 @@ impl Store {
     pub fn share_target(&self, token: &Token, path: &str) -> Result<(String, &'static str)> {
         let rel = paths::normalize(path)?;
         if rel.is_empty() {
-            return Err(ShelfError::bad_request("a share target path is required"));
+            return Err(VaultError::bad_request("a share target path is required"));
         }
         if rel.ends_with(".md") {
             let abs = self.file_target(token, &rel, Access::Read)?;
             if !abs.is_file() {
-                return Err(ShelfError::not_found(format!("no note '{rel}'")));
+                return Err(VaultError::not_found(format!("no note '{rel}'")));
             }
             return Ok((rel, "note"));
         }
         let abs = self.dir_target(token, &rel)?;
         if !abs.is_dir() {
-            return Err(ShelfError::not_found(format!("no folder '{rel}'")));
+            return Err(VaultError::not_found(format!("no folder '{rel}'")));
         }
         if !token.grants.iter().any(|g| paths::covers(&g.folder, &rel)) {
-            return Err(ShelfError::forbidden(format!(
+            return Err(VaultError::forbidden(format!(
                 "folder '{rel}' is not fully inside your grants; share a note or a smaller folder"
             )));
         }
@@ -817,7 +830,7 @@ impl Store {
         let folder = paths::normalize(folder)?;
         let dir = self.dir_target(token, &folder)?;
         if !dir.is_dir() {
-            return Err(ShelfError::not_found(format!("no folder '{folder}'")));
+            return Err(VaultError::not_found(format!("no folder '{folder}'")));
         }
         let mut entries = Vec::new();
         for ent in fs::read_dir(&dir)? {
@@ -834,7 +847,7 @@ impl Store {
                 }
             } else if ft.is_file()
                 && name.ends_with(".md")
-                && access_for(&token.grants, &rel).is_some()
+                && access_for(token, &rel).is_some()
             {
                 entries.push(Entry { name, path: rel, kind: "file" });
             }
@@ -847,12 +860,12 @@ impl Store {
         let rel = paths::note_path(path)?;
         let abs = self.file_target(token, &rel, Access::Read)?;
         if !abs.is_file() {
-            return Err(ShelfError::not_found(format!("no note '{rel}'")));
+            return Err(VaultError::not_found(format!("no note '{rel}'")));
         }
         let bytes = read_capped(self.limits().max_note_bytes, &abs, &rel)?;
         let checksum = sha256_hex(&bytes);
         let content = String::from_utf8(bytes)
-            .map_err(|_| ShelfError::bad_request(format!("note '{rel}' is not valid UTF-8")))?;
+            .map_err(|_| VaultError::bad_request(format!("note '{rel}' is not valid UTF-8")))?;
         let (frontmatter, body) = note::split_frontmatter(&content);
         let body = body.to_string();
         let links = self.resolve_links(token, &content)?;
@@ -949,11 +962,11 @@ impl Store {
         let rel = paths::note_path(path)?;
         let abs = self.file_target(token, &rel, Access::Read)?;
         if !abs.is_file() {
-            return Err(ShelfError::not_found(format!("no note '{rel}'")));
+            return Err(VaultError::not_found(format!("no note '{rel}'")));
         }
         let bytes = read_capped(self.limits().max_note_bytes, &abs, &rel)?;
         if std::str::from_utf8(&bytes).is_err() {
-            return Err(ShelfError::bad_request(format!("note '{rel}' is not valid UTF-8")));
+            return Err(VaultError::bad_request(format!("note '{rel}' is not valid UTF-8")));
         }
         let (_, canon) = self.locate(&rel)?;
         let index = self.visible_index(token)?;
@@ -1002,7 +1015,7 @@ impl Store {
                 if visible_dir(token, &rel) {
                     self.walk(token, &rel, &ent.path(), out, budget)?;
                 }
-            } else if ft.is_file() && name.ends_with(".md") && access_for(&token.grants, &rel).is_some()
+            } else if ft.is_file() && name.ends_with(".md") && access_for(token, &rel).is_some()
             {
                 budget.files += 1;
                 out.push((rel, ent.path()));
@@ -1014,12 +1027,12 @@ impl Store {
     pub fn search(&self, token: &Token, query: &str, folder: Option<&str>) -> Result<SearchResult> {
         let q = query.trim();
         if q.is_empty() {
-            return Err(ShelfError::bad_request("query is required"));
+            return Err(VaultError::bad_request("query is required"));
         }
         let folder = paths::normalize(folder.unwrap_or(""))?;
         let base = self.dir_target(token, &folder)?;
         if !base.is_dir() {
-            return Err(ShelfError::not_found(format!("no folder '{folder}'")));
+            return Err(VaultError::not_found(format!("no folder '{folder}'")));
         }
         let mut files = Vec::new();
         let lim = self.limits();
@@ -1139,11 +1152,11 @@ impl Store {
         let _guard = self.lock();
         let abs = self.file_target(token, &rel, Access::ReadWrite)?;
         if abs.is_dir() {
-            return Err(ShelfError::bad_request(format!("'{rel}' is a folder")));
+            return Err(VaultError::bad_request(format!("'{rel}' is a folder")));
         }
         let exists = abs.is_file();
         if must_be_absent && (exists || abs.symlink_metadata().is_ok()) {
-            return Err(ShelfError::conflict(format!("the note '{rel}' already exists")));
+            return Err(VaultError::conflict(format!("the note '{rel}' already exists")));
         }
         // The old content is only needed to append or to check a checksum.
         let existing = if exists && (append || expected.is_some()) {
@@ -1155,13 +1168,13 @@ impl Store {
             match &existing {
                 Some(b) if sha256_hex(b) == exp => {}
                 Some(b) => {
-                    return Err(ShelfError::conflict(format!(
+                    return Err(VaultError::conflict(format!(
                         "checksum mismatch for '{rel}': current is {}",
                         sha256_hex(b)
                     )))
                 }
                 None => {
-                    return Err(ShelfError::conflict(format!(
+                    return Err(VaultError::conflict(format!(
                         "expected a checksum for '{rel}', but the note does not exist"
                     )))
                 }
@@ -1198,28 +1211,28 @@ impl Store {
         let _guard = self.lock();
         let abs = self.file_target(token, &rel, Access::ReadWrite)?;
         if !abs.is_file() {
-            return Err(ShelfError::not_found(format!("no note '{rel}'")));
+            return Err(VaultError::not_found(format!("no note '{rel}'")));
         }
         let bytes = read_capped(self.limits().max_note_bytes, &abs, &rel)?;
         if let Some(exp) = expected {
             let current = sha256_hex(&bytes);
             if current != exp {
-                return Err(ShelfError::conflict(format!(
+                return Err(VaultError::conflict(format!(
                     "checksum mismatch for '{rel}': current is {current}"
                 )));
             }
         }
         if old.is_empty() {
-            return Err(ShelfError::bad_request("old must not be empty"));
+            return Err(VaultError::bad_request("old must not be empty"));
         }
         let text = String::from_utf8(bytes)
-            .map_err(|_| ShelfError::bad_request(format!("note '{rel}' is not valid UTF-8")))?;
+            .map_err(|_| VaultError::bad_request(format!("note '{rel}' is not valid UTF-8")))?;
         let count = text.matches(old).count();
         if count == 0 {
-            return Err(ShelfError::bad_request("old text not found in note"));
+            return Err(VaultError::bad_request("old text not found in note"));
         }
         if count > 1 {
-            return Err(ShelfError::bad_request(format!(
+            return Err(VaultError::bad_request(format!(
                 "old text matches {count} places; include more surrounding context"
             )));
         }
@@ -1251,12 +1264,12 @@ impl Store {
         let _guard = self.lock();
         let abs = self.file_target(token, &rel, Access::ReadWrite)?;
         if !abs.is_file() {
-            return Err(ShelfError::not_found(format!("no note '{rel}'")));
+            return Err(VaultError::not_found(format!("no note '{rel}'")));
         }
         if let Some(exp) = expected {
             let cur = sha256_hex(&read_capped(self.limits().max_note_bytes, &abs, &rel)?);
             if cur != exp {
-                return Err(ShelfError::conflict(format!("checksum mismatch for '{rel}': current is {cur}")));
+                return Err(VaultError::conflict(format!("checksum mismatch for '{rel}': current is {cur}")));
             }
         }
         // A symlinked note: trash the link itself, not its (granted) target.
@@ -1277,33 +1290,33 @@ impl Store {
         let from_rel = paths::note_path(from)?;
         let to_rel = paths::note_path(to)?;
         if from_rel == to_rel {
-            return Err(ShelfError::bad_request("source and destination are the same note"));
+            return Err(VaultError::bad_request("source and destination are the same note"));
         }
         let _guard = self.lock();
         let src = self.file_target(token, &from_rel, Access::ReadWrite)?;
         if !src.is_file() {
-            return Err(ShelfError::not_found(format!("no note '{from_rel}'")));
+            return Err(VaultError::not_found(format!("no note '{from_rel}'")));
         }
         if self.is_symlink(&from_rel) {
-            return Err(ShelfError::bad_request("cannot move a symlink"));
+            return Err(VaultError::bad_request("cannot move a symlink"));
         }
         if let Some(exp) = expected {
             let cur = sha256_hex(&read_capped(self.limits().max_note_bytes, &src, &from_rel)?);
             if cur != exp {
-                return Err(ShelfError::conflict(format!("checksum mismatch for '{from_rel}': current is {cur}")));
+                return Err(VaultError::conflict(format!("checksum mismatch for '{from_rel}': current is {cur}")));
             }
         }
         let dst = self.file_target(token, &to_rel, Access::ReadWrite)?;
         if dst.is_dir() {
-            return Err(ShelfError::bad_request(format!("destination '{to_rel}' is a folder")));
+            return Err(VaultError::bad_request(format!("destination '{to_rel}' is a folder")));
         }
         if self.is_symlink(&to_rel) {
-            return Err(ShelfError::bad_request("destination is a symlink"));
+            return Err(VaultError::bad_request("destination is a symlink"));
         }
         let overwritten = dst.is_file();
         if overwritten {
             if !overwrite {
-                return Err(ShelfError::conflict(format!(
+                return Err(VaultError::conflict(format!(
                     "destination '{to_rel}' exists; pass overwrite=true to replace it (the old note goes to trash)"
                 )));
             }
@@ -1323,7 +1336,7 @@ mod move_file_tests {
     use super::*;
 
     fn dir(n: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("shelf-mv-{n}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("vault-mv-{n}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d

@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use crate::{
     api::Args,
     config::{Access, Token},
-    error::{Kind, Result, ShelfError},
+    error::{Kind, Result, VaultError},
     note::{self, WikiLink},
     paths,
     peer::{
@@ -62,7 +62,7 @@ impl LinkState {
         [Resolved, NotFound, Forbidden, PeerUnreachable]
             .into_iter()
             .find(|v| v.name() == s)
-            .ok_or_else(|| ShelfError::bad_request(format!("unknown link state {s:?}; valid options: {}", Self::OPTIONS.join(", "))))
+            .ok_or_else(|| VaultError::bad_request(format!("unknown link state {s:?}; valid options: {}", Self::OPTIONS.join(", "))))
     }
 }
 
@@ -167,7 +167,7 @@ fn broken(link: &WikiLink, alias: &str, note: &str, state: LinkState, cause: Opt
 
 /// Map an owner or transport error to the render state. `not_found` and `forbidden` stay apart
 /// in `state` but share their text; everything transient is `peer_unreachable` with a cause.
-fn state_of(e: &ShelfError) -> (LinkState, Option<String>) {
+fn state_of(e: &VaultError) -> (LinkState, Option<String>) {
     match e.kind {
         Kind::NotFound | Kind::BadRequest => (LinkState::NotFound, None),
         Kind::Forbidden => (LinkState::Forbidden, None),

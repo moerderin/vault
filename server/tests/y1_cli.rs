@@ -1,4 +1,4 @@
-//! Y1 items 1, 3, 4: `shelf init`, bind precedence, root grants. Temp dirs only, 127.0.0.1:0.
+//! Y1 items 1, 3, 4: `vault init`, bind precedence, root grants. Temp dirs only, 127.0.0.1:0.
 
 use std::{
     fs,
@@ -10,12 +10,12 @@ use std::{
 };
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_shelf")
+    env!("CARGO_BIN_EXE_vault")
 }
 
 fn data_dir(name: &str) -> PathBuf {
     let base = std::env::temp_dir();
-    let d = base.join("shelf-tests").join(name);
+    let d = base.join("vault-tests").join(name);
     let _ = fs::remove_dir_all(&d);
     d
 }
@@ -23,8 +23,8 @@ fn data_dir(name: &str) -> PathBuf {
 fn cli(args: &[&str], stdin: Option<&str>) -> (bool, String, String) {
     let mut child = Command::new(bin())
         .args(args)
-        .env_remove("SHELF_BIND")
-        .env_remove("SHELF_DATA")
+        .env_remove("VAULT_BIND")
+        .env_remove("VAULT_DATA")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -55,24 +55,24 @@ fn init_creates_everything_and_never_overwrites() {
     assert!(ok, "{err}");
     assert!(dir.join("notes").is_dir());
     assert!(dir.join("keys/server.ed25519").is_file());
-    let toml = fs::read_to_string(dir.join("shelf.toml")).unwrap();
-    let cfg = shelf::config::Config::parse(&toml).unwrap();
+    let toml = fs::read_to_string(dir.join("vault.toml")).unwrap();
+    let cfg = vault::config::Config::parse(&toml).unwrap();
     assert!(cfg.trust_proxy.is_empty() && cfg.users.is_empty() && cfg.tokens.is_empty());
     assert_eq!(cfg.peer_host.as_deref(), Some("notes.example.com"));
     assert_eq!(cfg.bind.as_deref(), Some("0.0.0.0:8787"));
     assert!(!toml.contains("password_hash") && !toml.contains("sha256"), "no secrets: {toml}");
     assert!(out.contains("next steps:") && out.contains("add-user") && out.contains("serve --data"), "{out}");
-    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(dir.join("shelf.toml")).unwrap().permissions());
+    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(dir.join("vault.toml")).unwrap().permissions());
     assert_eq!(mode & 0o077, 0, "config is private");
 
     // Run again with different options: nothing is overwritten.
     let key = fs::read(dir.join("keys/server.ed25519")).unwrap();
-    fs::write(dir.join("shelf.toml"), format!("{toml}\n# my edit\n")).unwrap();
+    fs::write(dir.join("vault.toml"), format!("{toml}\n# my edit\n")).unwrap();
     let (ok, out2, err) = cli(&["init", "--data", d(&dir), "--host", "other.example.org"], None);
     assert!(ok, "{err}");
     assert!(out2.contains("kept existing"), "{out2}");
-    assert!(fs::read_to_string(dir.join("shelf.toml")).unwrap().contains("# my edit"));
-    assert!(fs::read_to_string(dir.join("shelf.toml")).unwrap().contains("notes.example.com"));
+    assert!(fs::read_to_string(dir.join("vault.toml")).unwrap().contains("# my edit"));
+    assert!(fs::read_to_string(dir.join("vault.toml")).unwrap().contains("notes.example.com"));
     assert_eq!(fs::read(dir.join("keys/server.ed25519")).unwrap(), key);
 }
 
@@ -81,7 +81,7 @@ fn init_without_options_gives_a_valid_default_and_the_server_starts_from_it() {
     let dir = data_dir("y1-init-default");
     let (ok, _, err) = cli(&["init", "--data", d(&dir)], None);
     assert!(ok, "{err}");
-    let cfg = shelf::config::Config::load(&dir.join("shelf.toml")).unwrap();
+    let cfg = vault::config::Config::load(&dir.join("vault.toml")).unwrap();
     assert!(cfg.peer_host.is_none() && cfg.bind.is_none());
     // The next-step commands work on it.
     let (ok, _, err) = cli(&["add-user", "sam", "--admin", "--data", d(&dir)], Some("a-long-password\n"));
@@ -98,7 +98,7 @@ fn init_rejects_bad_options_with_a_clear_message() {
     assert!(!ok && err.contains("127.0.0.1:8787"), "{err}");
     let (ok, _, err) = cli(&["init", "--data", d(&dir), "--host", "has spaces"], None);
     assert!(!ok && err.contains("DNS name"), "{err}");
-    assert!(!dir.join("shelf.toml").exists(), "nothing written after a refused option");
+    assert!(!dir.join("vault.toml").exists(), "nothing written after a refused option");
     let (ok, _, _) = cli(&["init"], None);
     assert!(!ok, "--data is required");
 }
@@ -107,17 +107,17 @@ fn init_rejects_bad_options_with_a_clear_message() {
 fn init_keeps_an_invalid_existing_config_untouched() {
     let dir = data_dir("y1-init-broken");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("shelf.toml"), "trust_proxy = true\n").unwrap();
+    fs::write(dir.join("vault.toml"), "trust_proxy = true\n").unwrap();
     let (ok, _, err) = cli(&["init", "--data", d(&dir)], None);
     assert!(!ok && err.contains("left untouched"), "{err}");
-    assert_eq!(fs::read_to_string(dir.join("shelf.toml")).unwrap(), "trust_proxy = true\n");
+    assert_eq!(fs::read_to_string(dir.join("vault.toml")).unwrap(), "trust_proxy = true\n");
 }
 
 // ---- item 3: bind precedence ---------------------------------------------------------------
 
 fn serve_line(dir: &Path, args: &[&str], env: Option<(&str, &str)>) -> (Child, String) {
     let mut c = Command::new(bin());
-    c.arg("serve").arg("--data").arg(dir).args(args).env_remove("SHELF_BIND").env_remove("SHELF_DATA");
+    c.arg("serve").arg("--data").arg(dir).args(args).env_remove("VAULT_BIND").env_remove("VAULT_DATA");
     if let Some((k, v)) = env {
         c.env(k, v);
     }
@@ -138,7 +138,7 @@ fn serve_line(dir: &Path, args: &[&str], env: Option<(&str, &str)>) -> (Child, S
 
 #[test]
 fn resolve_bind_precedence() {
-    use shelf::config::resolve_bind as r;
+    use vault::config::resolve_bind as r;
     assert_eq!(r(Some("1.1.1.1:1"), Some("2.2.2.2:2"), Some("3.3.3.3:3")), "1.1.1.1:1");
     assert_eq!(r(None, Some("2.2.2.2:2"), Some("3.3.3.3:3")), "2.2.2.2:2");
     assert_eq!(r(None, Some(""), Some("3.3.3.3:3")), "3.3.3.3:3");
@@ -147,29 +147,29 @@ fn resolve_bind_precedence() {
 }
 
 #[test]
-fn serve_honors_shelf_bind_and_the_flag_beats_it() {
+fn serve_honors_vault_bind_and_the_flag_beats_it() {
     let dir = data_dir("y1-bind");
     fs::create_dir_all(dir.join("notes")).unwrap();
-    // SHELF_BIND alone is used.
-    let (mut c, line) = serve_line(&dir, &[], Some(("SHELF_BIND", "127.0.0.1:0")));
+    // VAULT_BIND alone is used.
+    let (mut c, line) = serve_line(&dir, &[], Some(("VAULT_BIND", "127.0.0.1:0")));
     let _ = c.kill();
     let _ = c.wait();
     assert!(line.contains("listening on 127.0.0.1:"), "{line}");
     assert!(!line.contains(":8787"), "{line}");
-    // --bind beats SHELF_BIND (SHELF_BIND would be refused as garbage).
-    let (mut c, line) = serve_line(&dir, &["--bind", "127.0.0.1:0"], Some(("SHELF_BIND", "garbage")));
+    // --bind beats VAULT_BIND (VAULT_BIND would be refused as garbage).
+    let (mut c, line) = serve_line(&dir, &["--bind", "127.0.0.1:0"], Some(("VAULT_BIND", "garbage")));
     let _ = c.kill();
     let _ = c.wait();
     assert!(line.contains("listening on 127.0.0.1:"), "{line}");
     // The config's bind is used when nothing else is given.
-    fs::write(dir.join("shelf.toml"), "bind = \"127.0.0.1:0\"\n").unwrap();
+    fs::write(dir.join("vault.toml"), "bind = \"127.0.0.1:0\"\n").unwrap();
     let (mut c, line) = serve_line(&dir, &[], None);
     let _ = c.kill();
     let _ = c.wait();
     assert!(line.contains("listening on 127.0.0.1:") && !line.contains(":8787"), "{line}");
-    // SHELF_BIND beats the config.
-    fs::write(dir.join("shelf.toml"), "bind = \"203.0.113.9:1\"\n").unwrap();
-    let (mut c, line) = serve_line(&dir, &[], Some(("SHELF_BIND", "127.0.0.1:0")));
+    // VAULT_BIND beats the config.
+    fs::write(dir.join("vault.toml"), "bind = \"203.0.113.9:1\"\n").unwrap();
+    let (mut c, line) = serve_line(&dir, &[], Some(("VAULT_BIND", "127.0.0.1:0")));
     let _ = c.kill();
     let _ = c.wait();
     assert!(line.contains("listening on 127.0.0.1:"), "{line}");
@@ -177,7 +177,7 @@ fn serve_honors_shelf_bind_and_the_flag_beats_it() {
 
 #[test]
 fn a_bad_bind_in_the_config_is_refused_with_a_message() {
-    assert!(shelf::config::Config::parse("bind = \"no-port\"\n").unwrap_err().message.contains("127.0.0.1:8787"));
+    assert!(vault::config::Config::parse("bind = \"no-port\"\n").unwrap_err().message.contains("127.0.0.1:8787"));
 }
 
 // ---- item 4: root grants -------------------------------------------------------------------
@@ -196,7 +196,7 @@ fn the_whole_tree_can_be_granted_as_empty_dot_or_slash() {
         assert!(ok, "{folder:?}: {e}");
         assert!(out.contains("whole tree"), "{out}");
     }
-    let cfg = shelf::config::Config::load(&dir.join("shelf.toml")).unwrap();
+    let cfg = vault::config::Config::load(&dir.join("vault.toml")).unwrap();
     for who in ["a", "b", "c"] {
         let g = &cfg.user(who).unwrap().grants;
         assert_eq!(g.len(), 1);
@@ -232,14 +232,14 @@ fn init_public_writes_https_config_and_a_commented_trust_proxy() {
     // --public without --host is refused and writes nothing.
     let (ok, _, err) = cli(&["init", "--data", d(&dir), "--public"], None);
     assert!(!ok && err.contains("--public needs --host"), "{err}");
-    assert!(!dir.join("shelf.toml").exists());
+    assert!(!dir.join("vault.toml").exists());
 
-    let (ok, out, err) = cli(&["init", "--data", d(&dir), "--public", "--host", "Shelf.Example.com"], None);
+    let (ok, out, err) = cli(&["init", "--data", d(&dir), "--public", "--host", "Vault.Example.com"], None);
     assert!(ok, "{err}");
-    let toml = fs::read_to_string(dir.join("shelf.toml")).unwrap();
-    let cfg = shelf::config::Config::parse(&toml).unwrap();
+    let toml = fs::read_to_string(dir.join("vault.toml")).unwrap();
+    let cfg = vault::config::Config::parse(&toml).unwrap();
     assert!(cfg.public_https, "{toml}");
-    assert_eq!(cfg.peer_host.as_deref(), Some("shelf.example.com"));
+    assert_eq!(cfg.peer_host.as_deref(), Some("vault.example.com"));
     assert!(cfg.trust_proxy.is_empty());
     assert!(toml.contains("# trust_proxy = []"), "trust_proxy line is commented: {toml}");
     assert!(toml.contains("MUST be set to the reverse proxy"), "{toml}");
@@ -250,15 +250,15 @@ fn init_public_writes_https_config_and_a_commented_trust_proxy() {
     let plain = data_dir("k-init-plain");
     let (ok, _, err) = cli(&["init", "--data", d(&plain), "--host", "a.example.com"], None);
     assert!(ok, "{err}");
-    let t = fs::read_to_string(plain.join("shelf.toml")).unwrap();
-    assert!(!shelf::config::Config::parse(&t).unwrap().public_https);
+    let t = fs::read_to_string(plain.join("vault.toml")).unwrap();
+    assert!(!vault::config::Config::parse(&t).unwrap().public_https);
 }
 
 #[test]
 fn public_mode_warns_when_trust_proxy_is_empty_or_peer_host_unset() {
-    use shelf::config::{public_warnings, Config};
+    use vault::config::{public_warnings, Config};
     // The config `init --public` writes: both warnings, even on a loopback bind.
-    let fresh = Config::parse("public_https = true\n[peer]\nhost = \"shelf.example.com\"\n").unwrap();
+    let fresh = Config::parse("public_https = true\n[peer]\nhost = \"vault.example.com\"\n").unwrap();
     let w = public_warnings("127.0.0.1:8787", &fresh);
     assert_eq!(w.len(), 1, "{w:?}");
     assert!(w[0].contains("WARNING") && w[0].contains("trust_proxy is empty") && w[0].contains("ONE address"), "{w:?}");
@@ -266,7 +266,7 @@ fn public_mode_warns_when_trust_proxy_is_empty_or_peer_host_unset() {
     assert_eq!(w.len(), 2, "{w:?}");
     assert!(w.iter().any(|x| x.contains("trust_proxy is empty")) && w.iter().any(|x| x.contains("[peer] host")), "{w:?}");
     // Fully set: silent.
-    let ok = Config::parse("public_https = true\ntrust_proxy = [\"172.17.0.1/32\"]\n[peer]\nhost = \"shelf.example.com\"\n").unwrap();
+    let ok = Config::parse("public_https = true\ntrust_proxy = [\"172.17.0.1/32\"]\n[peer]\nhost = \"vault.example.com\"\n").unwrap();
     assert!(public_warnings("0.0.0.0:8787", &ok).is_empty());
     // Not public mode and loopback: no peer-host warning, as before.
     assert!(public_warnings("127.0.0.1:8787", &Config::parse("").unwrap()).is_empty());

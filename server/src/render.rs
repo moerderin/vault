@@ -61,7 +61,7 @@ fn safe_dest(dest: &str, allow_web: bool) -> String {
     "#".to_string()
 }
 
-/// Rewrite `[[...]]` on non-fence lines to `[label](shelf-wiki:N)` and collect the targets.
+/// Rewrite `[[...]]` on non-fence lines to `[label](vault-wiki:N)` and collect the targets.
 fn rewrite_wikilinks(body: &str, resolve: &dyn Fn(&str) -> WikiTarget) -> (String, Vec<(String, WikiTarget)>) {
     let mut out = String::new();
     let mut found: Vec<(String, WikiTarget)> = Vec::new();
@@ -99,7 +99,7 @@ fn rewrite_wikilinks(body: &str, resolve: &dyn Fn(&str) -> WikiTarget) -> (Strin
                 .replace(['[', ']'], " ");
             let target = resolve(&link.target);
             out.push_str(&rest[..start]);
-            out.push_str(&format!("[{label}](shelf-wiki:{})", found.len()));
+            out.push_str(&format!("[{label}](vault-wiki:{})", found.len()));
             found.push((label, target));
             rest = &rest[end..];
         }
@@ -127,7 +127,7 @@ pub fn markdown(body: &str, resolve: &dyn Fn(&str) -> WikiTarget, link_suffix: &
             Event::Html(t) | Event::InlineHtml(t) => events.push(Event::Text(t)),
             Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => {}
             Event::Start(Tag::Link { link_type: _, dest_url, title, id }) => {
-                if let Some(idx) = dest_url.strip_prefix("shelf-wiki:").and_then(|n| n.parse::<usize>().ok()) {
+                if let Some(idx) = dest_url.strip_prefix("vault-wiki:").and_then(|n| n.parse::<usize>().ok()) {
                     match wikis.get(idx) {
                         Some((_, WikiTarget::Found(path))) => {
                             let href = format!("/view/{}{}", encode_path(path), link_suffix);

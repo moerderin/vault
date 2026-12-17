@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::{
     audit,
     config::{AuditReads, Token},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     peer, share,
     store::Store,
 };
@@ -68,7 +68,7 @@ pub fn parse_body(body: &[u8]) -> Result<Args> {
     if body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(Args::default());
     }
-    serde_json::from_slice(body).map_err(|e| ShelfError::bad_request(format!("invalid JSON body: {e}")))
+    serde_json::from_slice(body).map_err(|e| VaultError::bad_request(format!("invalid JSON body: {e}")))
 }
 
 /// Parse MCP tool arguments. Missing or null arguments mean none.
@@ -76,13 +76,13 @@ pub fn parse_value(v: Value) -> Result<Args> {
     if v.is_null() {
         return Ok(Args::default());
     }
-    serde_json::from_value(v).map_err(|e| ShelfError::bad_request(format!("invalid arguments: {e}")))
+    serde_json::from_value(v).map_err(|e| VaultError::bad_request(format!("invalid arguments: {e}")))
 }
 
 fn need_path(a: &Args) -> Result<&str> {
     a.path
         .as_deref()
-        .ok_or_else(|| ShelfError::bad_request("path (or identifier) is required"))
+        .ok_or_else(|| VaultError::bad_request("path (or identifier) is required"))
 }
 
 /// Run one operation for an authenticated token. Operation names match tool names.
@@ -113,7 +113,7 @@ pub fn dispatch(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Valu
         "whoami" => serde_json::to_value(store.whoami(token)),
         "list" => {
             let mut v = serde_json::to_value(store.list(token, a.folder.as_deref().unwrap_or(""))?)
-                .map_err(|e| ShelfError::internal(format!("serialize: {e}")))?;
+                .map_err(|e| VaultError::internal(format!("serialize: {e}")))?;
             // The root listing also shows the caller's mounts with their status.
             peer::mounts::decorate_root_list(store, token, a, &mut v);
             Ok(v)
@@ -133,7 +133,7 @@ pub fn dispatch(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Valu
         )?),
         "read" => {
             let mut v = serde_json::to_value(store.read(token, need_path(a)?)?)
-                .map_err(|e| ShelfError::internal(format!("serialize: {e}")))?;
+                .map_err(|e| VaultError::internal(format!("serialize: {e}")))?;
             // `[[alias:note]]` links are resolved now, never stored (PROTOCOL 14).
             peer::links::decorate_read(store, token, a, &mut v);
             Ok(v)
@@ -142,14 +142,14 @@ pub fn dispatch(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Valu
             let q = a
                 .q
                 .as_deref()
-                .ok_or_else(|| ShelfError::bad_request("q (query) is required"))?;
+                .ok_or_else(|| VaultError::bad_request("q (query) is required"))?;
             serde_json::to_value(store.search(token, q, a.folder.as_deref())?)
         }
         "write" => {
             let content = a
                 .content
                 .as_deref()
-                .ok_or_else(|| ShelfError::bad_request("content is required"))?;
+                .ok_or_else(|| VaultError::bad_request("content is required"))?;
             serde_json::to_value(store.write(
                 token,
                 need_path(a)?,
@@ -162,7 +162,7 @@ pub fn dispatch(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Valu
             let old = a
                 .old
                 .as_deref()
-                .ok_or_else(|| ShelfError::bad_request("old is required"))?;
+                .ok_or_else(|| VaultError::bad_request("old is required"))?;
             let new = a.new.as_deref().unwrap_or("");
             serde_json::to_value(store.edit(
                 token,
@@ -178,7 +178,7 @@ pub fn dispatch(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Valu
             let to = a
                 .to
                 .as_deref()
-                .ok_or_else(|| ShelfError::bad_request("to (destination) is required"))?;
+                .ok_or_else(|| VaultError::bad_request("to (destination) is required"))?;
             serde_json::to_value(store.move_note(
                 token,
                 need_path(a)?,
@@ -186,9 +186,9 @@ pub fn dispatch(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Valu
                 a.overwrite.unwrap_or(false),
             )?)
         }
-        other => return Err(ShelfError::bad_request(format!("unknown operation '{other}'"))),
+        other => return Err(VaultError::bad_request(format!("unknown operation '{other}'"))),
     };
-    out.map_err(|e| ShelfError::internal(format!("serialize: {e}")))
+    out.map_err(|e| VaultError::internal(format!("serialize: {e}")))
 }
 
 fn share_op(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Value> {
@@ -208,7 +208,7 @@ fn share_op(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Value> {
             share::create(store, token, path, a.expires_in_days, a.never.unwrap_or(false))
         }
         "revoke" => {
-            let id = a.id.as_deref().ok_or_else(|| ShelfError::bad_request("id is required"))?;
+            let id = a.id.as_deref().ok_or_else(|| VaultError::bad_request("id is required"))?;
             // F13: `{id, path: "@alias/..."}` revokes a link that lives on the owner.
             if a.path.as_deref().and_then(peer::mounts::resolve).is_some() {
                 return peer::viewer::share_revoke_on_mount(store, token, a);
@@ -216,7 +216,7 @@ fn share_op(store: &Store, token: &Token, op: &str, a: &Args) -> Result<Value> {
             share::revoke(store, token, id)
         }
         "list" => share::list(store, token),
-        other => Err(ShelfError::bad_request(format!("unknown share action '{other}'"))),
+        other => Err(VaultError::bad_request(format!("unknown share action '{other}'"))),
     }
 }
 
@@ -268,13 +268,15 @@ pub fn audit(
         Ok(_) => "ok",
         Err(e) => e.code(),
     };
+    // Private homes: a path inside any user's home is logged as `<user>/(private)`.
+    let red = |p: &String| token.private.redact(p);
     let path = match (&a.path, &a.to) {
-        (Some(from), Some(to)) if op == "move" => format!("{from} -> {to}"),
+        (Some(from), Some(to)) if op == "move" => format!("{} -> {}", red(from), red(to)),
         (Some(p), _) if a.never == Some(true) && matches!(op, "share" | "share_create") => {
-            format!("{p} [never expires]")
+            format!("{} [never expires]", red(p))
         }
-        (Some(p), _) => p.clone(),
-        _ => a.id.clone().unwrap_or_default(),
+        (Some(p), _) => red(p),
+        _ => a.id.as_ref().map(red).unwrap_or_default(),
     };
     let ev = audit::Event { action: op, actor: &token.user, via, path: Some(&path), result: code, ip };
     if read_op && reads == AuditReads::All {

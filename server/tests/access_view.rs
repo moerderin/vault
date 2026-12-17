@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf};
 
 use axum::{http::StatusCode, Router};
 use common::*;
-use shelf::{
+use vault::{
     access::{
         model::{AccessRequest, GrantRef, Notified, OutRequest, RequestStatus},
         AccessStore,
@@ -14,19 +14,19 @@ use shelf::{
     peer::{identity::Identity, ops::PeerGrants, registry::Registry},
 };
 
-const HOSTN: &str = "shelf.test";
+const HOSTN: &str = "vault.test";
 const ID: &str = "ar_01JVIEWAAAAA";
 const SCRIPT: &str = "<script>alert(1)</script>\"'&<img src=x onerror=alert(2)>";
 const SECRET_FOLDER: &str = "secret-folder-name";
 
 fn now() -> u64 {
-    shelf::util::now_secs()
+    vault::util::now_secs()
 }
 
 fn fixture(name: &str, introduced: bool) -> (PathBuf, Router) {
     let dir = web_setup(name);
-    let h = shelf::auth::hash_password(PW).unwrap();
-    let p = dir.join("shelf.toml");
+    let h = vault::auth::hash_password(PW).unwrap();
+    let p = dir.join("vault.toml");
     let t = fs::read_to_string(&p).unwrap();
     let extra = format!(
         "\n[[users]]\nname = \"root\"\nrole = \"admin\"\npassword_hash = \"{h}\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\
@@ -47,7 +47,7 @@ fn fixture(name: &str, introduced: bool) -> (PathBuf, Router) {
         reg.approve("s1.example", "test", now()).unwrap();
     }
     reg.save(&dir).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     (dir, app)
 }
 
@@ -82,7 +82,7 @@ fn add_request(dir: &std::path::Path, id: &str, paths: &[&str], level: Access, r
 }
 
 fn hs(session: &str, ip: &str) -> Vec<(&'static str, String)> {
-    let cookie = if session.is_empty() { format!("shelf_csrf={CSRF}") } else { format!("shelf_csrf={CSRF}; {session}") };
+    let cookie = if session.is_empty() { format!("vault_csrf={CSRF}") } else { format!("vault_csrf={CSRF}; {session}") };
     vec![
         ("content-type", "application/x-www-form-urlencoded".to_string()),
         ("cookie", cookie),
@@ -441,7 +441,7 @@ async fn outgoing_form_validates_and_requests_can_be_withdrawn() {
     assert!(page.body.contains("Withdraw"));
     assert!(page.body.contains("Confirm key"), "the fingerprint of an unconfirmed server comes with a confirm form");
     let fp = Registry::load(&dir).unwrap().peer("s1.example").unwrap().fingerprint.clone();
-    assert!(page.body.contains(&shelf::peer::identity::group4(&fp)));
+    assert!(page.body.contains(&vault::peer::identity::group4(&fp)));
     // A wrong fingerprint does not confirm.
     let r = post(&app, &dave, "10.70.9.1", "/account/access/confirm-key", "host=s1.example&fingerprint=0000").await;
     assert!(!r.status.is_redirection(), "{}", r.body);

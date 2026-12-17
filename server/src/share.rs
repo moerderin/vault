@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 
 use crate::{
     config::{ct_eq, intersect, sha256_hex, Access, Config, Grant, Token},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     store::Store,
     util::{b64url, file_stamp, now_secs, random_bytes, rfc3339, stamp_trusted, FileStamp},
 };
@@ -104,8 +104,8 @@ fn parse_file(path: &Path) -> Result<Vec<ShareRecord>> {
                 // The toml error quotes the offending line, which can hold a secret hash: only
                 // the position is logged, and the caller gets a generic error (SR6 #14).
                 let line = e.span().map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1).unwrap_or(0);
-                eprintln!("shelf: shares.toml is invalid near line {line}: {}", e.message());
-                ShelfError::internal("share storage is unavailable")
+                eprintln!("vault: shares.toml is invalid near line {line}: {}", e.message());
+                VaultError::internal("share storage is unavailable")
             })?;
             Ok(f.shares)
         }
@@ -125,7 +125,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn save(data_dir: &Path, shares: &[ShareRecord]) -> Result<()> {
     let text = toml::to_string(&ShareFile { shares: shares.to_vec() })
-        .map_err(|e| ShelfError::internal(format!("serialize shares: {e}")))?;
+        .map_err(|e| VaultError::internal(format!("serialize shares: {e}")))?;
     let path = data_dir.join("shares.toml");
     // Unique temp name, so two writers (even without the lock) never share a temp file.
     let tmp = data_dir.join(format!(
@@ -187,6 +187,7 @@ pub fn principal(rec: &ShareRecord, cfg: &Config) -> Option<Token> {
         user: rec.created_by.clone(),
         sha256: String::new(),
         grants,
+        private: crate::config::Private::for_user(cfg, &rec.created_by),
     })
 }
 
@@ -201,22 +202,22 @@ fn can_share(token: &Token, target: &str) -> bool {
 pub fn create(store: &Store, token: &Token, path: &str, days: Option<u64>, never: bool) -> Result<Value> {
     // Read-only principals (including share links themselves) never create links.
     if !token.grants.iter().any(|g| g.access == Access::ReadWrite) {
-        return Err(ShelfError::forbidden(
+        return Err(VaultError::forbidden(
             "read-only principals cannot create share links (no readwrite grant)",
         ));
     }
     if never && days.is_some() {
-        return Err(ShelfError::bad_request("give either expires_in_days or never=true, not both"));
+        return Err(VaultError::bad_request("give either expires_in_days or never=true, not both"));
     }
     let days = days.unwrap_or(DEFAULT_DAYS);
     if days == 0 {
-        return Err(ShelfError::bad_request("expires_in_days must be 1 or more"));
+        return Err(VaultError::bad_request("expires_in_days must be 1 or more"));
     }
     let (target, kind) = store.share_target(token, path)?;
     // The creator must hold readwrite on the target through THIS token's scope, so a token
     // that is read-only for a folder cannot mint a public link to it.
     if !can_share(token, &target) {
-        return Err(ShelfError::forbidden(format!(
+        return Err(VaultError::forbidden(format!(
             "creating a share link for '{target}' needs a readwrite grant covering it"
         )));
     }
@@ -250,7 +251,7 @@ pub fn create(store: &Store, token: &Token, path: &str, days: Option<u64>, never
             ended.is_none_or(|e| now < e.saturating_add(PRUNE_AFTER_SECS))
         });
         if all.iter().filter(|s| s.created_by == token.user).count() >= MAX_SHARES_PER_USER {
-            return Err(ShelfError::too_large(format!(
+            return Err(VaultError::too_large(format!(
                 "share link limit reached ({MAX_SHARES_PER_USER} per user): revoke links you no longer need"
             )));
         }
@@ -274,12 +275,12 @@ pub fn revoke(store: &Store, token: &Token, id: &str) -> Result<Value> {
     let rec = all
         .iter_mut()
         .find(|s| s.id == id)
-        .ok_or_else(|| ShelfError::not_found(format!("no share '{id}'")))?;
+        .ok_or_else(|| VaultError::not_found(format!("no share '{id}'")))?;
     // The link must be the caller's own AND inside what this token may write (SR6 #4), so a
     // read-only or folder-scoped token cannot cut off links it could not have made. The
     // refusal looks like an unknown id.
     if rec.created_by != token.user || !can_share(token, &rec.target) {
-        return Err(ShelfError::not_found(format!("no share '{id}'")));
+        return Err(VaultError::not_found(format!("no share '{id}'")));
     }
     if rec.revoked_at.is_none() {
         rec.revoked_at = Some(now_secs());
@@ -293,7 +294,7 @@ pub fn list(store: &Store, token: &Token) -> Result<Value> {
     let now = now_secs();
     let rows: Vec<Value> = load(store.data_dir())?
         .into_iter()
-        .filter(|s| s.created_by == token.user && crate::store::access_for(&token.grants, &s.target).is_some())
+        .filter(|s| s.created_by == token.user && crate::store::access_for(token, &s.target).is_some())
         .map(|s| {
             let state = if s.revoked_at.is_some() {
                 "revoked"

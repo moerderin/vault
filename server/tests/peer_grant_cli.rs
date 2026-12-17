@@ -1,4 +1,4 @@
-//! D2: `shelf peer grant add|list|rm` writes `peer-grants.toml` through the admin endpoints, and
+//! D2: `vault peer grant add|list|rm` writes `peer-grants.toml` through the admin endpoints, and
 //! the owner's peer operations (F7a/F7b) see every change on the very next call.
 //! Real owner on 127.0.0.1:0; the grantee is a `PeerClient`. Temp dirs only.
 
@@ -13,7 +13,7 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::hash_token,
     peer::{
         cli::{run_with, Env},
@@ -37,14 +37,14 @@ struct Owner {
 }
 
 async fn owner() -> Owner {
-    let dir = std::env::temp_dir().join(format!("shelf-grantcli-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("vault-grantcli-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes/projects/demo")).unwrap();
     fs::create_dir_all(dir.join("notes/private")).unwrap();
     fs::write(dir.join("notes/projects/demo/a.md"), "# A\nhello\n").unwrap();
     fs::write(dir.join("notes/private/s.md"), "# S\nsecret\n").unwrap();
     fs::write(
-        dir.join("shelf.toml"),
+        dir.join("vault.toml"),
         format!("[peer]\nallow_http_loopback = true\n\n[[users]]\nname = \"root\"\nrole = \"admin\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\n[[tokens]]\nlabel = \"root\"\nuser = \"root\"\nsha256 = \"{}\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n", hash_token(ADMIN)),
     )
     .unwrap();
@@ -54,7 +54,7 @@ async fn owner() -> Owner {
     reg.add_pending(PEER, &ident.public_b64(), None, &[], now - 100).unwrap();
     reg.approve(PEER, "test", now - 90).unwrap();
     reg.save(&dir).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
@@ -78,7 +78,7 @@ impl Owner {
         .unwrap()
     }
 
-    async fn call(&self, op: &str, body: Value) -> Result<Value, shelf::error::ShelfError> {
+    async fn call(&self, op: &str, body: Value) -> Result<Value, vault::error::VaultError> {
         self.client.call_url(&self.url, op, BRO, &body).await
     }
 }

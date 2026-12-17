@@ -7,18 +7,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use shelf::config::{hash_token, Config, Token};
-use shelf::store::Store;
+use vault::config::{hash_token, Config, Token};
+use vault::store::Store;
 
 pub const ALICE: &str = "alice-test-token-rw";
 pub const BOB: &str = "bob-test-token-ro";
 pub const CAROL: &str = "carol-test-token-none";
 
-/// Root for throwaway data dirs: `$TMPDIR/shelf-tests` (default: the system temp dir), never the
+/// Root for throwaway data dirs: `$TMPDIR/vault-tests` (default: the system temp dir), never the
 /// source tree.
 pub fn test_root() -> PathBuf {
     let base = std::env::temp_dir();
-    base.join("shelf-tests")
+    base.join("vault-tests")
 }
 
 /// Fresh data dir under `<test_root>/<name>` with three tokens:
@@ -64,13 +64,13 @@ grants = []
         b = hash_token(BOB),
         c = hash_token(CAROL),
     );
-    fs::write(dir.join("shelf.toml"), cfg).unwrap();
+    fs::write(dir.join("vault.toml"), cfg).unwrap();
     dir
 }
 
 pub fn open(dir: &Path) -> (Store, Config) {
     let store = Store::open(dir).unwrap();
-    let cfg = Config::load(&dir.join("shelf.toml")).unwrap();
+    let cfg = Config::load(&dir.join("vault.toml")).unwrap();
     (store, cfg)
 }
 
@@ -108,7 +108,7 @@ pub fn web_setup(name: &str) -> PathBuf {
     let dir = test_root().join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes")).unwrap();
-    let h = shelf::auth::hash_password(PW).unwrap();
+    let h = vault::auth::hash_password(PW).unwrap();
     let cfg = format!(
         r#"trust_proxy = ["127.0.0.1"]
 
@@ -141,7 +141,7 @@ grants = [{{ folder = "shared", access = "read" }}]
         a = hash_token(ALICE),
         b = hash_token(BOB),
     );
-    fs::write(dir.join("shelf.toml"), cfg).unwrap();
+    fs::write(dir.join("vault.toml"), cfg).unwrap();
     seed(&dir, "projects/a.md", "# Alpha\n\nalpha body needle-alpha\n");
     seed(&dir, "shared/b.md", "# Bee\n\nbee body needle-bee\n");
     seed(&dir, "secret/s.md", "# Secret\n\nclassified needle-secret\n");
@@ -202,13 +202,13 @@ pub async fn send_from(app: &Router, peer: &str, method: &str, uri: &str, header
 pub fn form_headers(extra: Vec<(&'static str, String)>) -> Vec<(&'static str, String)> {
     let mut v = vec![
         ("content-type", "application/x-www-form-urlencoded".to_string()),
-        ("cookie", format!("shelf_csrf={CSRF}")),
+        ("cookie", format!("vault_csrf={CSRF}")),
     ];
     v.extend(extra);
     v
 }
 
-/// Log in with the form. Returns the `shelf_session=...` cookie pair, or panics.
+/// Log in with the form. Returns the `vault_session=...` cookie pair, or panics.
 pub async fn login(app: &Router, user: &str, pw: &str, ip: &str) -> String {
     let body = format!("username={user}&password={pw}&csrf={CSRF}&next=/view/");
     let resp = send(
@@ -223,11 +223,11 @@ pub async fn login(app: &Router, user: &str, pw: &str, ip: &str) -> String {
     session_pair(&resp).expect("no session cookie")
 }
 
-/// `shelf_session=<id>` from a response's Set-Cookie headers, if present and non-empty.
+/// `vault_session=<id>` from a response's Set-Cookie headers, if present and non-empty.
 pub fn session_pair(resp: &Resp) -> Option<String> {
     resp.set_cookies()
         .into_iter()
-        .find(|c| c.starts_with("shelf_session=") && !c.starts_with("shelf_session=;"))
+        .find(|c| c.starts_with("vault_session=") && !c.starts_with("vault_session=;"))
         .and_then(|c| c.split(';').next().map(str::to_string))
 }
 

@@ -13,7 +13,7 @@ use std::{
 use axum::{body::Body, http::Request, Router};
 use common::*;
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     access::{
         self,
         answer::{self, PushJob},
@@ -41,7 +41,7 @@ const NARROW: &str = "zed-narrow-token-0123456789";
 const AGENT: &str = "zed-agent-token-0123456789";
 
 fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-review-fixes-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-review-fixes-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -158,7 +158,7 @@ async fn adm(app: &Router, method: &str, uri: &str, body: Value) -> (u16, Value)
 #[tokio::test]
 async fn m1_deleting_a_user_revokes_what_they_delegated_and_a_new_same_name_user_inherits_nothing() {
     let d = tmp("m1");
-    fs::write(d.join("shelf.toml"), admin_cfg()).unwrap();
+    fs::write(d.join("vault.toml"), admin_cfg()).unwrap();
     let now = util::now_secs();
     peer_registry(&d, &["s1.example"], false, now);
     // alice delegated alice/ to a remote user through a granted request; she also has a pending
@@ -188,7 +188,7 @@ async fn m1_deleting_a_user_revokes_what_they_delegated_and_a_new_same_name_user
     write_aliases(&d, &[("alice", "s1.example", "mount-a"), ("sam", "s1.example", "mount-s")]);
     fs::write(d.join("access/policy.toml"), "[alice]\nblock_users = [\"kid@s1.example\"]\n[sam]\nblock_users = [\"x@y.example\"]\n").unwrap();
 
-    let app = shelf::http::app(&d).unwrap();
+    let app = vault::http::app(&d).unwrap();
     assert_eq!(adm(&app, "PATCH", "/v1/admin/users/alice", json!({ "status": "disabled" })).await.0, 200);
     let (st, v) = adm(&app, "DELETE", "/v1/admin/users/alice?confirm_name=alice", Value::Null).await;
     assert_eq!(st, 200, "{v}");
@@ -214,7 +214,7 @@ async fn m1_deleting_a_user_revokes_what_they_delegated_and_a_new_same_name_user
     // A new alice, created afterwards, holds nothing of the old one.
     let (st, v) = adm(&app, "POST", "/v1/admin/users", json!({ "name": "alice" })).await;
     assert_eq!(st, 201, "{v}");
-    let cfg = Config::load(&d.join("shelf.toml")).unwrap();
+    let cfg = Config::load(&d.join("vault.toml")).unwrap();
     let rows = PeerGrants::load(&d).unwrap().active_for("kid@s1.example", now + 1);
     let eff = effective_grants(&cfg, rows, false);
     assert!(eff.iter().all(|g| g.granted_by.as_deref() != Some("alice")), "the new alice's home is not reachable: {eff:?}");
@@ -290,7 +290,7 @@ fn reason(v: &Value) -> &str {
 #[tokio::test]
 async fn m2_access_tools_need_the_flag_and_respect_token_scope() {
     let d = tmp("m2");
-    fs::write(d.join("shelf.toml"), zed_cfg()).unwrap();
+    fs::write(d.join("vault.toml"), zed_cfg()).unwrap();
     let now = util::now_secs();
     peer_registry(&d, &["s1.example"], false, now);
     let store = AccessStore::open(&d).unwrap();
@@ -307,7 +307,7 @@ async fn m2_access_tools_need_the_flag_and_respect_token_scope() {
             Ok(())
         })
         .unwrap();
-    let app = shelf::http::app(&d).unwrap();
+    let app = vault::http::app(&d).unwrap();
 
     // No flag: every one of the four tools is refused, even with a root readwrite token.
     for (tool, args) in [
@@ -365,7 +365,7 @@ fn m3_failed_introductions_do_not_use_up_the_daily_budget() {
     // Fetches in flight count (a burst cannot overshoot).
     ctx.begin_intro(2, now).unwrap();
     ctx.begin_intro(2, now).unwrap();
-    assert_eq!(ctx.begin_intro(2, now).unwrap_err().kind, shelf::error::Kind::RateLimited);
+    assert_eq!(ctx.begin_intro(2, now).unwrap_err().kind, vault::error::Kind::RateLimited);
     ctx.end_intro(true, now);
     ctx.end_intro(true, now);
     // Two proven ones spent the day; it frees up after 24 hours.
@@ -437,7 +437,7 @@ fn m5_parked_requests_expire_and_stop_counting() {
 #[tokio::test(flavor = "multi_thread")]
 async fn m6_stalled_hosts_do_not_hold_up_the_round() {
     let d = tmp("m6");
-    fs::write(d.join("shelf.toml"), "[peer]\nhost = \"s2.example\"\nallow_http_loopback = true\n").unwrap();
+    fs::write(d.join("vault.toml"), "[peer]\nhost = \"s2.example\"\nallow_http_loopback = true\n").unwrap();
     // Two hosts that accept connections and never answer.
     let mut hosts = Vec::new();
     for _ in 0..2 {
@@ -482,9 +482,9 @@ async fn m6_stalled_hosts_do_not_hold_up_the_round() {
 #[test]
 fn m7_a_new_invite_revokes_the_older_open_ones() {
     let mut cfg = Config::default();
-    let mut nu = shelf::users_admin::NewUser::new("nick");
+    let mut nu = vault::users_admin::NewUser::new("nick");
     nu.home_folder = false;
-    shelf::users_admin::create_user(&mut cfg, &nu, &shelf::users_admin::CreateCtx { actor: None, now: 1_800_000_000, reserved_names: vec![], confirm_root: false }).unwrap();
+    vault::users_admin::create_user(&mut cfg, &nu, &vault::users_admin::CreateCtx { actor: None, now: 1_800_000_000, reserved_names: vec![], confirm_root: false }).unwrap();
     let mut store = InviteStore::default();
     let now = 1_800_000_000;
     let first = invites::create(&mut store, &cfg, "nick", InviteKind::SetPassword, Some("sam"), None, now).unwrap();
@@ -502,19 +502,19 @@ fn m7_a_new_invite_revokes_the_older_open_ones() {
 #[tokio::test]
 async fn l1_a_newline_in_a_bulk_display_name_or_role_is_refused() {
     let d = tmp("l1");
-    fs::write(d.join("shelf.toml"), admin_cfg()).unwrap();
-    let app = shelf::http::app(&d).unwrap();
+    fs::write(d.join("vault.toml"), admin_cfg()).unwrap();
+    let app = vault::http::app(&d).unwrap();
     let (st, v) = adm(&app, "POST", "/v1/admin/users/bulk", json!({ "users": [{ "name": "newbie", "display_name": "Bob\nevil role=admin" }] })).await;
     assert_eq!(st, 400, "{v}");
     let (st, v) = adm(&app, "POST", "/v1/admin/users/bulk", json!({ "users": [{ "name": "newbie", "role": "user\nevil" }] })).await;
     assert_eq!(st, 400, "{v}");
-    let cfg = Config::load(&d.join("shelf.toml")).unwrap();
+    let cfg = Config::load(&d.join("vault.toml")).unwrap();
     assert!(cfg.user("evil").is_none() && cfg.user("newbie").is_none());
 }
 
 #[test]
 fn l7_6to4_ipv4_compatible_and_teredo_addresses_are_judged_by_the_address_inside() {
-    use shelf::peer::client::ip_allowed;
+    use vault::peer::client::ip_allowed;
     let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
     // 2002:7f00:0001:: is 6to4 for 127.0.0.1; 2002:0a00:0001:: for 10.0.0.1
     for bad in ["2002:7f00:1::1", "2002:a00:1::1", "2002:c0a8:101::1", "::10.0.0.1", "::192.0.2.1", "2001:0:4136:e378:8000:63bf:3fff:fdd2"] {
@@ -528,13 +528,13 @@ fn l7_6to4_ipv4_compatible_and_teredo_addresses_are_judged_by_the_address_inside
 
 fn view_fixture(name: &str) -> (PathBuf, Router) {
     let dir = web_setup(name);
-    let h = shelf::auth::hash_password(PW).unwrap();
-    let p = dir.join("shelf.toml");
+    let h = vault::auth::hash_password(PW).unwrap();
+    let p = dir.join("vault.toml");
     let t = fs::read_to_string(&p).unwrap();
     fs::write(
         &p,
         format!(
-            "{t}\n[[users]]\nname = \"sam\"\npassword_hash = \"{h}\"\n[[users.grants]]\nfolder = \"projects\"\naccess = \"readwrite\"\ndelegate = true\n\n[peer]\nhost = \"shelf.test\"\n"
+            "{t}\n[[users]]\nname = \"sam\"\npassword_hash = \"{h}\"\n[[users.grants]]\nfolder = \"projects\"\naccess = \"readwrite\"\ndelegate = true\n\n[peer]\nhost = \"vault.test\"\n"
         ),
     )
     .unwrap();
@@ -543,16 +543,16 @@ fn view_fixture(name: &str) -> (PathBuf, Router) {
     let mut r = incoming("ar_01JVERIFY001", "sam", "kid@s1.example", "s1.example", &["projects/x"], RequestStatus::Pending, now);
     r.intro = true;
     AccessStore::open(&dir).unwrap().update_incoming(|b| b.insert(r, &AccessConfig::default(), now)).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     (dir, app)
 }
 
 fn hs(session: &str, ip: &str) -> Vec<(&'static str, String)> {
     vec![
         ("content-type", "application/x-www-form-urlencoded".to_string()),
-        ("cookie", format!("shelf_csrf={CSRF}; {session}")),
+        ("cookie", format!("vault_csrf={CSRF}; {session}")),
         ("x-forwarded-for", ip.to_string()),
-        ("host", "shelf.test".to_string()),
+        ("host", "vault.test".to_string()),
     ]
 }
 
@@ -582,7 +582,7 @@ async fn target_can_verify_the_key_of_an_introduced_requester() {
     assert!(!Registry::load(&dir).unwrap().peer("s1.example").unwrap().key_confirmed_by_user);
 
     // right fingerprint (grouped, upper case): verified
-    let grouped = shelf::peer::identity::group4(&fp).to_uppercase().replace(' ', "+");
+    let grouped = vault::peer::identity::group4(&fp).to_uppercase().replace(' ', "+");
     let r = send(&app, "POST", "/access/ar_01JVERIFY001/confirm-key", &hs(&sam, "10.80.0.1"), &format!("csrf={CSRF}&fingerprint={grouped}")).await;
     assert_eq!(r.status.as_u16(), 303, "{}", r.body);
     assert!(Registry::load(&dir).unwrap().peer("s1.example").unwrap().key_confirmed_by_user);

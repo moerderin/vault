@@ -22,7 +22,7 @@ use std::path::Path;
 
 use crate::{
     config::Config,
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     peer::{ops::PeerGrants, registry::{PeerStatus, Registry}},
 };
 
@@ -64,34 +64,34 @@ pub fn answer_grant(
     let store = AccessStore::open(data_dir)?;
     let _g = store.lock()?;
     let mut book = store.load_incoming()?;
-    let req = book.get(id).filter(|r| r.to == ans.user).ok_or_else(|| ShelfError::not_found("no such request"))?.clone();
+    let req = book.get(id).filter(|r| r.to == ans.user).ok_or_else(|| VaultError::not_found("no such request"))?.clone();
     if req.status == RequestStatus::Granted {
         let grants = req.answer.map(|a| a.grants).unwrap_or_default();
         return Ok((Applied::Repeated, grants));
     }
     if req.status != RequestStatus::Pending {
-        return Err(ShelfError::conflict(format!("the request is already {}", req.status.as_str()))
+        return Err(VaultError::conflict(format!("the request is already {}", req.status.as_str()))
             .with_details(serde_json::json!({ "reason": "already_answered", "status": req.status.as_str() })));
     }
     if now > req.expires_at {
-        return Err(ShelfError::expired("the request has expired").with_details(serde_json::json!({ "reason": "request_expired" })));
+        return Err(VaultError::expired("the request has expired").with_details(serde_json::json!({ "reason": "request_expired" })));
     }
     // No widening beyond what was asked (ACCESS-REQUESTS.md 6.4).
     for w in wishes {
         if w.access > req.level {
-            return Err(ShelfError::forbidden("the answer may not give more than was requested").with_details(serde_json::json!({ "reason": "exceeds_request" })));
+            return Err(VaultError::forbidden("the answer may not give more than was requested").with_details(serde_json::json!({ "reason": "exceeds_request" })));
         }
         if !req.ask_available && !req.paths.is_empty() {
             let f = crate::paths::grant_folder(&w.folder)?;
             if !req.paths.iter().any(|p| crate::paths::covers(p, &f)) {
-                return Err(ShelfError::forbidden("the answer may not add folders that were not requested").with_details(serde_json::json!({ "reason": "exceeds_request" })));
+                return Err(VaultError::forbidden("the answer may not add folders that were not requested").with_details(serde_json::json!({ "reason": "exceeds_request" })));
             }
         }
     }
     let registry = Registry::load(data_dir)?;
     let peer = registry.peer(&req.from_server).filter(|p| matches!(p.status, PeerStatus::Active | PeerStatus::Introduced));
     let Some(peer) = peer else {
-        return Err(ShelfError::forbidden("the requesting server is not a known peer").with_details(serde_json::json!({ "reason": "peer_unknown" })));
+        return Err(VaultError::forbidden("the requesting server is not a known peer").with_details(serde_json::json!({ "reason": "peer_unknown" })));
     };
     let checked = model::check_delegation(
         &model::DelegationInput { cfg, granter: ans.user, peer_active: peer.status == PeerStatus::Active, max_duration_days: ans.max_duration_days, now },
@@ -215,7 +215,7 @@ pub fn forget_user(data_dir: &Path, name: &str, now: u64) -> Result<ForgetReport
     }
     for r in &notify {
         if let Err(e) = inbound::rewrite_note(data_dir, r) {
-            eprintln!("shelf: access request note not rewritten: {e}");
+            eprintln!("vault: access request note not rewritten: {e}");
         }
         answer::enqueue_for(data_dir, r, now)?;
     }
@@ -231,11 +231,11 @@ pub fn confirm_sender_key(data_dir: &Path, user: &str, id: &str, typed_fingerpri
     let store = AccessStore::open(data_dir)?;
     let _g = store.lock()?;
     let book = store.load_incoming()?;
-    let req = book.get(id).filter(|r| r.to == user).ok_or_else(|| ShelfError::not_found("no such request"))?;
+    let req = book.get(id).filter(|r| r.to == user).ok_or_else(|| VaultError::not_found("no such request"))?;
     let mut reg = Registry::load(data_dir)?;
-    let peer = reg.peer(&req.from_server).ok_or_else(|| ShelfError::not_found("no such server"))?;
+    let peer = reg.peer(&req.from_server).ok_or_else(|| VaultError::not_found("no such server"))?;
     if !crate::peer::identity::fingerprints_match(typed_fingerprint, &peer.fingerprint) {
-        return Err(ShelfError::forbidden("the fingerprint you gave is not the fingerprint of that server's key").with_details(serde_json::json!({ "reason": "fingerprint_mismatch" })));
+        return Err(VaultError::forbidden("the fingerprint you gave is not the fingerprint of that server's key").with_details(serde_json::json!({ "reason": "fingerprint_mismatch" })));
     }
     let host = req.from_server.clone();
     reg.set_key_confirmed(&host)?;
@@ -286,11 +286,11 @@ fn forget_policy(store: &AccessStore, name: &str) -> Result<()> {
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(ShelfError::internal("storage error")),
+        Err(_) => return Err(VaultError::internal("storage error")),
     };
-    let mut table: toml::Table = text.parse().map_err(|_| ShelfError::internal("storage error"))?;
+    let mut table: toml::Table = text.parse().map_err(|_| VaultError::internal("storage error"))?;
     if table.remove(name).is_some() {
-        let out = toml::to_string(&table).map_err(|_| ShelfError::internal("storage error"))?;
+        let out = toml::to_string(&table).map_err(|_| VaultError::internal("storage error"))?;
         crate::store::write_atomic(&path, out.as_bytes())?;
     }
     Ok(())

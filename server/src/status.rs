@@ -1,5 +1,5 @@
 //! Note-format check for configured folders (the inbox by default). Schema-driven (Q4): the
-//! rules come from `[[inbox_schema]]` entries in `shelf.toml`; nothing about field names or
+//! rules come from `[[inbox_schema]]` entries in `vault.toml`; nothing about field names or
 //! values is hardcoded here except the built-in default used when the config has no entries.
 //!
 //! Behaviour for a write to `path`:
@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::{
     config::{Config, FieldKind, InboxSchema, SchemaField},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     note, paths, util,
 };
 use std::path::Path;
@@ -95,8 +95,8 @@ fn pick(schemas: &[InboxSchema], path: &str) -> Option<InboxSchema> {
     schemas.iter().filter(|s| paths::covers(&s.folder, path)).max_by_key(|s| s.folder.len()).cloned()
 }
 
-fn invalid(folder: &str, field: &str, reason: String) -> ShelfError {
-    ShelfError::bad_request(format!("note in '{folder}' is not valid: {reason}"))
+fn invalid(folder: &str, field: &str, reason: String) -> VaultError {
+    VaultError::bad_request(format!("note in '{folder}' is not valid: {reason}"))
         .with_details(json!({ "status": "invalid", "reason": reason, "field": field }))
 }
 
@@ -175,11 +175,11 @@ pub fn check_write(path: &str, content: &str, author: &str) -> Result<Option<Str
 }
 
 /// Called by the store before a note is written (`write`, `edit`): reads the schemas from
-/// `<data_dir>/shelf.toml` on every call (the config is already reloaded per request, so a
+/// `<data_dir>/vault.toml` on every call (the config is already reloaded per request, so a
 /// change applies at once). An unreadable config falls back to the built-in default; the rest
 /// of the server denies access in that case anyway.
 pub fn check_write_in(data_dir: &Path, path: &str, content: &str, author: &str) -> Result<Option<String>> {
-    let cfg = Config::load(&data_dir.join("shelf.toml")).unwrap_or_default();
+    let cfg = Config::load(&data_dir.join("vault.toml")).unwrap_or_default();
     check_with(&cfg.inbox_schema, path, content, author, &today())
 }
 

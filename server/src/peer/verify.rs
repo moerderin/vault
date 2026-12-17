@@ -8,7 +8,7 @@
 //! 4. `content-digest` matches the body (`bad_signature`)
 //! 5. timing: `now <= expires`, `created <= now + 30`, `created >= boot_time` (`expired`; no slack, SR5 #3)
 //! 6. replay: `(keyid, authority, nonce)` unseen (`replayed`; cache full: `rate_limited` / `overloaded`)
-//! 7. `shelf-acting-user` host equals the peer's name (`forbidden`: `acting_user_foreign_host`)
+//! 7. `vault-acting-user` host equals the peer's name (`forbidden`: `acting_user_foreign_host`)
 //!
 //! Step 8 (grants) belongs to the operation handlers. A failure code always carries `peer` when
 //! the peer is known, and a `reason` in `details` for the `forbidden` family.
@@ -17,7 +17,7 @@ use ed25519_dalek::VerifyingKey;
 use serde_json::json;
 
 use crate::{
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     peer::{
         identity,
         registry::{valid_alias, PeerStatus, Registry},
@@ -38,7 +38,7 @@ pub struct Verified {
     pub kid: String,
     pub nonce: String,
     pub created: u64,
-    /// `name@peerhost` when the request covered `shelf-acting-user`.
+    /// `name@peerhost` when the request covered `vault-acting-user`.
     pub acting_user: Option<String>,
 }
 
@@ -49,8 +49,8 @@ pub struct Verifier {
     boot_time: u64,
 }
 
-fn forbidden(peer: &str, reason: &str, msg: &str) -> ShelfError {
-    ShelfError::forbidden(msg).with_peer(peer).with_details(json!({ "reason": reason }))
+fn forbidden(peer: &str, reason: &str, msg: &str) -> VaultError {
+    VaultError::forbidden(msg).with_peer(peer).with_details(json!({ "reason": reason }))
 }
 
 impl Verifier {
@@ -80,7 +80,7 @@ impl Verifier {
 
     fn find_key(&self, reg: &Registry, keyid: &str, now: u64) -> Result<(String, VerifyingKey)> {
         let Some((host, kid)) = sig::split_keyid(keyid) else {
-            return Err(ShelfError::bad_signature("keyid must be <host>:<kid>"));
+            return Err(VaultError::bad_signature("keyid must be <host>:<kid>"));
         };
         // Step 1.
         let peer = match reg.peer(host) {
@@ -102,7 +102,7 @@ impl Verifier {
                 }
             }
         }
-        Err(ShelfError::key_mismatch("the signing key is not the pinned key of this peer").with_peer(host))
+        Err(VaultError::key_mismatch("the signing key is not the pinned key of this peer").with_peer(host))
     }
 
     /// Steps 1-7 against the registry. `acting_user_required` is true on folder operations.
@@ -127,13 +127,13 @@ impl Verifier {
         let parsed = parse_headers(msg)?;
         let keyid = parsed.params.keyid.clone().unwrap_or_default();
         let Some((khost, kid)) = sig::split_keyid(&keyid) else {
-            return Err(ShelfError::bad_signature("keyid must be <host>:<kid>"));
+            return Err(VaultError::bad_signature("keyid must be <host>:<kid>"));
         };
         if khost != host {
             return Err(forbidden(khost, "peer_unknown", "keyid host does not match the expected peer"));
         }
         if kid != identity::kid_of(&key.to_bytes()) {
-            return Err(ShelfError::key_mismatch("the signing key is not the expected key").with_peer(host));
+            return Err(VaultError::key_mismatch("the signing key is not the expected key").with_peer(host));
         }
         self.finish(host, key, msg, body, &parsed, now, acting_user_required, true)
     }
@@ -146,19 +146,19 @@ impl Verifier {
         self.verify_self_signed_acting(host, key, msg, body, now, false)
     }
 
-    /// `verify_self_signed` for a message that carries `shelf-acting-user` (access requests from
+    /// `verify_self_signed` for a message that carries `vault-acting-user` (access requests from
     /// a server that is not known yet; the key is proven separately by its discovery document).
     pub fn verify_self_signed_acting(&self, host: &str, key: &VerifyingKey, msg: &Msg, body: &[u8], now: u64, acting_user_required: bool) -> Result<Verified> {
         let parsed = parse_headers(msg)?;
         let keyid = parsed.params.keyid.clone().unwrap_or_default();
         let Some((khost, kid)) = sig::split_keyid(&keyid) else {
-            return Err(ShelfError::bad_signature("keyid must be <host>:<kid>"));
+            return Err(VaultError::bad_signature("keyid must be <host>:<kid>"));
         };
         if khost != host {
             return Err(forbidden(khost, "peer_unknown", "keyid host does not match the expected peer"));
         }
         if kid != identity::kid_of(&key.to_bytes()) {
-            return Err(ShelfError::key_mismatch("the signing key is not the expected key").with_peer(host));
+            return Err(VaultError::key_mismatch("the signing key is not the expected key").with_peer(host));
         }
         self.finish(host, key, msg, body, &parsed, now, acting_user_required, false)
     }
@@ -175,24 +175,24 @@ impl Verifier {
         acting_user_required: bool,
         use_replay: bool,
     ) -> Result<Verified> {
-        let peer_err = |e: ShelfError| e.with_peer(host);
+        let peer_err = |e: VaultError| e.with_peer(host);
         // Steps 3 and 4.
-        sig::validate_shelf(parsed, acting_user_required).map_err(peer_err)?;
+        sig::validate_vault(parsed, acting_user_required).map_err(peer_err)?;
         sig::verify_request(msg, body, parsed, key).map_err(peer_err)?;
-        // `validate_shelf` guarantees these are present.
+        // `validate_vault` guarantees these are present.
         let created = parsed.params.created.unwrap_or(0);
         let expires = parsed.params.expires.unwrap_or(0);
         let nonce = parsed.params.nonce.clone().unwrap_or_default();
         let keyid = parsed.params.keyid.clone().unwrap_or_default();
         // Step 5.
         if now > expires {
-            return Err(peer_err(ShelfError::expired("the signature has expired")));
+            return Err(peer_err(VaultError::expired("the signature has expired")));
         }
         if created > now + SKEW_SECS {
-            return Err(peer_err(ShelfError::expired("the signature was created in the future")));
+            return Err(peer_err(VaultError::expired("the signature was created in the future")));
         }
         if created < self.boot_time {
-            return Err(peer_err(ShelfError::expired("the signature predates this server's start")));
+            return Err(peer_err(VaultError::expired("the signature predates this server's start")));
         }
         // Step 6.
         // The slot is keyed by authority too: a signed request replayed to another server name
@@ -203,7 +203,7 @@ impl Verifier {
         }
         // Step 7.
         let acting_user = if acting_user_required {
-            let v = msg.header(sig::ACTING_USER).ok_or_else(|| peer_err(ShelfError::bad_signature("shelf-acting-user is missing")))?;
+            let v = msg.header(sig::ACTING_USER).ok_or_else(|| peer_err(VaultError::bad_signature("vault-acting-user is missing")))?;
             Some(check_acting_user(host, &v)?)
         } else {
             None
@@ -220,20 +220,20 @@ impl Verifier {
 }
 
 fn parse_headers(msg: &Msg) -> Result<sig::ParsedSignature> {
-    let input = msg.header("signature-input").ok_or_else(|| ShelfError::bad_signature("Signature-Input header is missing"))?;
-    let signature = msg.header("signature").ok_or_else(|| ShelfError::bad_signature("Signature header is missing"))?;
+    let input = msg.header("signature-input").ok_or_else(|| VaultError::bad_signature("Signature-Input header is missing"))?;
+    let signature = msg.header("signature").ok_or_else(|| VaultError::bad_signature("Signature header is missing"))?;
     sig::parse(&input, &signature, sig::LABEL)
 }
 
 /// Step 7: `name@host` where host is the verified peer's name.
 fn check_acting_user(peer: &str, value: &str) -> Result<String> {
     let Some((name, host)) = value.rsplit_once('@') else {
-        return Err(ShelfError::bad_request("shelf-acting-user must be name@host")
+        return Err(VaultError::bad_request("vault-acting-user must be name@host")
             .with_peer(peer)
             .with_details(json!({ "reason": "acting_user_malformed" })));
     };
     if !valid_alias(name) {
-        return Err(ShelfError::bad_request("shelf-acting-user name is malformed")
+        return Err(VaultError::bad_request("vault-acting-user name is malformed")
             .with_peer(peer)
             .with_details(json!({ "reason": "acting_user_malformed" })));
     }

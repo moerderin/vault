@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use common::*;
-use shelf::{
+use vault::{
     config::Config,
     http::app_with_state,
     peer::limits::SystemClock,
@@ -23,7 +23,7 @@ fn alice_hdr() -> Vec<(&'static str, String)> {
 #[tokio::test]
 async fn big_body_without_or_with_bad_auth_is_refused_without_reading_it() {
     let dir = web_setup("x6a_f1");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let big = "x".repeat(4 * 1024 * 1024);
     for path in ["/api/write", "/mcp"] {
         let r = send(&app, "POST", path, &[], &big).await;
@@ -82,7 +82,7 @@ async fn config_is_cached_and_a_flood_from_one_ip_gets_429() {
     let r = send(&app, "GET", "/login", &[("x-forwarded-for", "10.60.0.2".into())], "").await;
     assert_eq!(r.status, StatusCode::OK);
     // A change is seen at once.
-    let p = dir.join("shelf.toml");
+    let p = dir.join("vault.toml");
     let t = std::fs::read_to_string(&p).unwrap();
     std::fs::write(&p, format!("{t}\n# changed\n")).unwrap();
     state.config();
@@ -94,7 +94,7 @@ async fn config_is_cached_and_a_flood_from_one_ip_gets_429() {
 #[tokio::test]
 async fn attacker_failures_do_not_lock_out_the_owner_on_another_address() {
     let dir = web_setup("x6a_f3");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for _ in 0..8 {
         let body = format!("username=alice&password=wrong&csrf={CSRF}");
         send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.61.0.9".into())]), &body).await;
@@ -106,7 +106,7 @@ async fn attacker_failures_do_not_lock_out_the_owner_on_another_address() {
 
 #[test]
 fn global_account_ceiling_is_short_and_spares_known_addresses() {
-    use shelf::auth::{global_delay_ms, LoginGuard, Reject, GLOBAL_FREE_FAILURES, GLOBAL_MAX_DELAY_MS};
+    use vault::auth::{global_delay_ms, LoginGuard, Reject, GLOBAL_FREE_FAILURES, GLOBAL_MAX_DELAY_MS};
     assert_eq!(global_delay_ms(GLOBAL_FREE_FAILURES - 1), 0);
     assert_eq!(global_delay_ms(10_000), GLOBAL_MAX_DELAY_MS);
     let mut g = LoginGuard::default();
@@ -132,19 +132,19 @@ fn share_list_and_revoke_are_limited_to_the_tokens_scope() {
     seed(&dir, "projects/a.md", "# a\n");
     let (store, cfg) = open(&dir);
     let rw = token(&cfg, "alice-rw");
-    let v = shelf::share::create(&store, rw, "projects/a.md", None, false).unwrap();
+    let v = vault::share::create(&store, rw, "projects/a.md", None, false).unwrap();
     let id = v["id"].as_str().unwrap().to_string();
     // A token of the same user with no grants neither sees nor revokes it.
     let mut narrow = rw.clone();
     narrow.grants.clear();
-    let l = shelf::share::list(&store, &narrow).unwrap();
+    let l = vault::share::list(&store, &narrow).unwrap();
     assert!(l["shares"].as_array().unwrap().is_empty());
-    assert_eq!(shelf::share::revoke(&store, &narrow, &id).unwrap_err().code(), "not_found");
+    assert_eq!(vault::share::revoke(&store, &narrow, &id).unwrap_err().code(), "not_found");
     // Another user cannot either.
     let bob = token(&cfg, "bob-ro");
-    assert_eq!(shelf::share::revoke(&store, bob, &id).unwrap_err().code(), "not_found");
-    assert_eq!(shelf::share::list(&store, rw).unwrap()["shares"].as_array().unwrap().len(), 1);
-    assert!(shelf::share::revoke(&store, rw, &id).is_ok());
+    assert_eq!(vault::share::revoke(&store, bob, &id).unwrap_err().code(), "not_found");
+    assert_eq!(vault::share::list(&store, rw).unwrap()["shares"].as_array().unwrap().len(), 1);
+    assert!(vault::share::revoke(&store, rw, &id).is_ok());
 }
 
 // ---- #5: audit log keeps security events; reads are audited ------------------------------------
@@ -153,7 +153,7 @@ fn share_list_and_revoke_are_limited_to_the_tokens_scope() {
 async fn share_views_are_aggregated_and_token_reads_are_audited() {
     let dir = web_setup("x6a_f5");
     seed(&dir, "projects/a.md", "# a\n");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for _ in 0..5 {
         let r = send(&app, "POST", "/api/read", &alice_hdr(), r#"{"path":"projects/a.md"}"#).await;
         assert_eq!(r.status, StatusCode::OK);
@@ -178,7 +178,7 @@ fn audit_reads_accepts_named_options_only() {
 #[tokio::test]
 async fn failed_logins_land_in_security_log() {
     let dir = web_setup("x6a_f5_sec");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let body = format!("username=alice&password=wrong&csrf={CSRF}");
     send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.62.0.1".into())]), &body).await;
     let sec = std::fs::read_to_string(dir.join("security.log")).unwrap_or_default();
@@ -195,12 +195,12 @@ async fn mcp_batch_over_the_cap_is_refused_and_the_budget_stops_tool_calls() {
     let tok = cfg.tokens.iter().find(|t| t.label == "alice-rw").unwrap().clone();
     let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}"#;
     let batch = |n: usize| format!("[{}]", vec![call; n].join(","));
-    let out = shelf::mcp::handle_authed(&state, &tok, batch(21).as_bytes(), "127.0.0.1", Duration::from_secs(20)).unwrap().unwrap();
+    let out = vault::mcp::handle_authed(&state, &tok, batch(21).as_bytes(), "127.0.0.1", Duration::from_secs(20)).unwrap().unwrap();
     assert_eq!(out["error"]["code"], -32600, "{out}");
-    let out = shelf::mcp::handle_authed(&state, &tok, batch(20).as_bytes(), "127.0.0.1", Duration::from_secs(20)).unwrap().unwrap();
+    let out = vault::mcp::handle_authed(&state, &tok, batch(20).as_bytes(), "127.0.0.1", Duration::from_secs(20)).unwrap().unwrap();
     assert_eq!(out.as_array().unwrap().len(), 20);
     // An exhausted budget fails the calls instead of doing the work.
-    let out = shelf::mcp::handle_authed(&state, &tok, batch(3).as_bytes(), "127.0.0.1", Duration::ZERO).unwrap().unwrap();
+    let out = vault::mcp::handle_authed(&state, &tok, batch(3).as_bytes(), "127.0.0.1", Duration::ZERO).unwrap().unwrap();
     assert!(out.as_array().unwrap().iter().all(|r| r["error"]["code"] == -32000), "{out}");
 }
 
@@ -233,7 +233,7 @@ fn a_note_with_thousands_of_links_is_capped() {
     let rw = token(&cfg, "alice-rw");
     let r = store.read(rw, "projects/many.md").unwrap();
     let v = serde_json::to_value(&r).unwrap();
-    assert!(v["links"].as_array().unwrap().len() <= shelf::note::MAX_LINKS_PER_NOTE);
+    assert!(v["links"].as_array().unwrap().len() <= vault::note::MAX_LINKS_PER_NOTE);
     assert_eq!(v["links_truncated"], true);
     let small = store.read(rw, "projects/many.md").map(|_| ()).is_ok();
     assert!(small);
@@ -255,7 +255,7 @@ fn trash_is_purged_by_size_and_age() {
     assert!(size <= 3000 + 1100, "trash stays near its cap: {size}");
     assert!(size > 0, "the newest entry is kept");
     // Age: everything older than keep goes, with an injected clock.
-    let far = u128::from(shelf::util::now_secs()) * 1000 + 40 * 86_400_000;
+    let far = u128::from(vault::util::now_secs()) * 1000 + 40 * 86_400_000;
     store.purge_trash_at(far, None);
     assert_eq!(dir_size(&dir.join(".trash")), 0);
 }
@@ -294,5 +294,5 @@ fn quota_and_trash_config_keys_parse() {
     assert_eq!((c.trash_max_mb, c.trash_keep_days, c.default_quota_mb), (7, 3, 11));
     assert_eq!(c.users[0].quota_mb, Some(2));
     let d = Config::parse("").unwrap();
-    assert_eq!(d.default_quota_mb, shelf::config::DEFAULT_QUOTA_MB);
+    assert_eq!(d.default_quota_mb, vault::config::DEFAULT_QUOTA_MB);
 }

@@ -19,7 +19,7 @@
 //! - No script is used (the viewer CSP forbids it); everything dynamic is escaped with `view::esc`.
 //!
 //! The logic is the A1 functions (`users_admin`, `invites`), run under the same lock and save order as
-//! the JSON routes (invites first, then `shelf.toml`), so a running server sees the change on the next
+//! the JSON routes (invites first, then `vault.toml`), so a running server sees the change on the next
 //! request. Audit actions are the ones the JSON routes write.
 
 use std::{
@@ -41,7 +41,7 @@ use crate::{
     audit,
     auth::{self, now_ms, CONFIG_REWRITE, CSRF_COOKIE, MAX_PASSWORD_LEN, SESSION_COOKIE},
     config::{sha256_hex, Config, Grant, Role},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     http::{AppState, Peer},
     invites::{self, Invite, InviteKind, InviteState, InviteStore},
     paths,
@@ -54,7 +54,7 @@ use crate::{
 /// Largest form body (a bulk paste of 100 lines is far below this).
 const BODY_LIMIT: usize = 64 * 1024;
 /// Names that are routes of their own and so cannot be user names.
-const ROUTE_NAMES: &[&str] = &["new", "audit", "bulk"];
+pub(crate) const ROUTE_NAMES: &[&str] = &["new", "audit", "bulk"];
 const AUDIT_PREFIXES: &[&str] = &["user.", "invite.", "grant.", "token.", "login", "access."];
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -214,14 +214,83 @@ fn needs_reauth(state: &AppState, who: &Who) -> bool {
     reauth_left(&who.skey, state.config().user_settings.admin_reauth_secs, now_secs()) == 0
 }
 
-fn reauth_redirect(next: &str) -> Response {
-    redirect(&format!("/admin/reauth?next={}", next.replace('/', "%2F")))
-}
-
 /// Only the admin user pages, with plain path characters.
 fn safe_next(next: &str) -> String {
     let ok = next.starts_with("/admin/users") && !next.contains("//") && next.chars().all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c));
     if ok { next.to_string() } else { "/admin/users".to_string() }
+}
+
+/// Sensitive POSTs: when the password was not confirmed lately, answer with a page that holds the
+/// same fields and asks for the password; the next POST carries `password`, which is checked here
+/// and, if right, the action goes ahead in the same request. `None` = go on.
+fn password_gate(state: &AppState, headers: &HeaderMap, who: &Who, f: &Pairs, url: &str, title: &str) -> Option<Response> {
+    if !needs_reauth(state, who) {
+        return None;
+    }
+    let pg = page_ctx(state, headers);
+    let show = |status: StatusCode, msg: Option<&str>| render(state, headers, who, &pg, status, title, &confirm_html(&pg, url, f, msg));
+    let pw = field(f, "password");
+    if pw.is_empty() {
+        return Some(show(StatusCode::OK, None));
+    }
+    if pw.len() > MAX_PASSWORD_LEN {
+        return Some(show(StatusCode::BAD_REQUEST, Some("Enter your password.")));
+    }
+    let ip_key = ip_bucket(&who.ip);
+    let user_key = format!("adminreauth:{}", who.user);
+    let reserved = state.guard.lock().unwrap_or_else(|p| p.into_inner()).reserve(&ip_key, &user_key, now_ms());
+    if let Err(reject) = reserved {
+        audit_ev(state, "user.reauth", &who.user, None, reject.audit_result(), &who.ip);
+        let mut r = show(StatusCode::TOO_MANY_REQUESTS, Some("Too many attempts. Try again later."));
+        if let Ok(v) = HeaderValue::from_str(&reject.retry_secs().to_string()) {
+            r.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return Some(r);
+    }
+    let Ok(permit) = state.login_sem.clone().try_acquire_owned() else {
+        state.guard.lock().unwrap_or_else(|p| p.into_inner()).refund(&ip_key, &user_key);
+        let mut r = show(StatusCode::TOO_MANY_REQUESTS, Some("The server is busy. Try again in a moment."));
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return Some(r);
+    };
+    let _permit = permit;
+    let cfg = state.config();
+    let ok = match cfg.user(&who.user).filter(|x| x.is_active()).and_then(|x| x.password_hash.clone()) {
+        Some(h) => auth::verify_password(&h, pw),
+        None => {
+            let _ = auth::verify_password(&state.dummy_hash, pw);
+            false
+        }
+    };
+    state.guard.lock().unwrap_or_else(|p| p.into_inner()).finish(&ip_key, &user_key, ok, now_ms());
+    if !ok {
+        audit_ev(state, "user.reauth", &who.user, None, "failed", &who.ip);
+        return Some(show(StatusCode::FORBIDDEN, Some("The password is not right.")));
+    }
+    reauth_mark(&who.skey, now_secs());
+    audit_ev(state, "user.reauth", &who.user, None, "ok", &who.ip);
+    None
+}
+
+/// The "confirm with your password" page: the submitted fields kept as hidden inputs.
+fn confirm_html(pg: &Page, url: &str, f: &Pairs, error: Option<&str>) -> String {
+    let hidden: String = f
+        .iter()
+        .filter(|(k, _)| k != "csrf" && k != "password")
+        .map(|(k, v)| format!("<input type=\"hidden\" name=\"{}\" value=\"{}\">", esc(k), esc(v)))
+        .collect();
+    let back = url.rsplit_once('/').map(|(a, _)| a).unwrap_or("/admin/users");
+    let back = if back.starts_with("/admin/users") { back } else { "/admin/users" };
+    format!(
+        "<div class=\"narrow\"><h1>Confirm with your password</h1>{err}<p class=\"muted\">This change needs your password. Nothing has been saved yet.</p>\
+<form class=\"form card\" method=\"post\" action=\"{url}\">{csrf}{hidden}\
+<label>Your password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required autofocus></label>\
+<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\">Confirm and save</button> <a class=\"btn\" href=\"{back}\">Cancel</a></div></form></div>",
+        err = error.map(|e| banner(false, e)).unwrap_or_default(),
+        csrf = csrf_input(pg),
+        url = esc(url),
+        back = esc(back),
+    )
 }
 
 struct Page {
@@ -259,6 +328,7 @@ fn render(state: &AppState, headers: &HeaderMap, who: &Who, pg: &Page, status: S
         user: who.user.clone(),
         sha256: String::new(),
         grants: Vec::new(),
+        private: Default::default(),
     });
     let access = Access::Session { token, user: who.user.clone() };
     let mut r = view::page_response(&h, &access, title, body);
@@ -288,10 +358,37 @@ fn flash_text(code: &str) -> Option<&'static str> {
 }
 
 fn banner(ok: bool, msg: &str) -> String {
-    format!("<p class=\"{}\" role=\"{}\">{}</p>", if ok { "ok" } else { "error" }, if ok { "status" } else { "alert" }, esc(msg))
+    format!("<p class=\"alert {}\" role=\"{}\">{}</p>", if ok { "ok" } else { "error" }, if ok { "status" } else { "alert" }, esc(msg))
 }
 
-fn err_status(e: &ShelfError) -> StatusCode {
+/// Tabs shared by the admin pages. `cur` is one of "users", "new", "audit".
+fn admin_tabs(cur: &str) -> String {
+    let tab = |id: &str, href: &str, label: &str| {
+        if id == cur {
+            format!("<a href=\"{href}\" aria-current=\"page\">{label}</a>")
+        } else {
+            format!("<a href=\"{href}\">{label}</a>")
+        }
+    };
+    format!(
+        "<nav class=\"tabs\" aria-label=\"Admin\">{}{}{}</nav>",
+        tab("users", "/admin/users", "Users"),
+        tab("new", "/admin/users/new", "New user"),
+        tab("audit", "/admin/users/audit", "Audit log"),
+    )
+}
+
+/// Page title row: heading, optional one-line help, optional right-hand actions.
+fn page_head(title: &str, help: &str, actions: &str) -> String {
+    let help = if help.is_empty() { String::new() } else { format!("<p class=\"muted lede\">{help}</p>") };
+    format!("<div class=\"pagehead\"><div><h1>{title}</h1>{help}</div><div class=\"actions\">{actions}</div></div>")
+}
+
+fn badge(kind: &str, text: &str) -> String {
+    format!("<span class=\"badge {kind}\">{text}</span>")
+}
+
+fn err_status(e: &VaultError) -> StatusCode {
     StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
@@ -314,7 +411,7 @@ fn base_url(state: &AppState, headers: &HeaderMap) -> String {
 
 fn route_name_ok(name: &str) -> Result<()> {
     if ROUTE_NAMES.contains(&name) {
-        return Err(ShelfError::bad_request(format!("'{name}' is a page name and cannot be a user name")));
+        return Err(VaultError::bad_request(format!("'{name}' is a page name and cannot be a user name")));
     }
     Ok(())
 }
@@ -347,11 +444,11 @@ impl Tx {
     }
 }
 
-/// Lock, load, change, save (invites first, then `shelf.toml`), end sessions, audit.
+/// Lock, load, change, save (invites first, then `vault.toml`), end sessions, audit.
 fn mutate<T>(state: &AppState, who: &Who, base: String, f: impl FnOnce(&mut Tx) -> Result<T>) -> Result<T> {
     let dd = &state.data_dir;
     let _g = CONFIG_REWRITE.lock().unwrap_or_else(|p| p.into_inner());
-    let path = dd.join("shelf.toml");
+    let path = dd.join("vault.toml");
     let _lock = Config::lock(&path)?;
     let cfg = Config::load(&path)?;
     let reserved = Registry::load(dd).map(|r| r.peers.iter().map(|p| p.alias.clone()).collect()).unwrap_or_default();
@@ -404,36 +501,77 @@ async fn users_page(State(state): State<Arc<AppState>>, peer: Peer, headers: Hea
             shown += 1;
             let last = seen.get(&s.name).map(|t| when(*t)).unwrap_or_else(|| "never".to_string());
             let status = match (s.status, s.has_password) {
-                (crate::config::UserStatus::Disabled, _) => "disabled",
-                (_, false) => "invited",
-                _ => "active",
+                (crate::config::UserStatus::Disabled, _) => badge("off", "disabled"),
+                (_, false) => badge("warn", "invited"),
+                _ => badge("good", "active"),
             };
+            let role_b = if s.role == Role::Admin { badge("info", "admin") } else { badge("", "member") };
             rows.push_str(&format!(
-                "<tr><td><a href=\"/admin/users/{n}\">{n}</a>{disp}</td><td>{role}</td><td>{status}</td><td>{last}</td><td>{tok}</td><td>{inv}</td></tr>",
+                "<tr><td><a class=\"rowlink\" href=\"/admin/users/{n}\">{n}</a>{disp}</td><td>{role}</td><td>{status}</td><td>{last}</td><td class=\"num\">{tok}</td><td class=\"num\">{inv}</td></tr>",
                 n = esc(&s.name),
-                disp = s.display_name.as_deref().map(|d| format!(" <span class=\"muted\">{}</span>", esc(d))).unwrap_or_default(),
-                role = role_word(s.role),
+                disp = s.display_name.as_deref().map(|d| format!("<div class=\"muted small\">{}</div>", esc(d))).unwrap_or_default(),
+                role = role_b,
                 last = esc(&last),
                 tok = s.tokens,
                 inv = s.open_invites,
             ));
         }
+        let pg = page_ctx(&state, &headers);
         let table = if rows.is_empty() {
-            "<p class=\"muted\">No users match.</p>".to_string()
+            "<div class=\"empty\"><p><strong>No users match.</strong></p><p class=\"muted\">Try a shorter name, or <a href=\"/admin/users\">clear the filter</a>.</p></div>".to_string()
         } else {
-            format!("<table class=\"tokens\"><thead><tr><th>User</th><th>Role</th><th>Status</th><th>Last seen</th><th>Tokens</th><th>Open invites</th></tr></thead><tbody>{rows}</tbody></table>")
+            format!("<div class=\"tablewrap\"><table class=\"tbl\"><thead><tr><th>User</th><th>Role</th><th>Status</th><th>Last seen</th><th class=\"num\">Tokens</th><th class=\"num\">Open invites</th></tr></thead><tbody>{rows}</tbody></table></div>")
         };
         let flash = q.done.as_deref().and_then(flash_text).map(|t| banner(true, t)).unwrap_or_default();
         let body = format!(
-            "<h1>Users</h1>{flash}<p><a href=\"/admin/users/new\">New user or bulk create</a> &middot; <a href=\"/admin/users/audit\">Audit log</a></p>\
-<form class=\"search\" method=\"get\" action=\"/admin/users\"><input name=\"q\" type=\"search\" value=\"{qv}\" placeholder=\"Filter by name\" aria-label=\"Filter by name\"></form>\
-<p class=\"muted\">{shown} shown. Last seen is the latest browser session activity; tokens and invites do not count.</p>{table}",
+            "{tabs}{head}{flash}\
+<form class=\"toolbar\" method=\"get\" action=\"/admin/users\" role=\"search\"><input name=\"q\" type=\"search\" value=\"{qv}\" placeholder=\"Filter by name\" aria-label=\"Filter by name\">\
+<button class=\"btn\" type=\"submit\">Filter</button></form>\
+<p class=\"muted small\">{shown} shown. Last seen is the latest browser session activity; tokens and invites do not count.</p>{table}{open}",
+            tabs = admin_tabs("users"),
+            head = page_head("Users", "Everyone who can sign in to this server. Each user's folder named after them is private: not even admins can open it through Vault. Anyone with access to the server's disk or its config file still can; see docs/PRIVATE-HOMES.md.", "<a class=\"btn primary\" href=\"/admin/users/new\">New user</a>"),
             qv = esc(&q.q),
+            open = open_invites_card(&store, &pg, now),
         );
-        let pg = page_ctx(&state, &headers);
         render(&state, &headers, &who, &pg, StatusCode::OK, "Users", &body)
     })
     .await
+}
+
+/// Name-less invites that have no user row: the open ones and the ones that ran out. Empty
+/// string when there are none.
+fn open_invites_card(store: &InviteStore, pg: &Page, now: u64) -> String {
+    let mut rows = String::new();
+    for i in store.list(None).into_iter().filter(|i| i.kind == InviteKind::NewUser) {
+        let st = i.state(now);
+        if !matches!(st, InviteState::Open | InviteState::Expired) {
+            continue;
+        }
+        let revoke = if st == InviteState::Open {
+            format!(
+                "<form method=\"post\" action=\"/admin/users/new\">{}<input type=\"hidden\" name=\"mode\" value=\"invite-revoke\"><input type=\"hidden\" name=\"id\" value=\"{}\"><button class=\"btn small\" type=\"submit\">Revoke</button></form>",
+                csrf_input(pg),
+                esc(&i.id)
+            )
+        } else {
+            String::new()
+        };
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&i.id),
+            if st == InviteState::Open { badge("warn", "open") } else { badge("off", "expired") },
+            esc(&i.created_by),
+            esc(&when(i.expires_at)),
+            revoke
+        ));
+    }
+    if rows.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<section class=\"card\"><h2>Open invite links</h2><p class=\"muted small\">Links where the person chooses their own name. They are not users yet, so they are listed here.</p>\
+<div class=\"tablewrap\"><table class=\"tbl\"><thead><tr><th>Id</th><th>State</th><th>Made by</th><th>Expires</th><th></th></tr></thead><tbody>{rows}</tbody></table></div></section>"
+    )
 }
 
 fn role_word(r: Role) -> &'static str {
@@ -456,31 +594,28 @@ fn last_seen_map(state: &AppState) -> HashMap<String, u64> {
 fn new_form_html(pg: &Page, error: Option<&str>, lines: &str, preview: &str) -> String {
     let err = error.map(|e| banner(false, e)).unwrap_or_default();
     let csrf = csrf_input(pg);
+    // The plain page is one field. Preview/bulk output (from a direct POST) still renders its table.
+    let bulk = if lines.is_empty() && preview.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<section class=\"card\"><h2>Many users</h2><form class=\"form\" method=\"post\" action=\"/admin/users/new\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"preview\">\
+<label>Users<textarea class=\"mono\" name=\"lines\" rows=\"8\">{lines}</textarea></label>\
+<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\">Preview</button></div></form></section>{preview}",
+            lines = esc(lines),
+        )
+    };
     format!(
-        "<h1>New user</h1><p><a href=\"/admin/users\">All users</a></p>{err}\
-<p class=\"muted\">The person sets their own password through a one-time invite link. You never see it.</p>\
-<h2>One user</h2>\
-<form class=\"login\" method=\"post\" action=\"/admin/users/new\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"single\">\
-<label>Name <input name=\"name\" maxlength=\"64\" required autocomplete=\"off\"></label>\
-<label>Display name (optional) <input name=\"display_name\" maxlength=\"64\"></label>\
-<label>Role <select name=\"role\"><option value=\"user\" selected>Member</option><option value=\"admin\">Admin</option></select></label>\
-<label>Grants, one per line: <code>folder:read</code>, <code>folder:readwrite</code>, add <code>:delegate</code> to allow handing it to other servers\
-<textarea name=\"grants\" rows=\"3\" cols=\"40\"></textarea></label>\
-<label class=\"opt\"><input type=\"checkbox\" name=\"home_folder\" value=\"1\" checked> Give a home folder named after the user (read and write, delegable)</label>\
-<label class=\"opt\"><input type=\"checkbox\" name=\"confirm_root\" value=\"1\"> I mean a grant on the whole tree (only if a line above is empty-folder)</label>\
-<label>Quota in MB (optional, 0 = unlimited) <input name=\"quota_mb\" inputmode=\"numeric\"></label>\
-<label>Invite lifetime in hours (1 to 336, blank = server default) <input name=\"ttl_hours\" inputmode=\"numeric\"></label>\
-<button type=\"submit\">Create user and invite link</button></form>\
-<h2>Many users</h2>\
-<p class=\"muted\">One per line: <code>name [role=member|owner] [display=\"Full Name\"] [grant=folder:read|readwrite[:delegate]]... [quota=MB] [home=no]</code>. \
-Lines starting with <code>#</code> are ignored. At most {max} lines. First a preview (nothing is written), then you confirm.</p>\
-<form class=\"login\" method=\"post\" action=\"/admin/users/new\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"preview\">\
-<label>Users<textarea name=\"lines\" rows=\"8\" cols=\"60\">{lines}</textarea></label>\
-<label class=\"opt\"><input type=\"checkbox\" name=\"confirm_root\" value=\"1\"> Allow grants on the whole tree</label>\
-<label>Invite lifetime in hours (blank = server default) <input name=\"ttl_hours\" inputmode=\"numeric\"></label>\
-<button type=\"submit\">Preview</button></form>{preview}",
-        lines = esc(lines),
-        max = ua::BULK_MAX_LINES,
+        "{tabs}{head}{err}\
+<section class=\"card narrow\"><form class=\"form\" method=\"post\" action=\"/admin/users/new\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"invite-link\">\
+<p class=\"muted\">One link for one new person. They choose their own name and password when they open it.</p>\
+<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\" autofocus>Create invite link</button></div></form></section>\
+<ol class=\"steps muted\"><li>You send them the link. It works once and expires in a few days.</li>\
+<li>They choose their own name and password.</li>\
+<li>They add an agent token from their account page and take it from there.</li></ol>\
+<p class=\"muted small\">They get a normal member account with a home folder named after the name they choose. Roles, other folders, quotas or many users at once are done by an agent through the <code>admin_create_users</code> and <code>admin_set_grant</code> tools, or from the user's page after you create them.</p>{bulk}",
+        tabs = admin_tabs("new"),
+        head = page_head("New user", "", ""),
     )
 }
 
@@ -497,17 +632,9 @@ async fn new_page(State(state): State<Arc<AppState>>, peer: Peer, headers: Heade
     .await
 }
 
-fn reauth_hint(state: &AppState, who: &Who, next: &str) -> String {
-    let win = state.config().user_settings.admin_reauth_secs;
-    let left = reauth_left(&who.skey, win, now_secs());
-    if left > 0 {
-        format!("<p class=\"muted\">Password confirmed for about {} more minute(s).</p>", left.div_ceil(60))
-    } else {
-        format!(
-            "<p class=\"muted\">Sensitive actions ask for your password first. <a href=\"/admin/reauth?next={}\">Confirm it now</a>.</p>",
-            esc(&next.replace('/', "%2F"))
-        )
-    }
+fn reauth_hint(_state: &AppState, _who: &Who, _next: &str) -> String {
+    // The password is asked for when you press save (see `password_gate`), not up front.
+    String::new()
 }
 
 fn parse_grant_lines(text: &str) -> std::result::Result<Vec<GrantSpec>, String> {
@@ -529,7 +656,7 @@ fn opt_num(s: &str, what: &str) -> Result<Option<u64>> {
     if s.is_empty() {
         return Ok(None);
     }
-    s.parse::<u64>().map(Some).map_err(|_| ShelfError::bad_request(format!("{what} must be a whole number")))
+    s.parse::<u64>().map(Some).map_err(|_| VaultError::bad_request(format!("{what} must be a whole number")))
 }
 
 /// What a finished write shows: a redirect, or a one-time page holding secrets.
@@ -548,20 +675,24 @@ async fn new_post(State(state): State<Arc<AppState>>, peer: Peer, headers: Heade
         };
         let mode = field(&f, "mode").to_string();
         let lines = field(&f, "lines").to_string();
-        let sensitive = matches!(mode.as_str(), "single" | "commit");
-        if sensitive && needs_reauth(&state, &who) {
-            return reauth_redirect("/admin/users/new");
+        let sensitive = matches!(mode.as_str(), "single" | "commit" | "invite-link");
+        if sensitive {
+            if let Some(r) = password_gate(&state, &headers, &who, &f, "/admin/users/new", "Confirm password") {
+                return r;
+            }
         }
         let base = base_url(&state, &headers);
         let pg = page_ctx(&state, &headers);
-        let fail = |e: &ShelfError, lines: &str, preview: &str| {
+        let fail = |e: &VaultError, lines: &str, preview: &str| {
             audit_ev(&state, "user.create", &who.user, None, e.code(), &who.ip);
             render(&state, &headers, &who, &pg, err_status(e), "New user", &new_form_html(&pg, Some(&e.message), lines, preview))
         };
         let out: Result<Done> = match mode.as_str() {
             "single" => create_single(&state, &who, base, &f),
+            "invite-link" => create_open_invite(&state, &who, base, &f),
+            "invite-revoke" => revoke_open_invite(&state, &who, base, &f),
             "preview" | "commit" => bulk(&state, &who, base, &f, mode == "preview", &pg),
-            _ => Err(ShelfError::bad_request("unknown form")),
+            _ => Err(VaultError::bad_request("unknown form")),
         };
         match out {
             Ok(Done::Redirect(to)) => redirect(&to),
@@ -586,7 +717,7 @@ fn create_single(state: &AppState, who: &Who, base: String, f: &Pairs) -> Result
     nu.display_name = (!display.is_empty()).then(|| display.to_string());
     nu.quota_mb = opt_num(field(f, "quota_mb"), "quota")?;
     nu.home_folder = checked(f, "home_folder");
-    nu.grants = parse_grant_lines(field(f, "grants")).map_err(ShelfError::bad_request)?;
+    nu.grants = parse_grant_lines(field(f, "grants")).map_err(VaultError::bad_request)?;
     let ttl = opt_num(field(f, "ttl_hours"), "invite lifetime")?;
     let confirm_root = checked(f, "confirm_root");
     let issued = mutate(state, who, base, |tx| {
@@ -601,6 +732,43 @@ fn create_single(state: &AppState, who: &Who, base: String, f: &Pairs) -> Result
     Ok(Done::Secret { title: "User created".into(), html: invite_reveal(&name, &issued.0, issued.1, "User created") })
 }
 
+/// A name-less invite: the person chooses their own name and password on the invite page.
+fn create_open_invite(state: &AppState, who: &Who, base: String, f: &Pairs) -> Result<Done> {
+    let ttl = opt_num(field(f, "ttl_hours"), "invite lifetime")?;
+    let (link, exp) = mutate(state, who, base, |tx| {
+        let i = invites::create_new_user(&mut tx.invites, &tx.cfg, Some(&tx.actor.clone()), ttl, tx.now)?;
+        tx.audit("invite.new", OPEN_INVITE_TARGET);
+        Ok((tx.link(&i.token), i.expires_at))
+    })?;
+    let html = format!(
+        "<div class=\"newtoken\" role=\"status\"><h1>Invite link created</h1>\
+<p>Hand it over through a channel you trust. It is shown only once and cannot be shown again; it works once, until {exp}.</p>\
+<p><input class=\"tokenbox\" readonly size=\"60\" value=\"{l}\" aria-label=\"Invite link\"></p>\
+<p class=\"muted\">Next: they open the link and choose their own name and password, then add an agent token from their account page. If this page is reloaded the form is sent again and makes a second link. Until it is used, the link is listed on the Users page.</p></div>\
+<p><a href=\"/admin/users\">All users</a></p>",
+        exp = esc(&when(exp)),
+        l = esc(&link),
+    );
+    Ok(Done::Secret { title: "Invite link".into(), html })
+}
+
+/// Revoke a name-less invite (it has no user page to hang a button on).
+fn revoke_open_invite(state: &AppState, who: &Who, base: String, f: &Pairs) -> Result<Done> {
+    let id = field(f, "id").to_string();
+    mutate(state, who, base, |tx| {
+        if !tx.invites.invites.iter().any(|i| i.id == id && i.kind == InviteKind::NewUser) {
+            return Err(VaultError::not_found("no such invite"));
+        }
+        invites::revoke(&mut tx.invites, &id, tx.now)?;
+        tx.audit("invite.revoke", OPEN_INVITE_TARGET);
+        Ok(())
+    })?;
+    Ok(Done::Redirect("/admin/users?done=invite-revoked".into()))
+}
+
+/// Audit target of a name-less invite (there is no user yet).
+const OPEN_INVITE_TARGET: &str = "(new user)";
+
 /// The one-time box with an invite link.
 fn invite_reveal(user: &str, link: &str, expires_at: u64, heading: &str) -> String {
     format!(
@@ -608,7 +776,7 @@ fn invite_reveal(user: &str, link: &str, expires_at: u64, heading: &str) -> Stri
 <p>Invite link for <strong>{u}</strong>. Hand it over through a channel you trust. It is shown only once and cannot be shown again; \
 it works once, until {exp}.</p>\
 <p><input class=\"tokenbox\" readonly size=\"60\" value=\"{l}\" aria-label=\"Invite link\"></p>\
-<p class=\"muted\">If this page is reloaded the form is sent again. Make a new invite from the user page if you lose the link.</p></div>\
+<p class=\"muted\">Next: they open the link and choose a password, then add an agent token from their account page. If this page is reloaded the form is sent again. Make a new invite from the user page if you lose the link.</p></div>\
 <p><a href=\"/admin/users/{u}\">Back to {u}</a> &middot; <a href=\"/admin/users\">All users</a></p>",
         h = esc(heading),
         u = esc(user),
@@ -641,9 +809,9 @@ fn bulk(state: &AppState, who: &Who, base: String, f: &Pairs, dry: bool, pg: &Pa
         }
         let commit = if rep.all_ok() && !rep.lines.is_empty() {
             format!(
-                "<form class=\"login\" method=\"post\" action=\"/admin/users/new\">{}<input type=\"hidden\" name=\"mode\" value=\"commit\">\
+                "<form class=\"form\" method=\"post\" action=\"/admin/users/new\">{}<input type=\"hidden\" name=\"mode\" value=\"commit\">\
 <input type=\"hidden\" name=\"lines\" value=\"{}\"><input type=\"hidden\" name=\"ttl_hours\" value=\"{}\">{}\
-<button type=\"submit\">Create {} users and invite links</button></form>\
+<button class=\"btn primary\" type=\"submit\">Create {} users and invite links</button></form>\
 <p class=\"muted\">Creating asks for your password first if you have not confirmed it in the last few minutes; then send this form again.</p>",
                 csrf_input(pg),
                 esc(&text),
@@ -657,7 +825,7 @@ fn bulk(state: &AppState, who: &Who, base: String, f: &Pairs, dry: bool, pg: &Pa
             banner(false, "Fix the lines marked in red, then preview again. Nothing was written.")
         };
         let preview = format!(
-            "<h2>Preview (nothing written yet)</h2><table class=\"tokens\"><thead><tr><th>Line</th><th>Name</th><th>Result</th></tr></thead><tbody>{rows}</tbody></table>{commit}"
+            "<h2>Preview (nothing written yet)</h2><div class=\"tablewrap\"><table class=\"tbl\"><thead><tr><th>Line</th><th>Name</th><th>Result</th></tr></thead><tbody>{rows}</tbody></table></div>{commit}"
         );
         return Ok(Done::Page { title: "Preview".into(), html: format!("{}{}", new_form_html(pg, None, &text, ""), preview) });
     }
@@ -666,7 +834,7 @@ fn bulk(state: &AppState, who: &Who, base: String, f: &Pairs, dry: bool, pg: &Pa
         let rep = ua::bulk_create(&mut tx.cfg, &mut tx.invites, &text, &ctx, false, ttl)?;
         if !rep.all_ok() {
             let first = rep.lines.iter().find_map(|r| r.error.as_ref().map(|e| format!("line {}: {e}", r.line_no))).unwrap_or_default();
-            return Err(ShelfError::bad_request(format!("some lines are invalid, nothing was created ({first})")));
+            return Err(VaultError::bad_request(format!("some lines are invalid, nothing was created ({first})")));
         }
         tx.audit("user.bulk", &format!("{} users", rep.lines.len()));
         let mut rows = String::new();
@@ -682,7 +850,7 @@ fn bulk(state: &AppState, who: &Who, base: String, f: &Pairs, dry: bool, pg: &Pa
             "<div class=\"newtoken\" role=\"status\"><h1>{} users created</h1>\
 <p>The invite links are shown only once. Copy them now. Each works once.</p>\
 <p><textarea class=\"tokenbox\" readonly rows=\"{}\" cols=\"70\" aria-label=\"Invite links\">{}</textarea></p>\
-<table class=\"tokens\"><thead><tr><th>Name</th><th>Link works until</th></tr></thead><tbody>{rows}</tbody></table></div>\
+<div class=\"tablewrap\"><table class=\"tbl\"><thead><tr><th>Name</th><th>Link works until</th></tr></thead><tbody>{rows}</tbody></table></div></div>\
 <p><a href=\"/admin/users\">All users</a></p>",
             rep.lines.len(),
             rep.lines.len().clamp(3, 20),
@@ -709,16 +877,21 @@ fn detail_html(state: &AppState, who: &Who, pg: &Page, name: &str, flash: Option
     let csrf = csrf_input(pg);
     let n = esc(name);
     let action = |a: &str| format!("/admin/users/{n}/{a}");
-    let status = if !u.is_active() { "disabled" } else if u.password_hash.is_none() { "invited (no password yet)" } else { "active" };
-    let mut b = format!("<h1>{n}</h1><p><a href=\"/admin/users\">All users</a> &middot; <a href=\"/admin/users/audit?actor=&amp;action=\">Audit log</a></p>");
+    let status = if !u.is_active() { badge("off", "disabled") } else if u.password_hash.is_none() { badge("warn", "invited (no password yet)") } else { badge("good", "active") };
+    let role_b = if u.role == Role::Admin { badge("info", "admin") } else { badge("", "member") };
+    let mut b = format!(
+        "{}<p class=\"crumbs\"><a href=\"/admin/users\">Users</a> / {n}</p>{}",
+        admin_tabs("users"),
+        page_head(&format!("{n} {role_b}"), "", "")
+    );
     if let Some((ok, m)) = flash {
         b.push_str(&banner(ok, &m));
     }
     b.push_str(&reauth_hint(state, who, &format!("/admin/users/{name}")));
     b.push_str(&format!(
-        "<table class=\"frontmatter\"><tbody><tr><th>Status</th><td>{status}</td></tr><tr><th>Role</th><td>{role}</td></tr>\
+        "<section class=\"card\"><table class=\"kv\"><tbody><tr><th>Status</th><td>{status}</td></tr><tr><th>Role</th><td>{role}</td></tr>\
 <tr><th>Display name</th><td>{disp}</td></tr><tr><th>Last seen</th><td>{seen}</td></tr><tr><th>Created</th><td>{created}</td></tr>\
-<tr><th>Quota</th><td>{quota}</td></tr></tbody></table>",
+<tr><th>Quota</th><td>{quota}</td></tr></tbody></table></section>",
         role = role_word(u.role),
         disp = u.display_name.as_deref().map(esc).unwrap_or_else(|| "-".into()),
         seen = seen.map(|t| esc(&when(t))).unwrap_or_else(|| "never".into()),
@@ -727,13 +900,14 @@ fn detail_html(state: &AppState, who: &Who, pg: &Page, name: &str, flash: Option
     ));
     // Profile and role.
     b.push_str(&format!(
-        "<h2>Profile</h2><form class=\"login\" method=\"post\" action=\"{act}\">{csrf}\
+        "<div class=\"cols\"><section class=\"card\"><h2>Profile</h2><form class=\"form\" method=\"post\" action=\"{act}\">{csrf}\
 <label>Display name <input name=\"display_name\" maxlength=\"64\" value=\"{disp}\"></label>\
-<label>Quota in MB (blank = server default, 0 = unlimited) <input name=\"quota_mb\" inputmode=\"numeric\" value=\"{q}\"></label>\
-<button type=\"submit\">Save</button></form>\
-<h2>Role</h2><form class=\"login\" method=\"post\" action=\"{role_act}\">{csrf}\
+<label>Quota in MB <span class=\"hint\">blank = server default, 0 = unlimited</span><input name=\"quota_mb\" inputmode=\"numeric\" value=\"{q}\"></label>\
+<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\">Save</button></div></form></section>\
+<section class=\"card\"><h2>Role</h2><form class=\"form\" method=\"post\" action=\"{role_act}\">{csrf}\
 <label>Role <select name=\"role\"><option value=\"user\"{su}>Member</option><option value=\"admin\"{sa}>Admin</option></select></label>\
-<button type=\"submit\">Change role</button></form>",
+<p class=\"muted small\">Admins can manage every user, grant and token.</p>\
+<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\">Change role</button></div></form></section></div>",
         act = action("profile"),
         role_act = action("role"),
         disp = esc(u.display_name.as_deref().unwrap_or("")),
@@ -742,14 +916,14 @@ fn detail_html(state: &AppState, who: &Who, pg: &Page, name: &str, flash: Option
         sa = if u.role == Role::Admin { " selected" } else { "" },
     ));
     // Grants.
-    b.push_str("<h2>Grants</h2>");
+    b.push_str("<section class=\"card\"><h2>Grants</h2>");
     if u.grants.is_empty() {
-        b.push_str("<p class=\"muted\">No grants: this user can open nothing.</p>");
+        b.push_str("<p class=\"empty muted\">No grants: this user can open nothing.</p>");
     } else {
         let mut rows = String::new();
         for g in &u.grants {
             rows.push_str(&format!(
-                "<tr><td>{f}</td><td>{a}</td><td>{d}</td><td><form method=\"post\" action=\"{act}\">{csrf}<input type=\"hidden\" name=\"folder\" value=\"{fv}\"><button type=\"submit\">Remove</button></form></td></tr>",
+                "<tr><td>{f}</td><td>{a}</td><td>{d}</td><td><form method=\"post\" action=\"{act}\">{csrf}<input type=\"hidden\" name=\"folder\" value=\"{fv}\"><button class=\"btn small\" type=\"submit\">Remove</button></form></td></tr>",
                 f = esc(&paths::show_folder(&g.folder)),
                 a = ua::access_word(g.access),
                 d = if u.delegate.contains(&g.folder) { "yes" } else { "no" },
@@ -757,20 +931,20 @@ fn detail_html(state: &AppState, who: &Who, pg: &Page, name: &str, flash: Option
                 fv = esc(&g.folder),
             ));
         }
-        b.push_str(&format!("<table class=\"tokens\"><thead><tr><th>Folder</th><th>Access</th><th>Delegable</th><th></th></tr></thead><tbody>{rows}</tbody></table>"));
+        b.push_str(&format!("<div class=\"tablewrap\"><table class=\"tbl\"><thead><tr><th>Folder</th><th>Access</th><th>Delegable</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>"));
     }
     b.push_str(&format!(
-        "<h3>Add or change a grant</h3><form class=\"login\" method=\"post\" action=\"{}\">{csrf}\
-<label>Folder (empty = the whole tree) <input name=\"folder\" maxlength=\"200\"></label>\
+        "<h3>Add or change a grant</h3><form class=\"form\" method=\"post\" action=\"{}\">{csrf}\
+<label>Folder <span class=\"hint\">empty = the whole tree</span><input name=\"folder\" maxlength=\"200\"></label>\
 <fieldset><legend>Access</legend><label class=\"opt\"><input type=\"radio\" name=\"access\" value=\"read\" checked> Read</label>\
 <label class=\"opt\"><input type=\"radio\" name=\"access\" value=\"readwrite\"> Read and write</label></fieldset>\
 <label class=\"opt\"><input type=\"checkbox\" name=\"delegate\" value=\"1\"> Delegable to other servers' users</label>\
 <label class=\"opt\"><input type=\"checkbox\" name=\"confirm_root\" value=\"1\"> I mean the whole tree (needed when the folder is empty)</label>\
-<button type=\"submit\">Save grant</button></form>",
+<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\">Save grant</button></div></form></section>",
         action("grant")
     ));
     // Tokens.
-    b.push_str("<h2>Tokens</h2>");
+    b.push_str("<section class=\"card\"><h2>Tokens</h2>");
     let toks = ua::list_tokens(&cfg, Some(name));
     if toks.is_empty() {
         b.push_str("<p class=\"muted\">No tokens.</p>");
@@ -788,7 +962,7 @@ fn detail_html(state: &AppState, who: &Who, pg: &Page, name: &str, flash: Option
                 None => "never".to_string(),
             };
             rows.push_str(&format!(
-                "<tr><td>{l}</td><td>{scope}</td><td>{c}</td><td>{e}</td><td>{aa}</td><td><form method=\"post\" action=\"{act}\">{csrf}<input type=\"hidden\" name=\"label\" value=\"{l}\"><button type=\"submit\">Revoke</button></form></td></tr>",
+                "<tr><td>{l}</td><td>{scope}</td><td>{c}</td><td>{e}</td><td>{aa}</td><td><form method=\"post\" action=\"{act}\">{csrf}<input type=\"hidden\" name=\"label\" value=\"{l}\"><button class=\"btn small\" type=\"submit\">Revoke</button></form></td></tr>",
                 l = esc(&t.label),
                 c = t.created_at.map(|c| esc(&when(c))).unwrap_or_else(|| "unknown".into()),
                 e = esc(&exp),
@@ -796,28 +970,28 @@ fn detail_html(state: &AppState, who: &Who, pg: &Page, name: &str, flash: Option
                 act = action("token-revoke"),
             ));
         }
-        b.push_str(&format!("<table class=\"tokens\"><thead><tr><th>Label</th><th>Folders</th><th>Created</th><th>Expires</th><th>May answer access</th><th></th></tr></thead><tbody>{rows}</tbody></table>"));
+        b.push_str(&format!("<div class=\"tablewrap\"><table class=\"tbl\"><thead><tr><th>Label</th><th>Folders</th><th>Created</th><th>Expires</th><th>May answer access</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>"));
     }
     b.push_str(&format!(
-        "<h3>New token</h3><form class=\"login\" method=\"post\" action=\"{}\">{csrf}\
-<label>Label (letters, digits, - _ .) <input name=\"label\" maxlength=\"64\" required></label>\
-<label>Expires in days (1 to 3650, blank = never) <input name=\"days\" inputmode=\"numeric\"></label>\
+        "<h3>New token</h3><form class=\"form\" method=\"post\" action=\"{}\">{csrf}\
+<div class=\"grid2\"><label>Label <span class=\"hint\">letters, digits, - _ .</span><input name=\"label\" maxlength=\"64\" required></label>\
+<label>Expires in days <span class=\"hint\">1 to 3650, blank = never</span><input name=\"days\" inputmode=\"numeric\"></label></div>\
 <label class=\"opt\"><input type=\"checkbox\" name=\"answer_access\" value=\"1\"> May answer access requests</label>\
-<p class=\"muted\">The token gets all of this user's grants. It is shown once.</p>\
-<button type=\"submit\">Create token</button></form>",
+<p class=\"muted small\">The token gets this user's grants, except the user's private home when you are not that user (only the user can have a token made that opens their own home). It is shown once.</p>\
+<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\">Create token</button></div></form></section>",
         action("token-new")
     ));
     // Invites.
-    b.push_str("<h2>Invites</h2>");
+    b.push_str("<div class=\"cols\"><section class=\"card\"><h2>Password links</h2>");
     let invs: Vec<&Invite> = store.list(Some(name));
     if invs.is_empty() {
-        b.push_str("<p class=\"muted\">No invites.</p>");
+        b.push_str("<p class=\"muted\">No links made yet.</p>");
     } else {
         let mut rows = String::new();
         for i in &invs {
             let st = i.state(now);
             let rev = if st == InviteState::Open {
-                format!("<form method=\"post\" action=\"{}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{}\"><button type=\"submit\">Revoke</button></form>", action("invite-revoke"), esc(&i.id))
+                format!("<form method=\"post\" action=\"{}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{}\"><button class=\"btn small\" type=\"submit\">Revoke</button></form>", action("invite-revoke"), esc(&i.id))
             } else {
                 String::new()
             };
@@ -830,36 +1004,49 @@ fn detail_html(state: &AppState, who: &Who, pg: &Page, name: &str, flash: Option
                 exp = esc(&when(i.expires_at)),
             ));
         }
-        b.push_str(&format!("<table class=\"tokens\"><thead><tr><th>Id</th><th>Kind</th><th>State</th><th>Made by</th><th>Expires</th><th></th></tr></thead><tbody>{rows}</tbody></table>"));
+        b.push_str(&format!("<div class=\"tablewrap\"><table class=\"tbl\"><thead><tr><th>Id</th><th>Kind</th><th>State</th><th>Made by</th><th>Expires</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>"));
     }
-    let kind_text = if u.password_hash.is_some() { "reset-password invite (replaces the password and ends their sessions)" } else { "set-password invite" };
+    let has_pw = u.password_hash.is_some();
+    let (heading, blurb) = if has_pw {
+        ("Forgot their password?", "Make a link they can use to choose a new password. It works once. Their old password stops working and they are signed out everywhere. You never see the new password.")
+    } else {
+        ("They have not set a password yet", "Make a fresh link they can use to choose their password. Any older link stops working. The link works once.")
+    };
+    let tokens_opt = if has_pw {
+        "<label class=\"opt\"><input type=\"checkbox\" name=\"revoke_tokens\" value=\"1\"> Also turn off their agent tokens <span class=\"hint\">Tick this if you think a token leaked. Leave it off for a plain forgotten password: their agents keep working.</span></label>"
+    } else {
+        ""
+    };
     b.push_str(&format!(
-        "<h3>New invite link</h3><p class=\"muted\">Makes a {kind_text}. The link is shown once.</p>\
-<form class=\"login\" method=\"post\" action=\"{}\">{csrf}\
-<label>Lifetime in hours (1 to 336, blank = server default) <input name=\"ttl_hours\" inputmode=\"numeric\"></label>\
-<label class=\"opt\"><input type=\"checkbox\" name=\"revoke_tokens\" value=\"1\"> Also revoke all their tokens (reset invites only)</label>\
-<button type=\"submit\">Create invite link</button></form>",
-        action("invite")
+        "<h3>{heading}</h3><p class=\"muted small\">{blurb} The link is shown once, right after you make it.</p>\
+<p class=\"muted small\"><strong>Warning:</strong> whoever opens a link made here can sign in as this user and read their private folder. Do not make one unless the user asked for it. Making one is always written to the audit log.</p>\
+<form class=\"form\" method=\"post\" action=\"{}\">{csrf}\
+<label>Link works for (hours) <span class=\"hint\">1 to 336. Leave blank for the default.</span><input name=\"ttl_hours\" inputmode=\"numeric\"></label>\
+{tokens_opt}\
+<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\">{btn}</button></div></form></section>",
+        action("invite"),
+        btn = if has_pw { "Create password reset link" } else { "Create new link" },
     ));
     // Disable, enable, delete.
-    b.push_str("<h2>Account</h2>");
+    b.push_str("<section class=\"card danger-zone\"><h2>Danger zone</h2>");
     if u.is_active() {
         b.push_str(&format!(
-            "<form class=\"login\" method=\"post\" action=\"{}\">{csrf}\
+            "<form class=\"form\" method=\"post\" action=\"{}\">{csrf}\
 <label class=\"opt\"><input type=\"checkbox\" name=\"confirm\" value=\"1\" required> Yes, disable {n}: no login, sessions end, tokens stop</label>\
-<button type=\"submit\">Disable user</button></form>",
+<div class=\"formactions\"><button class=\"btn danger\" type=\"submit\">Disable user</button></div></form></section>",
             action("disable")
         ));
     } else {
         b.push_str(&format!(
-            "<form class=\"login\" method=\"post\" action=\"{}\">{csrf}<button type=\"submit\">Enable user</button></form>\
-<form class=\"login\" method=\"post\" action=\"{}\">{csrf}\
+            "<form class=\"form\" method=\"post\" action=\"{}\">{csrf}<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\">Enable user</button></div></form><hr>\
+<form class=\"form\" method=\"post\" action=\"{}\">{csrf}\
 <label>Type the name <strong>{n}</strong> to delete this user for good (notes stay on disk) <input name=\"confirm_name\" autocomplete=\"off\" required></label>\
-<button type=\"submit\">Delete user</button></form>",
+<div class=\"formactions\"><button class=\"btn danger\" type=\"submit\">Delete user</button></div></form></section>",
             action("enable"),
             action("delete")
         ));
     }
+    b.push_str("</div>");
     Some(b)
 }
 
@@ -895,8 +1082,10 @@ async fn action_post(State(state): State<Arc<AppState>>, AxPath((name, action)):
             return plain(StatusCode::NOT_FOUND, "Not found", "No such action.");
         }
         let sensitive = matches!(action.as_str(), "role" | "disable" | "delete" | "ungrant" | "invite" | "token-new");
-        if sensitive && needs_reauth(&state, &who) {
-            return reauth_redirect(&format!("/admin/users/{name}"));
+        if sensitive {
+            if let Some(r) = password_gate(&state, &headers, &who, &f, &format!("/admin/users/{name}/{action}"), "Confirm password") {
+                return r;
+            }
         }
         let base = base_url(&state, &headers);
         let pg = page_ctx(&state, &headers);
@@ -936,8 +1125,8 @@ fn audit_action(action: &str) -> &'static str {
     }
 }
 
-fn no_user(name: &str) -> ShelfError {
-    ShelfError::not_found(format!("no user '{name}'"))
+fn no_user(name: &str) -> VaultError {
+    VaultError::not_found(format!("no user '{name}'"))
 }
 
 fn do_action(state: &AppState, who: &Who, base: String, name: &str, action: &str, f: &Pairs) -> Result<Done> {
@@ -968,7 +1157,7 @@ fn do_action(state: &AppState, who: &Who, base: String, name: &str, action: &str
         }
         "disable" => {
             if !checked(f, "confirm") {
-                return Err(ShelfError::bad_request("tick the box to confirm disabling the user"));
+                return Err(VaultError::bad_request("tick the box to confirm disabling the user"));
             }
             mutate(state, who, base, |tx| {
                 ua::disable_user(&mut tx.cfg, name)?;
@@ -1024,7 +1213,7 @@ fn do_action(state: &AppState, who: &Who, base: String, name: &str, action: &str
                 let u = tx.cfg.user(name).ok_or_else(|| no_user(name))?;
                 let kind = if u.password_hash.is_some() { InviteKind::ResetPassword } else { InviteKind::SetPassword };
                 if revoke && kind != InviteKind::ResetPassword {
-                    return Err(ShelfError::bad_request("revoking tokens only applies to a reset-password invite"));
+                    return Err(VaultError::bad_request("revoking tokens only applies to a reset-password invite"));
                 }
                 let i = invites::create(&mut tx.invites, &tx.cfg, name, kind, Some(&tx.actor.clone()), ttl, tx.now)?;
                 tx.audit("invite.new", name);
@@ -1046,7 +1235,7 @@ fn do_action(state: &AppState, who: &Who, base: String, name: &str, action: &str
             mutate(state, who, base, |tx| {
                 // Only an invite of this user: any other id looks like a missing one.
                 if !tx.invites.invites.iter().any(|i| i.id == id && i.user == name) {
-                    return Err(ShelfError::not_found("no such invite"));
+                    return Err(VaultError::not_found("no such invite"));
                 }
                 invites::revoke(&mut tx.invites, &id, tx.now)?;
                 tx.audit("invite.revoke", name);
@@ -1057,17 +1246,21 @@ fn do_action(state: &AppState, who: &Who, base: String, name: &str, action: &str
         "token-new" => {
             let label = field(f, "label").trim().to_string();
             if label.is_empty() || label.len() > 64 || !label.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
-                return Err(ShelfError::bad_request("label must be 1 to 64 characters of letters, digits and - _ ."));
+                return Err(VaultError::bad_request("label must be 1 to 64 characters of letters, digits and - _ ."));
             }
             let days = opt_num(field(f, "days"), "expiry")?;
             if days.is_some_and(|d| !(1..=3650).contains(&d)) {
-                return Err(ShelfError::bad_request("expiry must be 1 to 3650 days"));
+                return Err(VaultError::bad_request("expiry must be 1 to 3650 days"));
             }
             let answer = checked(f, "answer_access");
             let token = mutate(state, who, base, |tx| {
-                let grants: Vec<Grant> = tx.cfg.user(name).ok_or_else(|| no_user(name))?.grants.clone();
+                let mut grants: Vec<Grant> = tx.cfg.user(name).ok_or_else(|| no_user(name))?.grants.clone();
+                if !tx.actor.eq_ignore_ascii_case(name) {
+                    grants.retain(|g| crate::config::home_owner(&tx.cfg, &g.folder).is_none());
+                }
                 let exp = days.map(|d| tx.now + d * 86_400);
-                let t = ua::issue_token(&mut tx.cfg, name, &label, grants, exp, answer, tx.now)?;
+                let actor = tx.actor.clone();
+                let t = ua::issue_token_by(&mut tx.cfg, Some(&actor), name, &label, grants, exp, answer, tx.now)?;
                 tx.audit("token.new", name);
                 Ok(t)
             })?;
@@ -1087,7 +1280,7 @@ Copy it now. It is shown only once and cannot be shown again.</p>\
             let label = field(f, "label").to_string();
             mutate(state, who, base, |tx| {
                 if !tx.cfg.tokens.iter().any(|t| t.label == label && t.user == name) {
-                    return Err(ShelfError::not_found("no such token"));
+                    return Err(VaultError::not_found("no such token"));
                 }
                 ua::revoke_token(&mut tx.cfg, &label)?;
                 tx.audit("token.revoke", name);
@@ -1095,7 +1288,7 @@ Copy it now. It is shown only once and cannot be shown again.</p>\
             })?;
             Ok(to("token-revoked"))
         }
-        _ => Err(ShelfError::not_found("no such action")),
+        _ => Err(VaultError::not_found("no such action")),
     }
 }
 
@@ -1162,18 +1355,19 @@ async fn audit_page(State(state): State<Arc<AppState>>, peer: Peer, headers: Hea
             }
         }
         let table = if rows.is_empty() {
-            "<p class=\"muted\">No matching events.</p>".to_string()
+            "<div class=\"empty\"><p class=\"muted\">No matching events.</p></div>".to_string()
         } else {
-            format!("<table class=\"tokens\"><thead><tr><th>Time (UTC)</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th><th>Address</th></tr></thead><tbody>{rows}</tbody></table>")
+            format!("<div class=\"tablewrap\"><table class=\"tbl\"><thead><tr><th>Time (UTC)</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th><th>Address</th></tr></thead><tbody>{rows}</tbody></table></div>")
         };
         let err = if since_ok { String::new() } else { banner(false, "since must look like 2026-12-14 or 2026-12-14T10:00:00Z; it was ignored.") };
         let body = format!(
-            "<h1>User audit</h1><p><a href=\"/admin/users\">All users</a></p>{err}\
-<form class=\"login\" method=\"get\" action=\"/admin/users/audit\">\
-<label>Actor <input name=\"actor\" value=\"{a}\"></label><label>Action (for example user.create) <input name=\"action\" value=\"{ac}\"></label>\
-<label>Since (UTC date or time) <input name=\"since\" value=\"{s}\"></label><label>Rows (1 to 500) <input name=\"limit\" inputmode=\"numeric\" value=\"{limit}\"></label>\
-<button type=\"submit\">Filter</button></form>\
-<p class=\"muted\">Newest first. Events about users, invites, grants, tokens and logins. Secrets, passwords and note text are never logged.</p>{table}",
+            "{tabs}{head}{err}\
+<form class=\"form card\" method=\"get\" action=\"/admin/users/audit\">\
+<div class=\"grid4\"><label>Actor <input name=\"actor\" value=\"{a}\"></label><label>Action <span class=\"hint\">for example user.create</span><input name=\"action\" value=\"{ac}\"></label>\
+<label>Since <span class=\"hint\">UTC date or time</span><input name=\"since\" value=\"{s}\"></label><label>Rows <span class=\"hint\">1 to 500</span><input name=\"limit\" inputmode=\"numeric\" value=\"{limit}\"></label></div>\
+<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\">Filter</button> <a class=\"btn\" href=\"/admin/users/audit\">Reset</a></div></form>{table}",
+            tabs = admin_tabs("audit"),
+            head = page_head("Audit log", "Newest first. Events about users, invites, grants, tokens and logins. Secrets, passwords and note text are never logged.", ""),
             a = esc(&q.actor),
             ac = esc(&q.action),
             s = esc(&q.since),
@@ -1194,10 +1388,10 @@ struct ReauthQuery {
 
 fn reauth_html(pg: &Page, next: &str, error: Option<&str>) -> String {
     format!(
-        "<h1>Confirm your password</h1>{err}<p class=\"muted\">Sensitive admin actions need your password again. It stays confirmed for a few minutes.</p>\
-<form class=\"login\" method=\"post\" action=\"/admin/reauth\">{csrf}<input type=\"hidden\" name=\"next\" value=\"{next}\">\
+        "<div class=\"narrow\"><h1>Confirm your password</h1>{err}<p class=\"muted\">Sensitive admin actions need your password again. It stays confirmed for a few minutes.</p>\
+<form class=\"form card\" method=\"post\" action=\"/admin/reauth\">{csrf}<input type=\"hidden\" name=\"next\" value=\"{next}\">\
 <label>Your password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required autofocus></label>\
-<button type=\"submit\">Confirm</button></form>",
+<div class=\"formactions\"><button class=\"btn primary\" type=\"submit\">Confirm</button></div></form></div>",
         err = error.map(|e| banner(false, e)).unwrap_or_default(),
         csrf = csrf_input(pg),
         next = esc(next),

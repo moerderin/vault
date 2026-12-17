@@ -4,31 +4,31 @@
 //!
 //! Supported components: the derived `@method`, `@authority`, `@path`, `@query` and plain header
 //! fields (no `;sf`, `;key`, `;req` parameters). The generic functions follow RFC 9421 closely
-//! enough to reproduce the appendix B.2.6 test vector; `sign_shelf_request` and
-//! `validate_shelf` add the Shelf profile on top.
+//! enough to reproduce the appendix B.2.6 test vector; `sign_vault_request` and
+//! `validate_vault` add the Vault profile on top.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     peer::identity,
 };
 
-/// Signature label used on every Shelf request.
-pub const LABEL: &str = "shelf";
-/// `tag` parameter of every Shelf signature.
-pub const TAG: &str = "shelf/1";
+/// Signature label used on every Vault request.
+pub const LABEL: &str = "vault";
+/// `tag` parameter of every Vault signature.
+pub const TAG: &str = "vault/1";
 /// Seconds a signature stays valid (`expires = created + 60`).
 pub const VALIDITY_SECS: u64 = 60;
-/// Components every Shelf request covers, in order.
+/// Components every Vault request covers, in order.
 pub const BASE_COMPONENTS: [&str; 5] = ["@method", "@authority", "@path", "@query", "content-digest"];
 /// Added after the base components on folder operations.
-pub const ACTING_USER: &str = "shelf-acting-user";
+pub const ACTING_USER: &str = "vault-acting-user";
 
-fn bad(msg: impl Into<String>) -> ShelfError {
-    ShelfError::bad_signature(msg)
+fn bad(msg: impl Into<String>) -> VaultError {
+    VaultError::bad_signature(msg)
 }
 
 /// The parts of an HTTP request that signatures cover. `query` is without the leading `?`.
@@ -156,7 +156,7 @@ impl ParamList {
     }
 }
 
-/// The Shelf signature parameters, in the order they are serialized.
+/// The Vault signature parameters, in the order they are serialized.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SigParams {
     pub created: Option<u64>,
@@ -168,8 +168,8 @@ pub struct SigParams {
 }
 
 impl SigParams {
-    /// The full Shelf parameter set: `expires = created + 60`, `alg = ed25519`, `tag = shelf/1`.
-    pub fn shelf(created: u64, nonce: &str, keyid: &str) -> SigParams {
+    /// The full Vault parameter set: `expires = created + 60`, `alg = ed25519`, `tag = vault/1`.
+    pub fn vault(created: u64, nonce: &str, keyid: &str) -> SigParams {
         SigParams {
             created: Some(created),
             expires: Some(created + VALIDITY_SECS),
@@ -254,9 +254,9 @@ pub fn signature_base(msg: &Msg, components: &[&str], params: &ParamList) -> Res
 /// Header values to attach to a signed request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedHeaders {
-    /// `Signature-Input` value, e.g. `shelf=("@method" ...);created=...`
+    /// `Signature-Input` value, e.g. `vault=("@method" ...);created=...`
     pub signature_input: String,
-    /// `Signature` value, e.g. `shelf=:...:`
+    /// `Signature` value, e.g. `vault=:...:`
     pub signature: String,
 }
 
@@ -281,18 +281,18 @@ pub fn split_keyid(keyid: &str) -> Option<(&str, &str)> {
     (!h.is_empty() && k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit())).then_some((h, k))
 }
 
-/// The headers a signed Shelf request must carry, produced by `sign_shelf_request`.
+/// The headers a signed Vault request must carry, produced by `sign_vault_request`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShelfHeaders {
+pub struct VaultHeaders {
     pub content_digest: String,
-    pub shelf_acting_user: Option<String>,
+    pub vault_acting_user: Option<String>,
     pub signed: SignedHeaders,
 }
 
-/// Sign a Shelf request: `@method @authority @path @query content-digest` plus
-/// `shelf-acting-user` when given (omit for the handshake and established calls).
+/// Sign a Vault request: `@method @authority @path @query content-digest` plus
+/// `vault-acting-user` when given (omit for the handshake and established calls).
 #[allow(clippy::too_many_arguments)]
-pub fn sign_shelf_request(
+pub fn sign_vault_request(
     key: &SigningKey,
     signer_host: &str,
     method: &str,
@@ -303,7 +303,7 @@ pub fn sign_shelf_request(
     acting_user: Option<&str>,
     created: u64,
     nonce: &str,
-) -> Result<ShelfHeaders> {
+) -> Result<VaultHeaders> {
     let digest = content_digest(body);
     let mut msg = Msg::new(method, authority, path, query).with_header("content-digest", &digest);
     let mut components: Vec<&str> = BASE_COMPONENTS.to_vec();
@@ -312,9 +312,9 @@ pub fn sign_shelf_request(
         components.push(ACTING_USER);
     }
     let keyid = keyid_for(signer_host, &key.verifying_key().to_bytes());
-    let params = SigParams::shelf(created, nonce, &keyid).to_list();
+    let params = SigParams::vault(created, nonce, &keyid).to_list();
     let signed = sign_with(&msg, &components, &params, LABEL, key)?;
-    Ok(ShelfHeaders { content_digest: digest, shelf_acting_user: acting_user.map(str::to_string), signed })
+    Ok(VaultHeaders { content_digest: digest, vault_acting_user: acting_user.map(str::to_string), signed })
 }
 
 // ---- parsing --------------------------------------------------------------------------------
@@ -474,10 +474,10 @@ pub fn verify(msg: &Msg, parsed: &ParsedSignature, key: &VerifyingKey) -> Result
     key.verify_strict(base.as_bytes(), &Signature::from_bytes(&sig_bytes)).map_err(|_| bad("signature does not verify"))
 }
 
-/// Shelf profile of a parsed signature (PROTOCOL section 3): exact component list, `alg`, `tag`,
+/// Vault profile of a parsed signature (PROTOCOL section 3): exact component list, `alg`, `tag`,
 /// and the parameters a verifier needs. `acting_user_required` is true on folder operations,
 /// false on handshake and established calls.
-pub fn validate_shelf(parsed: &ParsedSignature, acting_user_required: bool) -> Result<()> {
+pub fn validate_vault(parsed: &ParsedSignature, acting_user_required: bool) -> Result<()> {
     let mut want: Vec<&str> = BASE_COMPONENTS.to_vec();
     if acting_user_required {
         want.push(ACTING_USER);
@@ -491,7 +491,7 @@ pub fn validate_shelf(parsed: &ParsedSignature, acting_user_required: bool) -> R
         return Err(bad("alg must be ed25519"));
     }
     if p.tag.as_deref() != Some(TAG) {
-        return Err(bad("tag must be shelf/1"));
+        return Err(bad("tag must be vault/1"));
     }
     let (Some(created), Some(expires)) = (p.created, p.expires) else {
         return Err(bad("created and expires are required"));
@@ -508,7 +508,7 @@ pub fn validate_shelf(parsed: &ParsedSignature, acting_user_required: bool) -> R
     }
 }
 
-/// Full signature check of a Shelf request: signature first, then the body digest (PROTOCOL
+/// Full signature check of a Vault request: signature first, then the body digest (PROTOCOL
 /// section 3 steps 3 and 4). `body` is the exact request body.
 pub fn verify_request(msg: &Msg, body: &[u8], parsed: &ParsedSignature, key: &VerifyingKey) -> Result<()> {
     verify(msg, parsed, key)?;

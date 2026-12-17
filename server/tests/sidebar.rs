@@ -6,8 +6,8 @@ use axum::http::StatusCode;
 use common::{cookie_header, login, send, web_setup, ALICE, PW};
 
 fn add_user(dir: &std::path::Path, name: &str, folder: &str) {
-    let h = shelf::auth::hash_password(PW).unwrap();
-    let p = dir.join("shelf.toml");
+    let h = vault::auth::hash_password(PW).unwrap();
+    let p = dir.join("vault.toml");
     let t = std::fs::read_to_string(&p).unwrap();
     std::fs::write(&p, format!("{t}\n[[users]]\nname = \"{name}\"\npassword_hash = \"{h}\"\ngrants = [{{ folder = \"{folder}\", access = \"read\" }}]\n")).unwrap();
 }
@@ -23,7 +23,7 @@ async fn tree_shows_only_granted_folders_and_marks_the_current_note() {
     common::seed(&dir, "projects/other/o.md", "# O\n");
     common::seed(&dir, "projects/deep/d.md", "# D\n");
     add_user(&dir, "dave", "projects/deep");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let alice = login(&app, "alice", PW, "10.6.0.1").await;
     let r = send(&app, "GET", "/view/projects/sub/n.md", &[cookie_header(&alice)], "").await;
     assert_eq!(r.status, StatusCode::OK);
@@ -55,7 +55,7 @@ async fn names_are_escaped_and_nothing_is_shown_without_grants() {
     let dir = web_setup("side_escape");
     common::seed(&dir, "projects/<i>x&\"y.md", "# X\n");
     common::seed(&dir, "projects/<b>dir/z.md", "# Z\n");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let alice = login(&app, "alice", PW, "10.6.0.4").await;
     let r = send(&app, "GET", "/view/projects/a.md", &[cookie_header(&alice)], "").await;
     let s = side(&r.body);
@@ -69,7 +69,7 @@ async fn names_are_escaped_and_nothing_is_shown_without_grants() {
 #[tokio::test]
 async fn share_pages_and_raw_have_no_tree() {
     let dir = web_setup("side_share");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let r = send(
         &app,
         "POST",
@@ -97,12 +97,12 @@ async fn the_tree_is_capped_and_links_to_the_folder_page() {
     for i in 0..2100 {
         common::seed(&dir, &format!("projects/big/f{i:04}.md"), "x\n");
     }
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let alice = login(&app, "alice", PW, "10.6.0.7").await;
     let r = send(&app, "GET", "/view/projects/a.md", &[cookie_header(&alice)], "").await;
     assert_eq!(r.status, StatusCode::OK);
     let s = side(&r.body);
     let entries = s.matches("<li>").count();
-    assert!(entries <= shelf::view::SIDEBAR_MAX_ENTRIES, "{entries}");
+    assert!(entries <= vault::view::SIDEBAR_MAX_ENTRIES, "{entries}");
     assert!(s.contains("href=\"/view/projects/big/\">more...</a>"), "no more link");
 }

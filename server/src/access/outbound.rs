@@ -2,7 +2,7 @@
 //!
 //! What a local user (U1) does:
 //! - `send_request`: validate, check the target server, introduce it when it is unknown (key
-//!   pinned from its `/.well-known/shelf`, fingerprint recorded for the out-of-band check), store
+//!   pinned from its `/.well-known/vault`, fingerprint recorded for the out-of-band check), store
 //!   the request in `outgoing.json` and send the signed `request`.
 //! - `poll_due`: ask S2 for the status of requests whose answer has not been pushed, with the
 //!   backoff 1 min, 5 min, 30 min, then every 6 h until the request ends or expires. Every
@@ -46,7 +46,7 @@ use crate::{
     },
     audit,
     config::{Access, Config},
-    error::{Kind, Result, ShelfError},
+    error::{Kind, Result, VaultError},
     http::{AppState, Peer as PeerAddr},
     paths,
     peer::{
@@ -93,7 +93,7 @@ pub struct OutCtx {
 impl OutCtx {
     /// Read the config and the identity fresh. Needs `[peer] host`.
     pub fn load(data_dir: &Path) -> Result<OutCtx> {
-        let cfg = Config::load(&data_dir.join("shelf.toml"))?;
+        let cfg = Config::load(&data_dir.join("vault.toml"))?;
         Self::with_config(data_dir, cfg)
     }
 
@@ -101,7 +101,7 @@ impl OutCtx {
         let my_host = cfg
             .peer_host
             .clone()
-            .ok_or_else(|| ShelfError::bad_request("access requests need this server's name: set [peer] host in shelf.toml").with_details(json!({ "reason": "no_peer_host" })))?;
+            .ok_or_else(|| VaultError::bad_request("access requests need this server's name: set [peer] host in vault.toml").with_details(json!({ "reason": "no_peer_host" })))?;
         let identity = Identity::load_or_create(data_dir)?;
         let client = Arc::new(PeerClient::new(identity.clone(), &my_host, cfg.allow_http_loopback));
         Ok(OutCtx { data_dir: data_dir.to_path_buf(), cfg, my_host, identity, client })
@@ -161,7 +161,7 @@ pub struct Sent {
 
 /// `u2@s2.example` into the user and the host.
 pub fn parse_target(target: &str, my_host: &str) -> Result<(String, String)> {
-    let bad = |m: &str| ShelfError::bad_request(m.to_string()).with_details(json!({ "reason": "bad_target" }));
+    let bad = |m: &str| VaultError::bad_request(m.to_string()).with_details(json!({ "reason": "bad_target" }));
     let (user, host) = target.trim().rsplit_once('@').ok_or_else(|| bad("the target must look like user@server.example"))?;
     if !valid_alias(user) {
         return Err(bad("the user part must be 2-32 characters of a-z, 0-9 and -"));
@@ -181,8 +181,8 @@ pub fn new_request_id(now: u64) -> String {
     format!("ar_{:011x}{rnd}", now)
 }
 
-fn out_err(reason: &'static str, msg: impl Into<String>) -> ShelfError {
-    ShelfError::forbidden(msg).with_details(json!({ "reason": reason }))
+fn out_err(reason: &'static str, msg: impl Into<String>) -> VaultError {
+    VaultError::forbidden(msg).with_details(json!({ "reason": reason }))
 }
 
 fn audit_out(data_dir: &Path, action: &str, user: &str, path: Option<&str>, result: &str) {
@@ -217,7 +217,7 @@ async fn send_inner(ctx: &OutCtx, a: SendArgs, now: u64) -> Result<Sent> {
     let paths = validate_paths(&cfg.access, &a.paths)?;
     validate_text(&a.reason, (cfg.access.reason_max_bytes as usize).min(2_000), "reason")?;
     if a.duration_days.is_some_and(|d| !(1..=365).contains(&d)) {
-        return Err(ShelfError::bad_request("duration_days must be 1 to 365"));
+        return Err(VaultError::bad_request("duration_days must be 1 to 365"));
     }
     let ttl = cfg.access.request_ttl_days.clamp(1, 30);
 
@@ -283,7 +283,7 @@ async fn send_inner(ctx: &OutCtx, a: SendArgs, now: u64) -> Result<Sent> {
             if reg.peers.iter().filter(|x| x.status == PeerStatus::Introduced).count() >= crate::access::inbound::MAX_INTRODUCED {
                 let freed = crate::access::prune_introduced(&store, &ctx.data_dir, &mut reg, now)?;
                 if freed == 0 || reg.peers.iter().filter(|x| x.status == PeerStatus::Introduced).count() >= crate::access::inbound::MAX_INTRODUCED {
-                    return Err(ShelfError::rate_limited(3600, "this server keeps no more introduced servers"));
+                    return Err(VaultError::rate_limited(3600, "this server keeps no more introduced servers"));
                 }
             }
             let local_users = ctx.local_users();
@@ -305,7 +305,7 @@ async fn send_inner(ctx: &OutCtx, a: SendArgs, now: u64) -> Result<Sent> {
             reg.save(&ctx.data_dir)?;
         }
         store.save_outgoing(&book)?;
-        let p = reg.peer(&host).ok_or_else(|| ShelfError::internal("peer vanished"))?;
+        let p = reg.peer(&host).ok_or_else(|| VaultError::internal("peer vanished"))?;
         (p.status, introduced_now, p.key_confirmed_by_user)
     };
 
@@ -319,7 +319,7 @@ async fn send_inner(ctx: &OutCtx, a: SendArgs, now: u64) -> Result<Sent> {
         "intro": { "public": ctx.identity.public_b64(), "fingerprint": identity::fingerprint_hex(&my_key) },
     });
     let reply = ctx.client.access_call(&host, "request", Some(&acting), &body).await;
-    let rollback = |why: ShelfError| -> ShelfError {
+    let rollback = |why: VaultError| -> VaultError {
         let _ = store.update_outgoing(|b| {
             b.requests.retain(|r| r.id != id);
             Ok(())
@@ -328,15 +328,15 @@ async fn send_inner(ctx: &OutCtx, a: SendArgs, now: u64) -> Result<Sent> {
     };
     let v = match reply {
         Ok(v) => v,
-        Err(e) if e.kind == Kind::NotFound => return Err(rollback(ShelfError::not_found("that server does not support access requests").with_peer(&host))),
+        Err(e) if e.kind == Kind::NotFound => return Err(rollback(VaultError::not_found("that server does not support access requests").with_peer(&host))),
         Err(e) => return Err(rollback(e)),
     };
     let echoed = v.get("request_id").and_then(Value::as_str).unwrap_or("");
     if echoed != id {
         // S2 knew an identical pending request of ours and answered with its id.
         let dup = echoed.to_string();
-        let _ = rollback(ShelfError::internal("duplicate"));
-        return Err(ShelfError::conflict("an identical request is already waiting for an answer").with_details(json!({ "reason": "duplicate_pending", "existing_id": dup })));
+        let _ = rollback(VaultError::internal("duplicate"));
+        return Err(VaultError::conflict("an identical request is already waiting for an answer").with_details(json!({ "reason": "duplicate_pending", "existing_id": dup })));
     }
     Ok(Sent {
         id,
@@ -357,7 +357,7 @@ pub fn confirm_key(data_dir: &Path, host: &str, typed_fingerprint: &str) -> Resu
     let store = AccessStore::open(data_dir)?;
     let _g = store.lock()?;
     let mut reg = Registry::load(data_dir)?;
-    let peer = reg.peer(host).ok_or_else(|| ShelfError::not_found("no such server"))?;
+    let peer = reg.peer(host).ok_or_else(|| VaultError::not_found("no such server"))?;
     if !identity::fingerprints_match(typed_fingerprint, &peer.fingerprint) {
         return Err(out_err("fingerprint_mismatch", "the fingerprint you gave is not the fingerprint of that server's key"));
     }
@@ -376,7 +376,7 @@ pub fn list(data_dir: &Path, user: &str, status: Option<RequestStatus>) -> Resul
 
 /// One request of `user`; anyone else's id is `not_found`.
 pub fn get(data_dir: &Path, user: &str, id: &str) -> Result<OutRequest> {
-    AccessStore::open(data_dir)?.load_outgoing()?.requests.into_iter().find(|r| r.id == id && r.user == user).ok_or_else(|| ShelfError::not_found("no such request"))
+    AccessStore::open(data_dir)?.load_outgoing()?.requests.into_iter().find(|r| r.id == id && r.user == user).ok_or_else(|| VaultError::not_found("no such request"))
 }
 
 /// JSON for tools and pages. Text from S2 (`message`, folder names) is under `untrusted_text`.
@@ -422,7 +422,7 @@ struct WireGrant {
 }
 
 fn to_grant_ref(w: WireGrant) -> Result<GrantRef> {
-    let bad = |m: &str| ShelfError::bad_request(m.to_string()).with_details(json!({ "reason": "bad_schema" }));
+    let bad = |m: &str| VaultError::bad_request(m.to_string()).with_details(json!({ "reason": "bad_schema" }));
     if w.grant_id.is_empty() || w.grant_id.len() > 64 || w.grant_id.chars().any(char::is_control) || w.folder.chars().any(char::is_control) {
         return Err(bad("a grant is malformed"));
     }
@@ -444,7 +444,7 @@ fn parse_status(s: &str) -> Result<RequestStatus> {
         "denied" => Ok(RequestStatus::Denied),
         "expired" => Ok(RequestStatus::Expired),
         "revoked" => Ok(RequestStatus::Revoked),
-        _ => Err(ShelfError::bad_request("status must be granted, denied, expired or revoked").with_details(json!({ "reason": "bad_schema" }))),
+        _ => Err(VaultError::bad_request("status must be granted, denied, expired or revoked").with_details(json!({ "reason": "bad_schema" }))),
     }
 }
 
@@ -459,7 +459,7 @@ pub fn apply_answer(data_dir: &Path, cfg: &Config, server: &str, id: &str, statu
         let mut book = store.load_outgoing()?;
         let known = book.requests.iter().any(|r| r.id == id && r.to_server == server);
         if !known {
-            return Err(ShelfError::not_found("no such request"));
+            return Err(VaultError::not_found("no such request"));
         }
         let applied = book.record_answer(id, status, grants, message, answered_at.min(now))?;
         if applied == Applied::Applied {
@@ -481,12 +481,12 @@ fn after_change(data_dir: &Path, cfg: &Config, req: &OutRequest, now: u64) {
     if req.status == RequestStatus::Granted {
         let users: Vec<String> = cfg.users.iter().map(|u| u.name.clone()).collect();
         if let Err(e) = mounts::assign_alias(data_dir, &users, &req.user, &req.to_server, &req.to) {
-            eprintln!("shelf: access mount alias not assigned: {e}");
+            eprintln!("vault: access mount alias not assigned: {e}");
         }
     }
     mounts::forget_grants_cache(data_dir, &req.to_server);
     if let Err(e) = write_answer_note(data_dir, req, now) {
-        eprintln!("shelf: access answer note not written: {e}");
+        eprintln!("vault: access answer note not written: {e}");
     }
     audit_out(data_dir, &format!("access.{}.in", req.status.as_str()), &req.user, Some(&req.to_server), "ok");
 }
@@ -504,9 +504,9 @@ pub fn render_answer_note(data_dir: &Path, r: &OutRequest, inbox: bool, now: u64
     });
     let mut out = String::from("---\n");
     if inbox {
-        out.push_str(&format!("from: shelf\ndate: {}\ntype: fyi\nurgent: false\nkind: access-answer\n", &util::rfc3339(now)[..10]));
+        out.push_str(&format!("from: vault\ndate: {}\ntype: fyi\nurgent: false\nkind: access-answer\n", &util::rfc3339(now)[..10]));
     } else {
-        out.push_str("type: access-answer\nfrom: shelf\n");
+        out.push_str("type: access-answer\nfrom: vault\n");
     }
     out.push_str(&format!("id: {}\n", r.id));
     out.push_str(&format!("to: {}\n", q(&format!("{}@{}", r.to, r.to_server))));
@@ -546,7 +546,7 @@ pub fn render_answer_note(data_dir: &Path, r: &OutRequest, inbox: bool, now: u64
 pub fn write_answer_note(data_dir: &Path, r: &OutRequest, now: u64) -> Result<()> {
     let notes = data_dir.join("notes");
     if !valid_alias(&r.user) || !valid_request_id(&r.id) {
-        return Err(ShelfError::bad_request("not a valid request"));
+        return Err(VaultError::bad_request("not a valid request"));
     }
     let inbox = format!("to-{}", r.user);
     if notes.join("inbox").join(&inbox).is_dir() && plain_dir_chain(&notes, &["inbox", &inbox]) {
@@ -554,7 +554,7 @@ pub fn write_answer_note(data_dir: &Path, r: &OutRequest, now: u64) -> Result<()
         return write_atomic(&file, render_answer_note(data_dir, r, true, now).as_bytes());
     }
     if !plain_dir_chain(&notes, &["access-answers", &r.user]) {
-        return Err(ShelfError::internal("access-answers folder is not a plain folder"));
+        return Err(VaultError::internal("access-answers folder is not a plain folder"));
     }
     write_atomic(&notes.join("access-answers").join(&r.user).join(format!("{}.md", r.id)), render_answer_note(data_dir, r, false, now).as_bytes())
 }
@@ -654,10 +654,10 @@ async fn poll_one(ctx: &OutCtx, r: &OutRequest, now: u64) -> Result<RequestStatu
 fn parse_grants(v: Option<&Value>) -> Result<Vec<GrantRef>> {
     let Some(Value::Array(a)) = v else { return Ok(Vec::new()) };
     if a.len() > MAX_GRANT_FOLDERS {
-        return Err(ShelfError::bad_request("too many grants").with_details(json!({ "reason": "bad_schema" })));
+        return Err(VaultError::bad_request("too many grants").with_details(json!({ "reason": "bad_schema" })));
     }
     a.iter()
-        .map(|g| serde_json::from_value::<WireGrant>(g.clone()).map_err(|_| ShelfError::bad_request("a grant is malformed").with_details(json!({ "reason": "bad_schema" }))).and_then(to_grant_ref))
+        .map(|g| serde_json::from_value::<WireGrant>(g.clone()).map_err(|_| VaultError::bad_request("a grant is malformed").with_details(json!({ "reason": "bad_schema" }))).and_then(to_grant_ref))
         .collect()
 }
 
@@ -668,10 +668,10 @@ fn parse_grants(v: Option<&Value>) -> Result<Vec<GrantRef>> {
 pub async fn withdraw(ctx: &OutCtx, user: &str, id: &str, now: u64) -> Result<Value> {
     let store = AccessStore::open(&ctx.data_dir)?;
     let (applied, host) = store.update_outgoing(|b| {
-        let host = b.requests.iter().find(|r| r.id == id && r.user == user).map(|r| r.to_server.clone()).ok_or_else(|| ShelfError::not_found("no such request"))?;
+        let host = b.requests.iter().find(|r| r.id == id && r.user == user).map(|r| r.to_server.clone()).ok_or_else(|| VaultError::not_found("no such request"))?;
         let st = b.get(id).map(|r| r.status);
         if st == Some(RequestStatus::Granted) {
-            return Err(ShelfError::conflict("the request was granted: release the access instead").with_details(json!({ "reason": "use_release" })));
+            return Err(VaultError::conflict("the request was granted: release the access instead").with_details(json!({ "reason": "use_release" })));
         }
         Ok((b.withdraw(id, user, now)?, host))
     })?;
@@ -696,7 +696,7 @@ pub async fn release(ctx: &OutCtx, user: &str, id: &str, now: u64) -> Result<Val
         RequestStatus::Pending => return withdraw(ctx, user, id, now).await,
         RequestStatus::Withdrawn => return Ok(json!({ "id": id, "status": "withdrawn", "remote": "skipped" })),
         RequestStatus::Granted => {}
-        other => return Err(ShelfError::conflict(format!("the request is already {}", other.as_str())).with_details(json!({ "reason": "already_answered", "status": other.as_str() }))),
+        other => return Err(VaultError::conflict(format!("the request is already {}", other.as_str())).with_details(json!({ "reason": "already_answered", "status": other.as_str() }))),
     }
     ctx.client.access_call(&r.to_server, "release", Some(&ctx.acting(user)), &json!({ "v": 1, "request_id": id })).await?;
     let store = AccessStore::open(&ctx.data_dir)?;
@@ -833,7 +833,7 @@ fn phase_push(state: &AppState, pctx: &PeerCtx, actx: &AccessCtx, headers: &Head
     }
     check_content_type(headers)?;
     if body.len() > PUSH_BODY_LIMIT {
-        return Err(ShelfError::too_large("body is too large"));
+        return Err(VaultError::too_large("body is too large"));
     }
     // Only a known peer, by its pinned key. A push needs no acting user: the server signs.
     let reg = state.peer_registry.load(&state.data_dir)?;
@@ -844,7 +844,7 @@ fn phase_push(state: &AppState, pctx: &PeerCtx, actx: &AccessCtx, headers: &Head
     }
     let v = pctx.verifier.verify(&reg, &msg, body, now, false)?;
     actx.limiter.check_peer_only(&v.peer)?;
-    let bad = || ShelfError::bad_request("the body is not a valid access message (shelf-access/1)").with_details(json!({ "reason": "bad_schema" })).with_peer(&v.peer);
+    let bad = || VaultError::bad_request("the body is not a valid access message (vault-access/1)").with_details(json!({ "reason": "bad_schema" })).with_peer(&v.peer);
     match which {
         Push::Answer => {
             let b: AnswerBody = serde_json::from_slice(body).map_err(|_| bad())?;
@@ -882,7 +882,7 @@ pub fn poll_hook() -> super::answer::TickHook {
         let Ok(ctx) = OutCtx::with_config(data_dir, cfg.clone()) else { return };
         for r in mounts::block_on(poll_due(&ctx, now)) {
             if let Err(e) = r.outcome {
-                eprintln!("shelf: access poll {}: {}", r.id, e.message);
+                eprintln!("vault: access poll {}: {}", r.id, e.message);
             }
         }
     })
@@ -900,7 +900,7 @@ fn status_filter(s: &str) -> Result<RequestStatus> {
         "withdrawn" => RequestStatus::Withdrawn,
         "expired" => RequestStatus::Expired,
         "revoked" => RequestStatus::Revoked,
-        _ => return Err(ShelfError::bad_request("status must be pending, granted, denied, withdrawn, expired or revoked")),
+        _ => return Err(VaultError::bad_request("status must be pending, granted, denied, withdrawn, expired or revoked")),
     })
 }
 
@@ -931,19 +931,19 @@ pub fn mcp_call(state: &AppState, token: &crate::config::Token, name: &str, args
     let ctx = OutCtx::with_config(&state.data_dir, (*cfg).clone())?;
     let now = util::now_secs();
     let user = token.user.as_str();
-    let id = || arg_str(args, "id").map(str::to_string).ok_or_else(|| ShelfError::bad_request("id is required"));
+    let id = || arg_str(args, "id").map(str::to_string).ok_or_else(|| VaultError::bad_request("id is required"));
     match name {
         "request_access" => {
-            let target = arg_str(args, "target").or_else(|| arg_str(args, "user")).ok_or_else(|| ShelfError::bad_request("target (name@server.example) is required"))?;
+            let target = arg_str(args, "target").or_else(|| arg_str(args, "user")).ok_or_else(|| VaultError::bad_request("target (name@server.example) is required"))?;
             let level = match arg_str(args, "level") {
                 Some("read") | None => Access::Read,
                 Some("readwrite") => Access::ReadWrite,
-                Some(_) => return Err(ShelfError::bad_request("level must be read or readwrite")),
+                Some(_) => return Err(VaultError::bad_request("level must be read or readwrite")),
             };
             let paths = match args.get("folders").or_else(|| args.get("paths")) {
                 None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| ShelfError::bad_request("folders must be strings"))).collect::<Result<Vec<_>>>()?,
-                Some(_) => return Err(ShelfError::bad_request("folders must be a list of folder names")),
+                Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| VaultError::bad_request("folders must be strings"))).collect::<Result<Vec<_>>>()?,
+                Some(_) => return Err(VaultError::bad_request("folders must be a list of folder names")),
             };
             let a = SendArgs {
                 user: user.to_string(),
@@ -976,6 +976,6 @@ pub fn mcp_call(state: &AppState, token: &crate::config::Token, name: &str, args
         }
         "withdraw_access_request" => withdraw_blocking(&ctx, user, &id()?, now),
         "release_access" => release_blocking(&ctx, user, &id()?, now),
-        other => Err(ShelfError::bad_request(format!("unknown tool {other}"))),
+        other => Err(VaultError::bad_request(format!("unknown tool {other}"))),
     }
 }

@@ -12,11 +12,11 @@ use axum::{
     http::{header, Request, StatusCode},
 };
 use common::setup;
-use shelf::config::sha256_hex;
+use vault::config::sha256_hex;
 use tower::ServiceExt;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_shelf")
+    env!("CARGO_BIN_EXE_vault")
 }
 
 fn run(args: &[&str]) -> String {
@@ -81,7 +81,7 @@ async fn created_token_works_and_only_its_hash_is_stored() {
     let token = field(&out, "token:");
     let hash = field(&out, "sha256:");
 
-    // Store only the hash, the way an operator would paste it into shelf.toml.
+    // Store only the hash, the way an operator would paste it into vault.toml.
     let cfg = format!(
         r#"[[users]]
 name = "dana"
@@ -94,9 +94,9 @@ sha256 = "{hash}"
 grants = [{{ folder = "projects", access = "readwrite" }}]
 "#
     );
-    fs::write(dir.join("shelf.toml"), cfg).unwrap();
+    fs::write(dir.join("vault.toml"), cfg).unwrap();
 
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let resp = app
         .oneshot(
             Request::builder()
@@ -116,5 +116,5 @@ grants = [{{ folder = "projects", access = "readwrite" }}]
         let text = fs::read_to_string(&f).unwrap_or_default();
         assert!(!text.contains(&token), "plaintext token found in {}", f.display());
     }
-    assert!(fs::read_to_string(dir.join("shelf.toml")).unwrap().contains(&hash));
+    assert!(fs::read_to_string(dir.join("vault.toml")).unwrap().contains(&hash));
 }

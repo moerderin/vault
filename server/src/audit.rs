@@ -257,6 +257,6 @@ fn append_to(data_dir: &Path, file: &str, lines: &[String], max_bytes: u64, keep
         .open(&path)
         .and_then(|mut f| f.write_all(text.as_bytes()));
     if let Err(e) = res {
-        eprintln!("shelf: audit write failed: {e}");
+        eprintln!("vault: audit write failed: {e}");
     }
 }

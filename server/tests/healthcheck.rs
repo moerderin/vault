@@ -7,12 +7,12 @@ use std::{
 };
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_shelf")
+    env!("CARGO_BIN_EXE_vault")
 }
 
 fn data_dir(name: &str) -> std::path::PathBuf {
     let base = std::env::temp_dir();
-    let d = base.join("shelf-tests").join(name);
+    let d = base.join("vault-tests").join(name);
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -22,7 +22,7 @@ fn data_dir(name: &str) -> std::path::PathBuf {
 fn version_flag_prints_the_crate_version() {
     let out = Command::new(bin()).arg("--version").output().unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("shelf {}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("vault {}", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]

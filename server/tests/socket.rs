@@ -1,4 +1,4 @@
-//! Smoke test over a real TCP socket: starts the actual `shelf serve` binary on an
+//! Smoke test over a real TCP socket: starts the actual `vault serve` binary on an
 //! ephemeral port (127.0.0.1:0) and talks to /api and /mcp with a raw HTTP/1.1 client.
 
 mod common;
@@ -28,7 +28,7 @@ impl Drop for Server {
 }
 
 fn start(dir: &Path) -> Server {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_shelf"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vault"))
         .arg("serve")
         .arg("--data")
         .arg(dir)
@@ -36,7 +36,7 @@ fn start(dir: &Path) -> Server {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn shelf");
+        .expect("spawn vault");
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {

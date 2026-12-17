@@ -6,8 +6,8 @@ use axum::{
 };
 use common::{open, seed, setup, token, ALICE};
 use serde_json::{json, Value};
-use shelf::error::Kind;
-use shelf::note::{wikilinks, WikiLink};
+use vault::error::Kind;
+use vault::note::{wikilinks, WikiLink};
 use tower::ServiceExt;
 
 fn link_json(v: &impl serde::Serialize) -> Value {
@@ -128,7 +128,7 @@ async fn backlinks_over_http() {
     let dir = setup("links_http");
     seed(&dir, "projects/b.md", "target");
     seed(&dir, "projects/a.md", "[[b]]");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let resp = app
         .oneshot(
             Request::builder()

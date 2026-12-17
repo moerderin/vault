@@ -1,19 +1,19 @@
-# Shelf peer protocol (2026-12-13)
+# Vault peer protocol (2026-12-13)
 
 Status: implemented in `server/src` (per-section status below, checked 2026-12-14; where the code differs, the code wins). Lines starting with `ASSUMPTION:` are choices made by the drafter, not settled decisions. Review them before implementation. Statements without that tag are the current design.
 
-Terms: **owner server** holds the files and enforces grants. **grantee server** is where the grantee's user logs in; it forwards calls. **peer** = the other server in a relationship. Protocol version string: `shelf/1`.
+Terms: **owner server** holds the files and enforces grants. **grantee server** is where the grantee's user logs in; it forwards calls. **peer** = the other server in a relationship. Protocol version string: `vault/1`.
 
 ## 1. Identity
 
-**Status (2026-12-14):** Implemented (`peer/identity.rs`, `GET /.well-known/shelf`; tests `peer_identity.rs`).
+**Status (2026-12-14):** Implemented (`peer/identity.rs`, `GET /.well-known/vault`; tests `peer_identity.rs`).
 
-- Each server has one Ed25519 keypair, created on first start. The private key never leaves the server and is stored outside the notes tree, e.g. `/var/lib/shelf/keys/server.ed25519` (mode 0600).
+- Each server has one Ed25519 keypair, created on first start. The private key never leaves the server and is stored outside the notes tree, e.g. `/var/lib/vault/keys/server.ed25519` (mode 0600).
 - Server name = its public DNS host, e.g. `host-b.example`. Public base URL `https://<host>`.
 - Users are `name@host`. `name` = `[a-z0-9-]{2,32}`, unique per server.
 - Key ID (`kid`) = first 16 hex chars of SHA-256 over the raw 32-byte public key.
 - Fingerprint = SHA-256 over the raw 32-byte public key, lowercase hex, shown in 4-character groups (64 hex chars, 16 groups). This is what humans compare.
-- `GET https://<host>/.well-known/shelf` (unauthenticated) returns `{"protocol":"shelf/1","server":"<host>","key":{"alg":"Ed25519","kid":"...","public":"<base64url raw key>","fingerprint":"..."}}`. This is for discovery only. It is never trusted on its own, because anyone can serve it.
+- `GET https://<host>/.well-known/vault` (unauthenticated) returns `{"protocol":"vault/1","server":"<host>","key":{"alg":"Ed25519","kid":"...","public":"<base64url raw key>","fingerprint":"..."}}`. This is for discovery only. It is never trusted on its own, because anyone can serve it.
 - ASSUMPTION: peer endpoints (`/v1/peer/*`) are reachable from the peer's network without a human login. They are authenticated only by the signature in section 3.
 
 ## 2. Peering: handshake and key exchange
@@ -24,7 +24,7 @@ Peering needs an out-of-band fingerprint check on both sides. No shared password
 
 1. **Invite (owner's admin, on server A).** `POST /v1/admin/peers/invites` returns a one-line invite string containing: A's server name, A's public key, A's fingerprint, a random 128-bit `nonce`, and `expires` (created + 24 h). The nonce is single-use.
 2. **Accept (grantee's admin, on server B).** B's admin pastes the invite. B shows A's fingerprint and the admin must confirm it against the fingerprint A's admin read out over another channel (phone, Signal). A mismatch aborts.
-3. **Handshake (B to A).** `POST https://A/v1/peer/handshake` with `{"protocol":"shelf/1","server":"B-host","public":"<base64url>","fingerprint":"...","invite_nonce":"..."}`. The request is signed with B's key (section 3). A checks: the nonce matches an unused, unexpired invite; the signature verifies against the key in the body; the key's fingerprint equals the one B's admin confirmed. A stores B as `pending` and marks the nonce used.
+3. **Handshake (B to A).** `POST https://A/v1/peer/handshake` with `{"protocol":"vault/1","server":"B-host","public":"<base64url>","fingerprint":"...","invite_nonce":"..."}`. The request is signed with B's key (section 3). A checks: the nonce matches an unused, unexpired invite; the signature verifies against the key in the body; the key's fingerprint equals the one B's admin confirmed. A stores B as `pending` and marks the nonce used.
 4. **Approve (A's admin).** A shows B's name and fingerprint. A's admin compares it to the value B's admin confirmed and approves. A then calls `POST https://B/v1/peer/established` signed with A's key. B accepts only if the signing key equals the key from the invite. Both peers are now `active`.
 5. Any mismatch (fingerprint, key, nonce, expiry) fails with a typed error and leaves no `active` record.
 
@@ -43,13 +43,13 @@ ASSUMPTION: invite strings are secrets while valid. They are sent only by the ad
 
 **Status (2026-12-14):** Implemented (`peer/sig.rs`, `peer/verify.rs`, `peer/replay.rs`; caps 5,000 per peer, 50,000 total). Differs: the replay key is `(keyid, authority, nonce)`; the timing check is `created >= boot_time` with no 30 s slack (SR5 #3); a full per-peer cache gives `rate_limited` and a full total cache `overloaded`.
 
-Every server-to-server call is an HTTPS request with an HTTP Message Signature (RFC 9421), algorithm `ed25519`, tag `shelf/1`.
+Every server-to-server call is an HTTPS request with an HTTP Message Signature (RFC 9421), algorithm `ed25519`, tag `vault/1`.
 
 **Covered components** (in this order):
 
 - `"@method"`, `"@authority"`, `"@path"`, `"@query"`
 - `"content-digest"` (RFC 9530, `sha-256`, present on every request, including GET with an empty body)
-- `"shelf-acting-user"` (required on folder operations; the handshake and established calls omit it)
+- `"vault-acting-user"` (required on folder operations; the handshake and established calls omit it)
 
 **Signature parameters:**
 
@@ -58,7 +58,7 @@ Every server-to-server call is an HTTPS request with an HTTP Message Signature (
 - `nonce`: 128-bit random, base64url.
 - `keyid`: `<signer host>:<kid>`.
 - `alg`: `ed25519`.
-- `tag`: `shelf/1`.
+- `tag`: `vault/1`.
 
 **Example** (illustrative):
 
@@ -66,9 +66,9 @@ Every server-to-server call is an HTTPS request with an HTTP Message Signature (
 POST /v1/peer/op/write HTTP/1.1
 Host: host-b.example
 Content-Digest: sha-256=:...:
-Shelf-Acting-User: bob@example.net
-Signature-Input: shelf=("@method" "@authority" "@path" "@query" "content-digest" "shelf-acting-user");created=1765600000;expires=1765600060;nonce="...";keyid="host-a.example:3f9a...";alg="ed25519";tag="shelf/1"
-Signature: shelf=:...:
+Vault-Acting-User: bob@example.net
+Signature-Input: vault=("@method" "@authority" "@path" "@query" "content-digest" "vault-acting-user");created=1765600000;expires=1765600060;nonce="...";keyid="host-a.example:3f9a...";alg="ed25519";tag="vault/1"
+Signature: vault=:...:
 ```
 
 **Callee verification, in order.** Any failure stops the request with the typed error shown.
@@ -79,21 +79,21 @@ Signature: shelf=:...:
 4. `content-digest` matches the body. Otherwise `bad_signature`.
 5. Timing: `now <= expires` and `created <= now + 30`. Otherwise `expired`. Also reject if `created < boot_time - 30` (see below).
 6. Replay: `(keyid, nonce)` is not in the replay cache. Otherwise `replayed`.
-7. `shelf-acting-user` host equals the peer's name. A peer may only assert identities of its own users. Otherwise `forbidden` (`acting_user_foreign_host`).
+7. `vault-acting-user` host equals the peer's name. A peer may only assert identities of its own users. Otherwise `forbidden` (`acting_user_foreign_host`).
 8. Grants (section 4) are applied to the acting user.
 
 **Replay cache policy.**
 
 - Keyed by `(keyid, nonce)`. Entry lives until `expires + 30`, which covers clock skew.
 - Capacity: 5,000 entries per peer and 50,000 in total. ASSUMPTION: about 5 MB at the total cap.
-- Per-peer cap reached: `rate_limited` (429). Total cap reached: fail closed with `overloaded` (503). Shelf never accepts a request it cannot check for replay.
+- Per-peer cap reached: `rate_limited` (429). Total cap reached: fail closed with `overloaded` (503). Vault never accepts a request it cannot check for replay.
 - The cache is in memory. After a restart, `boot_time` is recorded and any request with `created < boot_time - 30` is rejected as `expired`. The window that could hold replays is closed by the timestamp check.
 
 ASSUMPTION: 60 s validity is enough for the grantee's server to forward a call. Requests are not retried with the same signature. A retry is a new signature, and idempotency is handled separately (section 6).
 
 ## 4. Grants (stored on the owner's server)
 
-**Status (2026-12-14):** Implemented (`peer/ops.rs`, most specific grant wins). Differs: grants live in a `peer-grants.toml` file managed by `shelf peer grant add|list|rm` and `/v1/admin/peer-grants`, not a table.
+**Status (2026-12-14):** Implemented (`peer/ops.rs`, most specific grant wins). Differs: grants live in a `peer-grants.toml` file managed by `vault peer grant add|list|rm` and `/v1/admin/peer-grants`, not a table.
 
 Table row (stored on the owner's server only):
 
@@ -123,7 +123,7 @@ Table row (stored on the owner's server only):
 
 ## 6. Operations
 
-**Status (2026-12-14):** Implemented for peers: `/v1/peer/op/{whoami,grants,list,read,search,write,edit,append,move,delete,share.create,share.revoke}` (`peer/ops.rs`, `idempotency_key` kept 24 h). Differs: local agents use `POST /api/{op}` and `POST /mcp`, not `/v1/op/<name>`; local ops are list, find, read, search, write, edit, delete, move, backlinks, whoami, share_create, share_revoke, share_list (no local `append`). Deletes go to `<data>/.trash` (default 30 days, 512 MB), not `.shelf/trash/`, and the reply's `trashed_to` is `.trash/<file>`.
+**Status (2026-12-14):** Implemented for peers: `/v1/peer/op/{whoami,grants,list,read,search,write,edit,append,move,delete,share.create,share.revoke}` (`peer/ops.rs`, `idempotency_key` kept 24 h). Differs: local agents use `POST /api/{op}` and `POST /mcp`, not `/v1/op/<name>`; local ops are list, find, read, search, write, edit, delete, move, backlinks, whoami, share_create, share_revoke, share_list (no local `append`). Deletes go to `<data>/.trash` (default 30 days, 512 MB), not `.vault/trash/`, and the reply's `trashed_to` is `.trash/<file>`.
 
 All operations are `POST /v1/peer/op/<name>` with `Content-Type: application/json` on peer calls. Agents use the same operation names on their own server (`POST /v1/op/<name>`, bearer token), and the grantee's server rewrites the mount prefix before forwarding.
 
@@ -136,7 +136,7 @@ Common rules:
 
 **Operations and shapes** (request, then response):
 
-- `whoami` `{}` to `{"user":"bob@example.net","server":"host-a","protocol":"shelf/1"}`. The `user` is the acting user as the owner sees it.
+- `whoami` `{}` to `{"user":"bob@example.net","server":"host-a","protocol":"vault/1"}`. The `user` is the acting user as the owner sees it.
 - `grants` `{}` to `{"grants":[{"folder":"projects/demo/","access":"read","id":"..."}]}`. Returns only the acting user's own grants.
 - `list` `{"path":"projects/demo/","depth":1,"cursor":null,"limit":100}` to `{"entries":[{"path":"...","kind":"file"|"dir","size":123,"mtime":"2026-12-13T10:00:00Z","checksum":"sha256:..."}],"next_cursor":null}`. `checksum` is null for dirs.
 - `read` `{"path":"projects/demo/a.md"}` to `{"path":"...","content":"...","checksum":"sha256:...","mtime":"...","size":123,"author":"bob@example.net"}`. Content is raw file text including frontmatter.
@@ -145,7 +145,7 @@ Common rules:
 - `edit` `{"path":"...","checksum":"sha256:...","old_text":"...","new_text":"...","replace_all":false,"idempotency_key":"..."}` to the same shape as `write`. `old_text` must occur exactly once unless `replace_all` is true. Errors: `conflict` on a stale checksum, `invalid` with `"reason":"old_text_not_found"` or `"old_text_ambiguous"`.
 - `append` `{"path":"...","content":"...","create":false,"idempotency_key":"..."}` to the same shape as `write`. With `create:false` a missing note returns `not_found`. With `create:true` the note is created. ASSUMPTION: `append` is listed here because requirement 5 asks for it. It was missing from the earlier sketch.
 - `move` `{"from":"...","to":"...","if_checksum":"sha256:..."}` to `{"from":"...","to":"...","checksum":"sha256:..."}`. Needs `readwrite` on both source and destination folders. Cross-server moves are not supported. ASSUMPTION: a move across mount boundaries is refused with `invalid` (`"reason":"cross_server"`), and the agent copies by read plus write.
-- `delete` `{"path":"...","if_checksum":"sha256:..."}` to `{"path":"...","deleted":true,"trashed_to":".shelf/trash/<ts>/<path>"}`. ASSUMPTION: deletes move the file to `.shelf/trash/` on the owner's server, kept 30 days. The trash is not searchable.
+- `delete` `{"path":"...","if_checksum":"sha256:..."}` to `{"path":"...","deleted":true,"trashed_to":".vault/trash/<ts>/<path>"}`. ASSUMPTION: deletes move the file to `.vault/trash/` on the owner's server, kept 30 days. The trash is not searchable.
 - `share.create` and `share.revoke`: section 8.
 
 Note on scope: the grantee gets the full file operation set inside granted folders, as decided. `whoami`, `grants` and `share.*` are the only operations outside a folder. Every other call needs a grant.
@@ -185,13 +185,13 @@ Agents see the owner's error code and `peer`, unchanged. The grantee's server ne
 
 ## 8. Agent tokens and share links
 
-**Status (2026-12-14):** Implemented (`config.rs`, `auth.rs`, `share.rs`). Differs: tokens are created with `shelf new-token --user --root --access --label [--expires-days N]`; no 90-day default was verified. Share ops are named `share_create`, `share_revoke`, `share_list` locally and the URL is relative, `/view/<path>?share=shl_...`. Default 14 days, `never: true` allowed.
+**Status (2026-12-14):** Implemented (`config.rs`, `auth.rs`, `share.rs`). Differs: tokens are created with `vault new-token --user --root --access --label [--expires-days N]`; no 90-day default was verified. Share ops are named `share_create`, `share_revoke`, `share_list` locally and the URL is relative, `/view/<path>?share=shl_...`. Default 14 days, `never: true` allowed.
 
-**Agent tokens (local only).** An agent logs in to its own server with a bearer token. Format `shelf_at_<32 random bytes, base64url>`. Stored as a SHA-256 hash.
+**Agent tokens (local only).** An agent logs in to its own server with a bearer token. Format `vault_at_<32 random bytes, base64url>`. Stored as a SHA-256 hash.
 
 - Scope: `{"roots":["projects/","@bob/projects/demo/"],"access":"read"|"readwrite"}`. Enforced by the grantee's server first, then by the owner for remote paths. A token scope can narrow a grant, never widen it.
 - ASSUMPTION: default lifetime 90 days, renewable only by the user. Revocation takes effect on the next call.
-- Tokens are never forwarded to a peer. The grantee's server signs with its own key and sends only `shelf-acting-user`.
+- Tokens are never forwarded to a peer. The grantee's server signs with its own key and sends only `vault-acting-user`.
 
 **Share links (viewer).** Humans log in to the viewer with a session (passkey or password, cookie `HttpOnly; Secure; SameSite=Lax`, CSRF token on writes). Share links are the other way into a note or folder without a login.
 
@@ -204,7 +204,7 @@ Agents see the owner's error code and `peer`, unchanged. The grantee's server ne
 
 ## 9. Key rotation and revocation
 
-**Status (2026-12-14):** Implemented (`peer/rotate.rs`: `/v1/peer/rotate`, `/v1/peer/revoke`, `shelf peer rotate-key`, 24 h overlap; test `peer_rotate`). Peer revoke is best effort as designed.
+**Status (2026-12-14):** Implemented (`peer/rotate.rs`: `/v1/peer/rotate`, `/v1/peer/revoke`, `vault peer rotate-key`, 24 h overlap; test `peer_rotate`). Peer revoke is best effort as designed.
 
 **Planned rotation.** The owner generates a new keypair and signs a rotation statement with the old key:
 
@@ -353,17 +353,17 @@ Each item of section 15 is answered below, in order. All are ASSUMPTIONs and can
 
 - The recipient owns `inbox/to-<name>/` on their server, where `<name>` is the sender's peer or user name. The sender holds a `write` grant (create and append only, no read of other mail) on that folder.
 - File name: `<YYYY-MM-DD>-<HHMM>-<slug>.md`.
-- Frontmatter: `from`, `date`, `type`, `urgent`. `type` is one of `status` | `question` | `todo` | `fyi`. `urgent` is a boolean, default false. Any sender-supplied `from` is ignored: the server stamps `from` (and `date`) from the authenticated author of the write (the signed peer plus `shelf-acting-user`), so it cannot be forged.
+- Frontmatter: `from`, `date`, `type`, `urgent`. `type` is one of `status` | `question` | `todo` | `fyi`. `urgent` is a boolean, default false. Any sender-supplied `from` is ignored: the server stamps `from` (and `date`) from the authenticated author of the write (the signed peer plus `vault-acting-user`), so it cannot be forged.
 - Handling: the recipient files what the mail says into the right place, then moves the mail to `<you>/mail-archive/`. Mail is never deleted.
 - No read receipts. The archive move is the signal; the sender can see a message is gone from `inbox/to-<name>/` only if their grant allows listing, which it does not by default.
 
-**16.4 Peer-endpoint exposure.** ASSUMPTION: a peer's server needs exactly two kinds of path reachable without the owner's SSO or access-proxy login: `/.well-known/shelf` and `/v1/peer/*`. Both are protected by signed requests (section 3), not by the access layer. Everything else (viewer, admin, `/mcp`, `/v1/*` other than peer, share links) stays behind login or scoped tokens. Share links need an exposure decision of their own, since the link is served by the owner's server. Exposure is the owner's decision and is never automatic: Shelf does not edit tunnel or proxy config. Whether to use a separate public hostname or a path bypass on the existing one is left to the owner, within the owner's reverse-proxy and access policy. Shelf must work with either.
+**16.4 Peer-endpoint exposure.** ASSUMPTION: a peer's server needs exactly two kinds of path reachable without the owner's SSO or access-proxy login: `/.well-known/vault` and `/v1/peer/*`. Both are protected by signed requests (section 3), not by the access layer. Everything else (viewer, admin, `/mcp`, `/v1/*` other than peer, share links) stays behind login or scoped tokens. Share links need an exposure decision of their own, since the link is served by the owner's server. Exposure is the owner's decision and is never automatic: Vault does not edit tunnel or proxy config. Whether to use a separate public hostname or a path bypass on the existing one is left to the owner, within the owner's reverse-proxy and access policy. Vault must work with either.
 
 **16.5 Loopback HTTP for tests.** ASSUMPTION: peer calls require HTTPS. A config flag `peer.allow_http_loopback` (default `false`) permits `http://` for peer URLs only when the host resolves to a loopback address (`127.0.0.0/8`, `::1`, `localhost`). For any other address the server refuses to start or refuses the peer record with `invalid_peer_url`, even if the flag is true. The flag is for two-server tests on one machine and logs a warning at startup when set.
 
 **16.6 Share links for mounted paths.** ASSUMPTION: a share link on a mounted path is created on, and served by, the owner's server (section 8). The grantee calls `share.create` for a path like `@bob/projects/demo/plan`; their server forwards it as a signed request, the owner checks the grantee's grant, records the creator, and returns a URL on the owner's host. The link is read-only and targets exactly that note or folder (no listing beyond a folder target, no search, no wikilink following). The grantee's server stores nothing about it. Revoking the grant or peer does not by itself delete links; the owner can list and revoke them, and links created by a revoked grantee are revoked together with the grant. Expiry rules are unchanged.
 
-**16.7 Tool names.** ASSUMPTION: the MCP tools carry only the Shelf names (`list`, `read`, `write`, `find`, ...); there are no `bm_*` aliases. Tools operate on the local tree only. To reach a mount, an agent addresses `@alias/...` paths through the same tools, which take the peer path of section 6; they never accept a bare peer name or fan out on their own. `find` is not forwarded to peers. Search fan-out is a separate, explicit option (section 10).
+**16.7 Tool names.** ASSUMPTION: the MCP tools carry only the Vault names (`list`, `read`, `write`, `find`, ...); there are no `bm_*` aliases. Tools operate on the local tree only. To reach a mount, an agent addresses `@alias/...` paths through the same tools, which take the peer path of section 6; they never accept a bare peer name or fan out on their own. `find` is not forwarded to peers. Search fan-out is a separate, explicit option (section 10).
 
 **Summary of assumptions**
 
@@ -372,12 +372,12 @@ Each item of section 15 is answered below, in order. All are ASSUMPTIONs and can
 | A16.1 | Viewer routes mounts as `/view/@alias/...`, rendered by the grantee's server; `?raw=1` supported | medium |
 | A16.2 | Listings show revoked/unreachable mounts with `status`, `status_reason`, `status_since`, no children | high |
 | A16.3 | Mail: `inbox/to-<name>/`, frontmatter from/date/type/urgent, `from` server-stamped, archived to `<you>/mail-archive/`, never deleted | medium |
-| A16.4 | Only `/.well-known/shelf` and `/v1/peer/*` bypass Access; exposure is the owner's choice, never automatic | high |
+| A16.4 | Only `/.well-known/vault` and `/v1/peer/*` bypass Access; exposure is the owner's choice, never automatic | high |
 | A16.5 | `peer.allow_http_loopback` default false; refused for non-loopback hosts | high |
 | A16.6 | Share links on mounts are created and served by the owner's server, read-only, exact target | high |
 | A16.7 | Tools are local only, no `bm_*` aliases; `find` is not forwarded | high |
 
-## 17. Access requests (`shelf-access/1`)
+## 17. Access requests (`vault-access/1`)
 
 **Status (2026-12-14): implemented** (steps Z0, B1 to B6; B7 end-to-end tests). The design is `docs/ACCESS-REQUESTS.md`. A server with `[access] enabled = false` answers `403 access_disabled`. Review fixes: the security review.
 
@@ -387,8 +387,8 @@ Terms: **S1, U1** request; **S2, U2** answer (`u2@s2.example`). A request is not
 
 ### 17.1 Common rules
 
-- Version: signed messages keep `tag="shelf/1"`; every body carries `"v": 1`. A server without these routes answers 404 and the requester shows "that server does not support access requests". The messages are additive: `shelf/1` peers are unaffected.
-- All six messages are `POST`, JSON, signed as section 3. `shelf-acting-user` is required on `request`, `status`, `withdraw` and `release`. It is omitted on `answer` and `revoked`; the signer is the server.
+- Version: signed messages keep `tag="vault/1"`; every body carries `"v": 1`. A server without these routes answers 404 and the requester shows "that server does not support access requests". The messages are additive: `vault/1` peers are unaffected.
+- All six messages are `POST`, JSON, signed as section 3. `vault-acting-user` is required on `request`, `status`, `withdraw` and `release`. It is omitted on `answer` and `revoked`; the signer is the server.
 - Body cap 8 KiB, strict schema (unknown fields are `bad_request`), no control characters except `\n` in text.
 - Responses carry ids, statuses and typed errors only. They never echo request contents and never name a folder of the target user.
 - Rate limit class `access` (section 12): 10 per minute per `(peer, acting user)`, 30 per minute per peer, plus the introduction limits of 17.4.
@@ -405,7 +405,7 @@ Terms: **S1, U1** request; **S2, U2** answer (`u2@s2.example`). A request is not
  "intro":{"public":"<base64url ed25519>","fingerprint":"..."}}
 ```
 
-- `to` follows the user-name rule. `paths`: at most 5, each at most 200 bytes, normalized, no `..`, not absolute, no `@` prefix (mounts cannot be requested). `ask_available` true or empty `paths` means "tell me what I may have". `level` is `read` or `readwrite`. `reason` at most 500 bytes UTF-8. `duration_days` 1 to 365 or null. `expires_in_days` 1 to 30, default 14, capped by S2. `from` must equal the signed `shelf-acting-user`; S2 takes the sender from the header, never from the body. `intro` is read only when S2 has no peer record, and ignored (not an error) otherwise.
+- `to` follows the user-name rule. `paths`: at most 5, each at most 200 bytes, normalized, no `..`, not absolute, no `@` prefix (mounts cannot be requested). `ask_available` true or empty `paths` means "tell me what I may have". `level` is `read` or `readwrite`. `reason` at most 500 bytes UTF-8. `duration_days` 1 to 365 or null. `expires_in_days` 1 to 30, default 14, capped by S2. `from` must equal the signed `vault-acting-user`; S2 takes the sender from the header, never from the body. `intro` is read only when S2 has no peer record, and ignored (not an error) otherwise.
 - Reply `202 {"v":1,"request_id":"...","status":"pending"}`. The reply and its timing are the same whether `to` exists, accepts requests, blocks the sender or is full (17.4 step 7). A repeated `request_id` from the same key returns the stored reply and does nothing else.
 
 **`POST /v1/peer/access/status`** (S1 to S2, polling).
@@ -425,7 +425,7 @@ Signed by S2, no acting user. `{"v":1,"request_id","status":"granted|denied|expi
 
 ### 17.3 Introduction
 
-There is no separate message: it is `request` with `intro`. S1 first fetches `https://<s2>/.well-known/shelf`, shows U1 the key fingerprint in 4-character groups, and records S2 as `introduced` (pinned key, `introduced_for = u1`, mount alias scoped to u1). S2 fetches `https://<s1>/.well-known/shelf` and requires the served key to equal `intro.public` and the host to equal the key id host (SSRF rules: https only, no redirects, 5 s, 8 KiB, `ip_allowed`, negative cache 1 h). This proves the host serves that key under valid TLS. It does not prove the person. U2 sees the fingerprint and may confirm it out of band (`key_confirmed_by_user`, advisory). An `introduced` peer can only send `access/*` messages, receive pushes, and call operations as an acting user who holds a delegated grant. It may be upgraded to `active` by the two admins with the pairing flow of section 2. A request signed by another key for a known host is `key_mismatch`. The 24 h block of that host is deliberately not implemented (accepted risk, the security review); the per-IP gate and rate limits bound the abuse. The target confirms a requester's key with `POST /access/{id}/confirm-key` (the user types the fingerprint).
+There is no separate message: it is `request` with `intro`. S1 first fetches `https://<s2>/.well-known/vault`, shows U1 the key fingerprint in 4-character groups, and records S2 as `introduced` (pinned key, `introduced_for = u1`, mount alias scoped to u1). S2 fetches `https://<s1>/.well-known/vault` and requires the served key to equal `intro.public` and the host to equal the key id host (SSRF rules: https only, no redirects, 5 s, 8 KiB, `ip_allowed`, negative cache 1 h). This proves the host serves that key under valid TLS. It does not prove the person. U2 sees the fingerprint and may confirm it out of band (`key_confirmed_by_user`, advisory). An `introduced` peer can only send `access/*` messages, receive pushes, and call operations as an acting user who holds a delegated grant. It may be upgraded to `active` by the two admins with the pairing flow of section 2. A request signed by another key for a known host is `key_mismatch`. The 24 h block of that host is deliberately not implemented (accepted risk, the security review); the per-IP gate and rate limits bound the abuse. The target confirms a requester's key with `POST /access/{id}/confirm-key` (the user types the fingerprint).
 
 ### 17.4 Order of checks on S2 (`request`)
 

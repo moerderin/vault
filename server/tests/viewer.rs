@@ -6,7 +6,7 @@ use common::{cookie_header, login, send, web_setup, ALICE, PW};
 #[tokio::test]
 async fn each_user_sees_only_their_own_folders_in_view_and_search() {
     let dir = web_setup("view_isolation");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let alice = login(&app, "alice", PW, "10.5.0.1").await;
     let bob = login(&app, "bob", PW, "10.5.0.2").await;
 
@@ -39,7 +39,7 @@ async fn each_user_sees_only_their_own_folders_in_view_and_search() {
 #[tokio::test]
 async fn anonymous_visitors_are_sent_to_login() {
     let dir = web_setup("view_anon");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for uri in ["/view/", "/view/projects/a.md", "/search?q=alpha", "/view/projects/a.md?raw=1"] {
         let r = send(&app, "GET", uri, &[], "").await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{uri}");
@@ -52,7 +52,7 @@ async fn anonymous_visitors_are_sent_to_login() {
 async fn wikilink_to_an_ungranted_note_does_not_leak() {
     let dir = web_setup("view_wikilink_leak");
     common::seed(&dir, "projects/links.md", "Plain [[s]], [[b|bee]], [[secret/s]] and [[a|alpha]].\n");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let alice = login(&app, "alice", PW, "10.5.0.3").await;
     let r = send(&app, "GET", "/view/projects/links.md", &[cookie_header(&alice)], "").await;
     assert_eq!(r.status, StatusCode::OK);
@@ -71,7 +71,7 @@ async fn raw_html_is_escaped_and_headers_are_strict() {
         "projects/x.md",
         "<script>alert('xss')</script>\n\n<img src=x onerror=alert(2)>\n\n[click](javascript:alert(3))\n",
     );
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let alice = login(&app, "alice", PW, "10.5.0.4").await;
     let r = send(&app, "GET", "/view/projects/x.md", &[cookie_header(&alice)], "").await;
     assert_eq!(r.status, StatusCode::OK);
@@ -93,14 +93,14 @@ async fn raw_html_is_escaped_and_headers_are_strict() {
 #[tokio::test]
 async fn login_page_and_css_carry_the_same_policy() {
     let dir = web_setup("view_css");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let login_page = send(&app, "GET", "/login", &[], "").await;
     assert_eq!(login_page.status, StatusCode::OK);
     assert!(login_page.header("content-security-policy").contains("default-src 'self'"));
     assert!(login_page.body.contains("name=\"csrf\""));
     assert!(!login_page.body.contains("<script"));
 
-    let css = send(&app, "GET", "/static/shelf.css", &[], "").await;
+    let css = send(&app, "GET", "/static/vault.css", &[], "").await;
     assert!(css.body.contains("prefers-color-scheme: dark"));
     assert!(!css.body.contains("http"), "no external fonts or URLs");
 }
@@ -108,7 +108,7 @@ async fn login_page_and_css_carry_the_same_policy() {
 #[tokio::test]
 async fn raw_switch_returns_plain_text_with_same_auth() {
     let dir = web_setup("view_raw");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let alice = login(&app, "alice", PW, "10.5.0.5").await;
     let r = send(&app, "GET", "/view/projects/a.md?raw=1", &[cookie_header(&alice)], "").await;
     assert_eq!(r.status, StatusCode::OK);
@@ -126,7 +126,7 @@ async fn raw_switch_returns_plain_text_with_same_auth() {
 async fn folder_and_note_pages_show_frontmatter_and_backlinks() {
     let dir = web_setup("view_pages");
     common::seed(&dir, "projects/fm.md", "---\ntitle: Front Matter\nstatus: open\n---\nBody with [[a]].\n");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let alice = login(&app, "alice", PW, "10.5.0.7").await;
     let r = send(&app, "GET", "/view/projects/fm.md", &[cookie_header(&alice)], "").await;
     assert!(r.body.contains("<th>status</th>"), "{}", r.body);
@@ -143,7 +143,7 @@ async fn folder_and_note_pages_show_frontmatter_and_backlinks() {
 #[tokio::test]
 async fn llms_txt_and_skill_md_are_public_and_match_the_tool_list() {
     let dir = web_setup("docs_public");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for uri in ["/llms.txt", "/skill.md"] {
         let r = send(&app, "GET", uri, &[], "").await;
         assert_eq!(r.status, StatusCode::OK, "{uri}");
@@ -151,7 +151,7 @@ async fn llms_txt_and_skill_md_are_public_and_match_the_tool_list() {
         for name in ["read", "write", "edit", "move", "delete", "search", "share_create", "share_revoke"] {
             assert!(r.body.contains(&format!("`{name}`")), "{uri} lacks {name}");
         }
-        assert!(!r.body.contains("shelf_at_"), "no tokens in public docs");
+        assert!(!r.body.contains("vault_at_"), "no tokens in public docs");
     }
     let _ = ALICE;
 }

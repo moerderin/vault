@@ -19,7 +19,7 @@ use axum::{
     Router,
 };
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::hash_token,
     error::Kind,
     peer::{
@@ -51,7 +51,7 @@ struct Inst {
 }
 
 fn tmp(label: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-federation-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-federation-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -79,7 +79,7 @@ impl Inst {
                 hash_token(T_SAM)
             ));
         }
-        fs::write(dir.join("shelf.toml"), cfg).unwrap();
+        fs::write(dir.join("vault.toml"), cfg).unwrap();
         let mut i = Inst { dir, host, app: Router::new(), stop: None, task: None };
         i.serve(l);
         i
@@ -87,7 +87,7 @@ impl Inst {
 
     fn serve(&mut self, l: tokio::net::TcpListener) {
         // A fresh router each time: a restarted server has no memory of the old process.
-        self.app = shelf::http::app(&self.dir).unwrap();
+        self.app = vault::http::app(&self.dir).unwrap();
         let app = self.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         self.stop = Some(tx);
@@ -354,12 +354,12 @@ async fn federation_two_instances_pair_share_survive_a_restart_rotate_and_revoke
     let t0 = until - OVERLAP_SECS;
     let body = b"{}";
     let signed_at = |k: &Identity, t: u64, n: &str| {
-        let h = shelf::peer::sig::sign_shelf_request(k.signing_key(), &a.host, "POST", &b.host, "/v1/peer/op/whoami", None, body, Some(&acting), t, n).unwrap();
+        let h = vault::peer::sig::sign_vault_request(k.signing_key(), &a.host, "POST", &b.host, "/v1/peer/op/whoami", None, body, Some(&acting), t, n).unwrap();
         Msg::new("POST", &b.host, "/v1/peer/op/whoami", None)
             .with_header("content-digest", &h.content_digest)
             .with_header("signature-input", &h.signed.signature_input)
             .with_header("signature", &h.signed.signature)
-            .with_header(shelf::peer::sig::ACTING_USER, &acting)
+            .with_header(vault::peer::sig::ACTING_USER, &acting)
     };
     let verifier = Verifier::new(t0 - 1000);
     verifier.verify(&reg_b, &signed_at(&old, until, "o1"), body, until, true).expect("old key still valid in the last second of the overlap");

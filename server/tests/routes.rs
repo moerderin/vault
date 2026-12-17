@@ -42,9 +42,9 @@ fn table() -> Vec<Route> {
         r("/login", "GET", "/login", "", 200, true),
         r("/login", "POST", "/login", "username=x&password=y", 403, true), // no CSRF cookie: refused, nothing created
         r("/logout", "POST", "/logout", "", 403, true),                    // CSRF-gated, shows no data
-        r("/static/shelf.css", "GET", "/static/shelf.css", "", 200, true),
-        r("/.well-known/shelf", "GET", "/.well-known/shelf", "", 200, true), // names and key only, no secrets
-        // Signed peer calls: an unsigned request is refused by Shelf itself (400 where the body is
+        r("/static/vault.css", "GET", "/static/vault.css", "", 200, true),
+        r("/.well-known/vault", "GET", "/.well-known/vault", "", 200, true), // names and key only, no secrets
+        // Signed peer calls: an unsigned request is refused by Vault itself (400 where the body is
         // checked before the signature, 401 elsewhere).
         r("/v1/peer/handshake", "POST", "/v1/peer/handshake", "{}", 400, true),
         r("/v1/peer/established", "POST", "/v1/peer/established", "{}", 400, true),
@@ -150,8 +150,8 @@ fn router_paths() -> BTreeSet<String> {
 
 fn peer_fixture(name: &str) -> std::path::PathBuf {
     let dir = web_setup(name);
-    let t = fs::read_to_string(dir.join("shelf.toml")).unwrap();
-    fs::write(dir.join("shelf.toml"), format!("{t}\n[peer]\nhost = \"shelf.test\"\n")).unwrap();
+    let t = fs::read_to_string(dir.join("vault.toml")).unwrap();
+    fs::write(dir.join("vault.toml"), format!("{t}\n[peer]\nhost = \"vault.test\"\n")).unwrap();
     dir
 }
 
@@ -168,7 +168,7 @@ fn route_table_matches_the_router_source() {
 #[tokio::test]
 async fn every_router_route_is_listed_and_answers_as_designed() {
     let dir = peer_fixture("ph3_routes");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let mut open = Vec::new();
     let mut wrong = Vec::new();
     for (i, rt) in table().iter().enumerate() {
@@ -185,7 +185,7 @@ async fn every_router_route_is_listed_and_answers_as_designed() {
             hdrs
         };
         let mut hdrs = hdrs;
-        hdrs.push(("host", "shelf.test".to_string())); // the name set under [peer] host
+        hdrs.push(("host", "vault.test".to_string())); // the name set under [peer] host
         let resp = send(&app, rt.method, rt.uri, &hdrs, rt.body).await;
         if resp.status.as_u16() != rt.expect {
             wrong.push(format!("{} {} gave {} (want {}): {:.100}", rt.method, rt.uri, resp.status, rt.expect, resp.body));
@@ -200,7 +200,7 @@ async fn every_router_route_is_listed_and_answers_as_designed() {
     }
     assert!(wrong.is_empty(), "unexpected unauthenticated answers:\n{}", wrong.join("\n"));
     // The set of routes that answer 200 to nobody-at-all is exactly the public GET list.
-    let want: Vec<&str> = vec!["GET /healthz", "GET /llms.txt", "GET /skill.md", "GET /agents.md", "GET /login", "GET /static/shelf.css", "GET /.well-known/shelf"];
+    let want: Vec<&str> = vec!["GET /healthz", "GET /llms.txt", "GET /skill.md", "GET /agents.md", "GET /login", "GET /static/vault.css", "GET /.well-known/vault"];
     let want: BTreeSet<String> = want.into_iter().map(String::from).collect();
     assert_eq!(open.iter().cloned().collect::<BTreeSet<_>>(), want, "the set of routes open to anyone changed");
 }
@@ -208,7 +208,7 @@ async fn every_router_route_is_listed_and_answers_as_designed() {
 #[tokio::test]
 async fn other_methods_never_open_a_route_and_unknown_paths_are_404() {
     let dir = peer_fixture("ph3_methods");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let mut by_path: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for rt in table() {
         by_path.entry(rt.uri).or_default().push(rt.method);
@@ -229,7 +229,7 @@ async fn other_methods_never_open_a_route_and_unknown_paths_are_404() {
             );
         }
     }
-    for (i, uri) in ["/admin", "/api", "/api/", "/v1", "/v1/peer", "/v1/peer/", "/v1/admin", "/.git/config", "/.env", "/metrics", "/debug", "/shelf.toml", "/sessions.json", "/shares.toml", "/peers.toml", "/identity.key", "/notes/projects/a.md", "/.well-known/", "/.well-known/security.txt", "/static/", "/static/shelf.js", "/v1/peer/op", "/v1/peer/other"].iter().enumerate() {
+    for (i, uri) in ["/admin", "/api", "/api/", "/v1", "/v1/peer", "/v1/peer/", "/v1/admin", "/.git/config", "/.env", "/metrics", "/debug", "/vault.toml", "/sessions.json", "/shares.toml", "/peers.toml", "/identity.key", "/notes/projects/a.md", "/.well-known/", "/.well-known/security.txt", "/static/", "/static/vault.js", "/v1/peer/op", "/v1/peer/other"].iter().enumerate() {
         for method in ["GET", "POST"] {
             let ip = format!("10.32.0.{}", i + 1);
             let resp = send(&app, method, uri, &[("x-forwarded-for", ip)], "{}").await;
@@ -243,7 +243,7 @@ async fn other_methods_never_open_a_route_and_unknown_paths_are_404() {
 #[tokio::test]
 async fn every_peer_route_limits_unauthenticated_requests_per_address() {
     let dir = peer_fixture("ph3_peer_limit");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let routes = [
         ("POST", "/v1/peer/handshake"),
         ("POST", "/v1/peer/established"),
@@ -257,7 +257,7 @@ async fn every_peer_route_limits_unauthenticated_requests_per_address() {
         ("POST", "/v1/peer/access/release"),
         ("POST", "/v1/peer/access/answer"),
         ("POST", "/v1/peer/access/revoked"),
-        ("GET", "/.well-known/shelf"),
+        ("GET", "/.well-known/vault"),
     ];
     for (i, (m, p)) in routes.iter().enumerate() {
         let attacker = format!("203.0.113.{}", i + 10);
@@ -285,7 +285,7 @@ fn b64url_ok(s: &str) -> bool {
 }
 
 fn cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_shelf"))
+    let out = Command::new(env!("CARGO_BIN_EXE_vault"))
         .args(args)
         .arg("--data")
         .arg(dir)
@@ -299,25 +299,25 @@ fn cli(dir: &Path, args: &[&str]) -> String {
 #[tokio::test]
 async fn secrets_have_the_documented_formats_and_are_not_repeated() {
     let dir = web_setup("ph3_tokens");
-    // Agent tokens: `shelf_at_` + 32 random bytes (43 chars base64url), from the CLI.
+    // Agent tokens: `vault_at_` + 32 random bytes (43 chars base64url), from the CLI.
     let mut tokens = BTreeSet::new();
     for i in 0..8 {
         let out = cli(&dir, &["new-token", "--user", "alice", "--root", "projects", "--access", "read", "--label", &format!("fmt{i}")]);
-        let t = out.split_whitespace().find(|w| w.starts_with("shelf_at_")).unwrap_or_else(|| panic!("no token in {out}")).to_string();
-        let body = t.strip_prefix("shelf_at_").unwrap();
+        let t = out.split_whitespace().find(|w| w.starts_with("vault_at_")).unwrap_or_else(|| panic!("no token in {out}")).to_string();
+        let body = t.strip_prefix("vault_at_").unwrap();
         assert_eq!(body.len(), 43, "256 bits base64url without padding: {t}");
         assert!(b64url_ok(body), "{t}");
         assert!(tokens.insert(t), "repeated token");
     }
     // The stored form is a SHA-256 hash, 64 lowercase hex, never the token.
-    let toml = fs::read_to_string(dir.join("shelf.toml")).unwrap();
+    let toml = fs::read_to_string(dir.join("vault.toml")).unwrap();
     for t in &tokens {
         assert!(!toml.contains(t.as_str()));
-        assert!(toml.contains(&shelf::config::sha256_hex(t.as_bytes())), "hash of {t} not stored");
+        assert!(toml.contains(&vault::config::sha256_hex(t.as_bytes())), "hash of {t} not stored");
     }
 
     // Share secrets: `shl_` + 256 bits; id `shl_` + 64 bits.
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let mut secrets = BTreeSet::new();
     for (i, f) in ["a", "b", "c", "d"].iter().enumerate() {
         seed(&dir, &format!("projects/{f}.md"), "x");
@@ -352,7 +352,7 @@ async fn secrets_have_the_documented_formats_and_are_not_repeated() {
     // Invite nonces: 128 bits.
     let mut nonces = BTreeSet::new();
     for _ in 0..20 {
-        let n = shelf::peer::registry::new_nonce();
+        let n = vault::peer::registry::new_nonce();
         assert_eq!(n.len(), 22, "128 bits base64url: {n}");
         assert!(b64url_ok(&n));
         assert!(nonces.insert(n));
@@ -364,7 +364,7 @@ async fn secrets_have_the_documented_formats_and_are_not_repeated() {
 #[tokio::test]
 async fn root_redirects_to_login_or_home() {
     let dir = web_setup("root_redirect");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for method in ["GET", "HEAD"] {
         let r = send(&app, method, "/", &[], "").await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{method}");
@@ -373,7 +373,7 @@ async fn root_redirects_to_login_or_home() {
         assert_eq!(r.header("x-content-type-options"), "nosniff");
         assert!(r.header("content-security-policy").contains("default-src 'self'"));
         // Query text is never reflected, and a bad cookie is just "not signed in".
-        let r = send(&app, method, "/?next=//evil.example&x=%3Cb%3E", &[("cookie", "shelf_session=bogus".to_string())], "").await;
+        let r = send(&app, method, "/?next=//evil.example&x=%3Cb%3E", &[("cookie", "vault_session=bogus".to_string())], "").await;
         assert_eq!(r.header("location"), "/login");
     }
     let alice = login(&app, "alice", PW, "10.7.0.1").await;
@@ -397,7 +397,7 @@ async fn root_redirects_to_login_or_home() {
 #[tokio::test]
 async fn root_is_rate_limited_like_every_route() {
     let dir = web_setup("root_rate");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let mut limited = false;
     for _ in 0..2000 {
         let r = send(&app, "GET", "/", &[("x-forwarded-for", "10.7.9.9".to_string())], "").await;

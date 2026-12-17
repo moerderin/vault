@@ -20,14 +20,14 @@ fn change_body(cur: &str, new: &str) -> String {
 }
 
 fn stored_hash(dir: &std::path::Path, user: &str) -> String {
-    let cfg = shelf::config::Config::load(&dir.join("shelf.toml")).unwrap();
+    let cfg = vault::config::Config::load(&dir.join("vault.toml")).unwrap();
     cfg.user(user).unwrap().password_hash.clone().unwrap()
 }
 
 #[tokio::test]
 async fn change_ends_other_sessions_and_keeps_this_one() {
     let dir = web_setup("y1_pw_change");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let a = login(&app, "alice", PW, "10.1.0.1").await;
     let b = login(&app, "alice", PW, "10.1.0.2").await;
     let bob = login(&app, "bob", PW, "10.1.0.3").await;
@@ -38,7 +38,7 @@ async fn change_ends_other_sessions_and_keeps_this_one() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let new = stored_hash(&dir, "alice");
     assert_ne!(new, old);
-    assert!(new.starts_with("$argon2id$") && shelf::auth::verify_password(&new, NEW));
+    assert!(new.starts_with("$argon2id$") && vault::auth::verify_password(&new, NEW));
     assert_eq!(stored_hash(&dir, "bob"), bob_hash, "other users are untouched");
 
     // The session that made the change lives on; the other one is gone; bob's is untouched.
@@ -46,7 +46,7 @@ async fn change_ends_other_sessions_and_keeps_this_one() {
     assert_eq!(send(&app, "GET", "/view/projects/a.md", &[cookie_header(&b)], "").await.status, StatusCode::SEE_OTHER);
     assert_eq!(send(&app, "GET", "/view/shared/b.md", &[cookie_header(&bob)], "").await.status, StatusCode::OK);
     // The change also survives a restart of the session table.
-    let app2 = shelf::http::app(&dir).unwrap();
+    let app2 = vault::http::app(&dir).unwrap();
     assert_eq!(send(&app2, "GET", "/view/projects/a.md", &[cookie_header(&a)], "").await.status, StatusCode::OK);
     assert_eq!(send(&app2, "GET", "/view/projects/a.md", &[cookie_header(&b)], "").await.status, StatusCode::SEE_OTHER);
 
@@ -61,7 +61,7 @@ async fn change_ends_other_sessions_and_keeps_this_one() {
 #[tokio::test]
 async fn wrong_current_password_and_missing_login_change_nothing() {
     let dir = web_setup("y1_pw_wrong");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let a = login(&app, "alice", PW, "10.2.0.1").await;
     let before = stored_hash(&dir, "alice");
     let r = send(&app, "POST", "/account/password", &json_headers(&a, "10.2.0.1"), &change_body("not-the-password", NEW)).await;
@@ -82,7 +82,7 @@ async fn wrong_current_password_and_missing_login_change_nothing() {
 #[tokio::test]
 async fn new_password_rules() {
     let dir = web_setup("y1_pw_rules");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let a = login(&app, "alice", PW, "10.3.0.1").await;
     let before = stored_hash(&dir, "alice");
     for (new, needle) in [("short", "at least 8"), (PW, "differ"), (&"x".repeat(600)[..], "at most")] {
@@ -96,7 +96,7 @@ async fn new_password_rules() {
 #[tokio::test]
 async fn guessing_the_current_password_is_throttled() {
     let dir = web_setup("y1_pw_rate");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let a = login(&app, "alice", PW, "10.4.0.1").await;
     for _ in 0..5 {
         let r = send(&app, "POST", "/account/password", &json_headers(&a, "10.4.0.1"), &change_body("guess-guess-guess", NEW)).await;
@@ -106,7 +106,7 @@ async fn guessing_the_current_password_is_throttled() {
     let r = send(&app, "POST", "/account/password", &json_headers(&a, "10.4.0.1"), &change_body(PW, NEW)).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
     assert!(!r.header("retry-after").is_empty());
-    assert!(shelf::auth::verify_password(&stored_hash(&dir, "alice"), PW));
+    assert!(vault::auth::verify_password(&stored_hash(&dir, "alice"), PW));
     // Login for the same user is a separate counter and still works.
     login(&app, "alice", PW, "10.4.0.2").await;
 }
@@ -114,7 +114,7 @@ async fn guessing_the_current_password_is_throttled() {
 #[tokio::test]
 async fn account_page_and_form_flow() {
     let dir = web_setup("y1_pw_form");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     // The page needs a login.
     let r = send(&app, "GET", "/account", &[], "").await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
@@ -129,7 +129,7 @@ async fn account_page_and_form_flow() {
 
     let hdr = |ip: &str| vec![
         ("content-type", "application/x-www-form-urlencoded".to_string()),
-        ("cookie", format!("shelf_csrf={CSRF}; {a}")),
+        ("cookie", format!("vault_csrf={CSRF}; {a}")),
         ("x-forwarded-for", ip.to_string()),
     ];
     // Missing CSRF: refused, nothing changed.
@@ -158,7 +158,7 @@ async fn account_page_and_form_flow() {
 #[tokio::test]
 async fn the_change_is_in_the_audit_log_without_secrets() {
     let dir = web_setup("y1_pw_audit");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let a = login(&app, "alice", PW, "10.6.0.1").await;
     let r = send(&app, "POST", "/account/password", &json_headers(&a, "10.6.0.1"), &change_body(PW, NEW)).await;
     assert_eq!(r.status, StatusCode::OK);

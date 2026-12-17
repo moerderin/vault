@@ -31,7 +31,7 @@ async fn create(app: &axum::Router, path: &str) -> (String, String) {
 async fn note_share_reads_only_that_note_without_login() {
     let dir = web_setup("share_note");
     common::seed(&dir, "projects/w.md", "Links [[a]] and [[secret/s]].\n");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (_, url) = create(&app, "projects/a.md").await;
     assert!(url.starts_with("/view/projects/a.md?share=shl_"), "{url}");
 
@@ -68,7 +68,7 @@ async fn note_share_reads_only_that_note_without_login() {
 async fn wikilinks_out_of_share_scope_stay_plain() {
     let dir = web_setup("share_wiki");
     common::seed(&dir, "projects/w.md", "Links [[a]] and [[s]].\n");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (_, url) = create(&app, "projects/w.md").await;
     let r = send(&app, "GET", &url, &[], "").await;
     assert_eq!(r.status, StatusCode::OK);
@@ -79,7 +79,7 @@ async fn wikilinks_out_of_share_scope_stay_plain() {
 #[tokio::test]
 async fn folder_share_is_limited_to_its_subtree() {
     let dir = web_setup("share_folder");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (_, url) = create(&app, "projects").await;
     assert!(url.starts_with("/view/projects?share="), "{url}");
     let secret = url.split("?share=").nth(1).unwrap().to_string();
@@ -95,7 +95,7 @@ async fn folder_share_is_limited_to_its_subtree() {
 #[tokio::test]
 async fn revoke_is_immediate_and_only_the_creator_can_revoke() {
     let dir = web_setup("share_revoke");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (id, url) = create(&app, "projects/a.md").await;
     assert_eq!(send(&app, "GET", &url, &[], "").await.status, StatusCode::OK);
 
@@ -114,7 +114,7 @@ async fn revoke_is_immediate_and_only_the_creator_can_revoke() {
 #[tokio::test]
 async fn expired_share_is_refused() {
     let dir = web_setup("share_expired");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (_, url) = create(&app, "projects/a.md").await;
     // Push the expiry into the past by editing the stored record.
     let path = dir.join("shares.toml");
@@ -131,7 +131,7 @@ async fn expired_share_is_refused() {
 #[tokio::test]
 async fn read_only_principals_cannot_create_links_and_bounds_are_checked() {
     let dir = web_setup("share_rules");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (s, _) = api(&app, BOB, "share_create", r#"{"path":"shared/b.md"}"#).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     // Alice cannot share a note she has no grant on.
@@ -155,7 +155,7 @@ async fn read_only_principals_cannot_create_links_and_bounds_are_checked() {
 
 /// Whole days from now to an RFC 3339 `expires_at` produced by the server (test helper).
 fn chrono_free_days(ts: &str) -> i64 {
-    let now = shelf::util::now_secs() as i64;
+    let now = vault::util::now_secs() as i64;
     let y: i64 = ts[0..4].parse().unwrap();
     let mo: i64 = ts[5..7].parse().unwrap();
     let d: i64 = ts[8..10].parse().unwrap();
@@ -177,7 +177,7 @@ fn chrono_free_days(ts: &str) -> i64 {
 #[tokio::test]
 async fn shares_are_stored_hashed_and_audited() {
     let dir = web_setup("share_audit");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (_, url) = create(&app, "projects/a.md").await;
     let secret = url.split("?share=").nth(1).unwrap().to_string();
     send(&app, "GET", &url, &[], "").await;
@@ -196,7 +196,7 @@ async fn shares_are_stored_hashed_and_audited() {
 #[tokio::test]
 async fn share_tools_work_over_mcp() {
     let dir = web_setup("share_mcp");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let call = |body: String| {
         let app = app.clone();
         async move {
@@ -217,12 +217,12 @@ async fn share_tools_work_over_mcp() {
 #[tokio::test]
 async fn writes_and_token_failures_are_audited() {
     let dir = web_setup("audit_writes");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (s, _) = api(&app, ALICE, "write", r#"{"path":"projects/new.md","content":"hello audit"}"#).await;
     assert_eq!(s, StatusCode::OK);
     let (s, _) = api(&app, BOB, "write", r#"{"path":"shared/new.md","content":"nope"}"#).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = api(&app, "shelf_at_not-a-token", "whoami", "{}").await;
+    let (s, _) = api(&app, "vault_at_not-a-token", "whoami", "{}").await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
     let audit = std::fs::read_to_string(dir.join("audit.log")).unwrap();
@@ -235,14 +235,14 @@ async fn writes_and_token_failures_are_audited() {
     assert_eq!(denied["actor"], "bob");
     assert!(lines.iter().any(|l| l["action"] == "auth" && l["result"] == "unauthorized"));
     assert!(!audit.contains("hello audit"), "note bodies are never logged");
-    assert!(!audit.contains("shelf_at_not-a-token"), "presented tokens are never logged");
+    assert!(!audit.contains("vault_at_not-a-token"), "presented tokens are never logged");
 }
 
 #[tokio::test]
 async fn odd_multibyte_wikilink_targets_do_not_panic() {
     let dir = web_setup("odd_wikilink");
     common::seed(&dir, "projects/odd.md", "Odd [[€é]] link and [[a.mé]].\n");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let alice = common::login(&app, "alice", common::PW, "10.9.0.1").await;
     let r = send(&app, "GET", "/view/projects/odd.md", &[cookie_header(&alice)], "").await;
     assert_eq!(r.status, StatusCode::OK);
@@ -253,7 +253,7 @@ async fn odd_multibyte_wikilink_targets_do_not_panic() {
 #[tokio::test]
 async fn never_expiring_link_survives_a_ten_year_clock_jump_and_can_still_be_revoked() {
     let dir = web_setup("share_never");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (s, v) = api(&app, ALICE, "share_create", r#"{"path":"projects/a.md","never":true}"#).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(v["expires_at"].is_null() && v["never_expires"] == true, "{v}");
@@ -262,17 +262,17 @@ async fn never_expiring_link_survives_a_ten_year_clock_jump_and_can_still_be_rev
     let secret = url.split("?share=").nth(1).unwrap();
 
     // Simulated clock: ask the lookup what it says ten years from now.
-    let shares = shelf::share::load(&dir).unwrap();
-    let now = shelf::util::now_secs();
+    let shares = vault::share::load(&dir).unwrap();
+    let now = vault::util::now_secs();
     let ten_years = now + 10 * 365 * 86_400;
-    assert!(shelf::share::find_active(&shares, secret, ten_years).is_some(), "never-expiring link must stay valid");
+    assert!(vault::share::find_active(&shares, secret, ten_years).is_some(), "never-expiring link must stay valid");
     // A default link does not.
     let (_, dv) = api(&app, ALICE, "share_create", r#"{"path":"projects/a.md"}"#).await;
     let dsecret = dv["url"].as_str().unwrap().split("?share=").nth(1).unwrap().to_string();
-    let shares = shelf::share::load(&dir).unwrap();
-    assert!(shelf::share::find_active(&shares, &dsecret, ten_years).is_none());
-    assert!(shelf::share::find_active(&shares, &dsecret, now + 13 * 86_400).is_some());
-    assert!(shelf::share::find_active(&shares, &dsecret, now + 15 * 86_400).is_none(), "default is 14 days");
+    let shares = vault::share::load(&dir).unwrap();
+    assert!(vault::share::find_active(&shares, &dsecret, ten_years).is_none());
+    assert!(vault::share::find_active(&shares, &dsecret, now + 13 * 86_400).is_some());
+    assert!(vault::share::find_active(&shares, &dsecret, now + 15 * 86_400).is_none(), "default is 14 days");
 
     assert_eq!(send(&app, "GET", &url, &[], "").await.status, StatusCode::OK);
     let (_, list) = api(&app, ALICE, "share_list", "{}").await;
@@ -287,6 +287,6 @@ async fn never_expiring_link_survives_a_ten_year_clock_jump_and_can_still_be_rev
     let (s, _) = api(&app, ALICE, "share_revoke", &format!(r#"{{"id":"{id}"}}"#)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(send(&app, "GET", &url, &[], "").await.status, StatusCode::NOT_FOUND);
-    let shares = shelf::share::load(&dir).unwrap();
-    assert!(shelf::share::find_active(&shares, secret, now + 1).is_none());
+    let shares = vault::share::load(&dir).unwrap();
+    assert!(vault::share::find_active(&shares, secret, now + 1).is_none());
 }

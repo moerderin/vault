@@ -19,7 +19,7 @@ use std::{
     time::Instant,
 };
 
-use crate::error::{Result, ShelfError};
+use crate::error::{Result, VaultError};
 
 /// Monotonic millisecond clock.
 pub trait Clock: Send + Sync {
@@ -93,7 +93,7 @@ impl OpClass {
             "write" | "edit" | "append" | "move" | "delete" => Ok(OpClass::Write),
             "search" => Ok(OpClass::Search),
             "share.create" | "share.revoke" => Ok(OpClass::Share),
-            other => Err(ShelfError::bad_request(format!(
+            other => Err(VaultError::bad_request(format!(
                 "unknown operation {other:?}; valid options: {}",
                 Self::OP_OPTIONS.join(", ")
             ))),
@@ -108,7 +108,7 @@ impl OpClass {
             "search" => Ok(OpClass::Search),
             "share" => Ok(OpClass::Share),
             "access" => Ok(OpClass::Access),
-            other => Err(ShelfError::bad_request(format!(
+            other => Err(VaultError::bad_request(format!(
                 "unknown operation class {other:?}; valid options: {}",
                 Self::CLASS_OPTIONS.join(", ")
             ))),
@@ -226,13 +226,13 @@ fn ensure_room<K: std::hash::Hash + Eq + Clone>(map: &mut HashMap<K, Bucket>, ke
     if map.len() < max {
         Ok(())
     } else {
-        Err(ShelfError::overloaded("too many active rate-limit buckets"))
+        Err(VaultError::overloaded("too many active rate-limit buckets"))
     }
 }
 
-fn denied(wait_ms: u64, what: &str) -> ShelfError {
+fn denied(wait_ms: u64, what: &str) -> VaultError {
     let secs = if wait_ms == u64::MAX { 3600 } else { wait_ms.div_ceil(1000).max(1) };
-    ShelfError::rate_limited(secs, format!("rate limit reached ({what}); retry in {secs} s"))
+    VaultError::rate_limited(secs, format!("rate limit reached ({what}); retry in {secs} s"))
 }
 
 impl Limiter {
@@ -326,7 +326,7 @@ impl Limiter {
 // ---- pre-authentication limits per client IP (SR5 #5, PUBLIC-HARDENING item 9) ---------------------
 
 /// Limits per client IP for routes that are reachable without credentials (`/v1/peer/*`,
-/// `/v1/admin/*`, `/.well-known/shelf`):
+/// `/v1/admin/*`, `/.well-known/vault`):
 /// - `all`: every request costs one token (a ceiling on how often one address can ask at all);
 /// - `fail`: every failed authentication costs one token; with no token left the address is
 ///   refused (`rate_limited`) until it refills, whatever it sends. A real peer whose calls succeed

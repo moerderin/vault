@@ -4,7 +4,7 @@ use std::{fs, io::Write, process::Stdio};
 
 use axum::http::StatusCode;
 use common::{cookie_header, form_headers, login, send, session_pair, web_setup, CSRF, PW};
-use shelf::config::{Access, Config};
+use vault::config::{Access, Config};
 
 fn audit_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
     fs::read_to_string(dir.join("audit.log"))
@@ -17,7 +17,7 @@ fn audit_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
 #[tokio::test]
 async fn form_login_sets_hardened_cookie_and_redirects() {
     let dir = web_setup("auth_cookie");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let body = format!("username=alice&password={PW}&csrf={CSRF}&next=/view/projects/");
     let r = send(&app, "POST", "/login", &form_headers(vec![]), &body).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
@@ -25,7 +25,7 @@ async fn form_login_sets_hardened_cookie_and_redirects() {
     let cookie = r
         .set_cookies()
         .into_iter()
-        .find(|c| c.starts_with("shelf_session="))
+        .find(|c| c.starts_with("vault_session="))
         .expect("session cookie");
     assert!(cookie.contains("HttpOnly"), "{cookie}");
     assert!(cookie.contains("SameSite=Lax"), "{cookie}");
@@ -42,14 +42,14 @@ async fn form_login_sets_hardened_cookie_and_redirects() {
         &body,
     )
     .await;
-    let cookie = r.set_cookies().into_iter().find(|c| c.starts_with("shelf_session=")).unwrap();
+    let cookie = r.set_cookies().into_iter().find(|c| c.starts_with("vault_session=")).unwrap();
     assert!(cookie.contains("Secure"), "{cookie}");
 }
 
 #[tokio::test]
 async fn wrong_password_and_unknown_user_are_rejected_the_same_way() {
     let dir = web_setup("auth_wrong");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for user in ["alice", "nobody"] {
         let body = format!("username={user}&password=not-the-password&csrf={CSRF}");
         let r = send(&app, "POST", "/login", &form_headers(vec![]), &body).await;
@@ -62,7 +62,7 @@ async fn wrong_password_and_unknown_user_are_rejected_the_same_way() {
 #[tokio::test]
 async fn json_login_works_and_wrong_json_is_401() {
     let dir = web_setup("auth_json");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let json_h = |_: ()| vec![("content-type", "application/json".to_string())];
     let ok = send(
         &app,
@@ -84,7 +84,7 @@ async fn json_login_works_and_wrong_json_is_401() {
 #[tokio::test]
 async fn login_gives_a_new_session_id_no_fixation() {
     let dir = web_setup("auth_fixation");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let old = login(&app, "alice", PW, "10.0.0.1").await;
 
     // Logging in again while holding the old cookie must issue a different id,
@@ -92,7 +92,7 @@ async fn login_gives_a_new_session_id_no_fixation() {
     let body = format!("username=alice&password={PW}&csrf={CSRF}");
     let headers = vec![
         ("content-type", "application/x-www-form-urlencoded".to_string()),
-        ("cookie", format!("{old}; shelf_csrf={CSRF}")),
+        ("cookie", format!("{old}; vault_csrf={CSRF}")),
         ("x-forwarded-for", "10.0.0.1".to_string()),
     ];
     let r = send(&app, "POST", "/login", &headers, &body).await;
@@ -108,9 +108,9 @@ async fn login_gives_a_new_session_id_no_fixation() {
 #[tokio::test]
 async fn logout_ends_the_session() {
     let dir = web_setup("auth_logout");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let sess = login(&app, "alice", PW, "10.0.0.2").await;
-    let cookies = format!("{sess}; shelf_csrf={CSRF}");
+    let cookies = format!("{sess}; vault_csrf={CSRF}");
 
     // Without the CSRF token the logout is refused and the session stays.
     let refused = send(
@@ -134,7 +134,7 @@ async fn logout_ends_the_session() {
     )
     .await;
     assert_eq!(out.status, StatusCode::SEE_OTHER);
-    assert!(out.set_cookies().iter().any(|c| c.starts_with("shelf_session=;") || c.contains("Max-Age=0")));
+    assert!(out.set_cookies().iter().any(|c| c.starts_with("vault_session=;") || c.contains("Max-Age=0")));
     let gone = send(&app, "GET", "/view/projects/", &[cookie_header(&sess)], "").await;
     assert_eq!(gone.status, StatusCode::SEE_OTHER);
 }
@@ -142,7 +142,7 @@ async fn logout_ends_the_session() {
 #[tokio::test]
 async fn form_post_without_matching_csrf_is_forbidden() {
     let dir = web_setup("auth_csrf");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     // No CSRF cookie at all.
     let body = format!("username=alice&password={PW}&csrf={CSRF}");
     let r = send(
@@ -166,7 +166,7 @@ async fn form_post_without_matching_csrf_is_forbidden() {
 #[tokio::test]
 async fn login_per_user_delay_refuses_even_the_right_password_for_a_while() {
     let dir = web_setup("auth_rate_user");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for _ in 0..5 {
         let body = format!("username=alice&password=wrong-guess&csrf={CSRF}");
         let r = send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.1.0.1".into())]), &body).await;
@@ -189,7 +189,7 @@ async fn login_per_user_delay_refuses_even_the_right_password_for_a_while() {
 #[tokio::test]
 async fn login_rate_limit_per_ip_blocks_guessing_across_names() {
     let dir = web_setup("auth_rate_ip");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for i in 0..20 {
         let body = format!("username=ghost{i}&password=wrong-guess&csrf={CSRF}");
         let r = send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.2.0.9".into())]), &body).await;
@@ -208,7 +208,7 @@ async fn login_rate_limit_per_ip_blocks_guessing_across_names() {
 #[tokio::test]
 async fn login_attempts_and_failures_are_audited_without_passwords() {
     let dir = web_setup("auth_audit");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let body = format!("username=alice&password=wrong-guess-xyz&csrf={CSRF}");
     send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.3.0.1".into())]), &body).await;
     login(&app, "alice", PW, "10.3.0.1").await;
@@ -242,25 +242,25 @@ user = "bob"
 sha256 = "{}"
 grants = [{{ folder = "projects", access = "readwrite" }}, {{ folder = "shared", access = "readwrite" }}]
 "#,
-        shelf::config::hash_token("bob-wide-token")
+        vault::config::hash_token("bob-wide-token")
     );
     let cfg = Config::parse(&text).unwrap();
     let token = cfg.tokens[0].clone();
     // Effective grants (what the server enforces) come from the intersection.
     let user = cfg.user("bob").unwrap();
-    let eff = shelf::config::intersect(&token.grants, &user.grants);
+    let eff = vault::config::intersect(&token.grants, &user.grants);
     assert!(eff.iter().all(|g| g.folder != "projects"), "{eff:?}");
     assert!(eff.iter().all(|g| g.access == Access::Read), "{eff:?}");
     assert!(eff.iter().any(|g| g.folder == "shared"));
     // Creation (CLI) refuses the wider grant; see cli_add_user_and_token below.
-    assert!(!shelf::config::allows(&user.grants, &shelf::config::Grant {
+    assert!(!vault::config::allows(&user.grants, &vault::config::Grant {
         folder: "projects".into(),
         access: Access::Read
     }));
 }
 
-fn run_shelf(args: &[&str], stdin: &str) -> (bool, String, String) {
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_shelf"))
+fn run_vault(args: &[&str], stdin: &str) -> (bool, String, String) {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vault"))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -287,30 +287,30 @@ async fn cli_add_user_and_token_store_hashes_and_refuse_widening() {
     let d = dir.to_str().unwrap();
     let pw = "dana-passphrase-42";
 
-    let (ok, _, _) = run_shelf(&["add-user", "dana", "--data", d], &format!("{pw}\n"));
+    let (ok, _, _) = run_vault(&["add-user", "dana", "--data", d], &format!("{pw}\n"));
     assert!(ok);
     // Reject a second add and a short password.
-    let (ok, _, _) = run_shelf(&["add-user", "dana", "--data", d], &format!("{pw}\n"));
+    let (ok, _, _) = run_vault(&["add-user", "dana", "--data", d], &format!("{pw}\n"));
     assert!(!ok);
-    let (ok, _, _) = run_shelf(&["add-user", "eve", "--data", d], "short\n");
+    let (ok, _, _) = run_vault(&["add-user", "eve", "--data", d], "short\n");
     assert!(!ok);
 
-    let (ok, _, _) = run_shelf(&["grant", "dana", "projects", "read", "--data", d], "");
+    let (ok, _, _) = run_vault(&["grant", "dana", "projects", "read", "--data", d], "");
     assert!(ok);
     // A token may not exceed its user: readwrite on projects is refused.
-    let (ok, _, err) = run_shelf(&["add-token", "dana", "wide", "--grant", "projects:readwrite", "--data", d], "");
+    let (ok, _, err) = run_vault(&["add-token", "dana", "wide", "--grant", "projects:readwrite", "--data", d], "");
     assert!(!ok, "{err}");
-    let (ok, out, _) = run_shelf(&["add-token", "dana", "narrow", "--grant", "projects:read", "--data", d], "");
+    let (ok, out, _) = run_vault(&["add-token", "dana", "narrow", "--grant", "projects:read", "--data", d], "");
     assert!(ok);
-    let token = out.split_whitespace().find(|w| w.starts_with("shelf_at_")).unwrap().to_string();
+    let token = out.split_whitespace().find(|w| w.starts_with("vault_at_")).unwrap().to_string();
 
-    let stored = fs::read_to_string(dir.join("shelf.toml")).unwrap();
+    let stored = fs::read_to_string(dir.join("vault.toml")).unwrap();
     assert!(!stored.contains(pw), "plaintext password must not be stored");
     assert!(!stored.contains(&token), "plaintext token must not be stored");
     assert!(stored.contains("$argon2id$"));
 
     // The token works, and the password logs in through the server.
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let r = send(
         &app,
         "POST",
@@ -326,8 +326,25 @@ async fn cli_add_user_and_token_store_hashes_and_refuse_widening() {
     assert_eq!(r.status, StatusCode::SEE_OTHER);
 
     // set-password replaces the hash.
-    let (ok, _, _) = run_shelf(&["set-password", "dana", "--data", d], "a-new-password-99\n");
+    let (ok, _, _) = run_vault(&["set-password", "dana", "--data", d], "a-new-password-99\n");
     assert!(ok);
     let r = send(&app, "POST", "/login", &form_headers(vec![]), &body).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "the old password is no longer valid");
+}
+
+#[test]
+fn cli_add_user_refuses_a_name_differing_only_in_case() {
+    let dir = common::test_root().join("cli_users_case");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    let pw = "dana-passphrase-42";
+    let (ok, _, _) = run_vault(&["add-user", "sam", "--data", d], &format!("{pw}\n"));
+    assert!(ok);
+    let (ok, _, e) = run_vault(&["add-user", "Alice", "--data", d], &format!("{pw}\n"));
+    assert!(!ok && e.contains("already exists"), "{e}");
+    let (ok, _, _) = run_vault(&["add-user", "sam2", "--data", d], &format!("{pw}\n"));
+    assert!(ok);
+    let t = fs::read_to_string(dir.join("vault.toml")).unwrap();
+    assert!(!t.contains("name = \"Alice\""));
 }

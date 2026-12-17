@@ -3,7 +3,7 @@
 use std::fs;
 
 use serde_json::json;
-use shelf::{
+use vault::{
     config::{Access, Config, Grant, Role, UserStatus},
     error::Kind,
     invites::{self, InviteKind, InviteState, InviteStore},
@@ -14,7 +14,7 @@ const NOW: u64 = 1_800_000_000;
 
 fn tmp(name: &str) -> std::path::PathBuf {
     let base = std::env::temp_dir();
-    let d = base.join("shelf-tests").join(format!("ua-{name}"));
+    let d = base.join("vault-tests").join(format!("ua-{name}"));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
@@ -57,7 +57,7 @@ fn create_user_defaults_and_validation() {
     let dup = ua::create_user(&mut c, &NewUser::new("nick"), &ctx()).unwrap_err();
     assert_eq!(dup.kind, Kind::Conflict);
     assert_eq!(dup.details.unwrap()["reason"], "user_exists");
-    assert!(ua::create_user(&mut c, &NewUser::new("Shelf"), &ctx()).is_err(), "reserved");
+    assert!(ua::create_user(&mut c, &NewUser::new("Vault"), &ctx()).is_err(), "reserved");
     assert!(ua::create_user(&mut c, &NewUser::new("a@b"), &ctx()).is_err());
     let mut cx = ctx();
     cx.reserved_names = vec!["Mount".into()];
@@ -143,7 +143,7 @@ fn disable_enable_cascade_and_delete() {
     let mut c = cfg_with_admin();
     ua::create_user(&mut c, &NewUser::new("nick"), &ctx()).unwrap();
     c.users.iter_mut().find(|u| u.name == "nick").unwrap().password_hash = Some("h".into());
-    let tok = ua::issue_token(&mut c, "nick", "nick-agent", vec![rw("nick")], Some(NOW + 100), true, NOW).unwrap();
+    let tok = ua::issue_token_by(&mut c, Some("nick"), "nick", "nick-agent", vec![rw("nick")], Some(NOW + 100), true, NOW).unwrap();
     assert!(c.authenticate(&tok).is_some());
     let mut store = InviteStore::default();
     invites::create(&mut store, &c, "nick", InviteKind::ResetPassword, Some("sam"), None, NOW).unwrap();
@@ -171,14 +171,14 @@ fn disable_enable_cascade_and_delete() {
 #[test]
 fn purge_sessions_removes_only_that_user() {
     let d = tmp("sessions");
-    let mk = |u: &str| shelf::http::Session { user: u.into(), expires_at: shelf::config::now_secs() + 1000, last_seen: 0, pw_fp: String::new() };
+    let mk = |u: &str| vault::http::Session { user: u.into(), expires_at: vault::config::now_secs() + 1000, last_seen: 0, pw_fp: String::new() };
     let mut m = std::collections::HashMap::new();
     m.insert("a1".to_string(), mk("nick"));
     m.insert("a2".to_string(), mk("nick"));
     m.insert("b1".to_string(), mk("sam"));
-    shelf::auth::save_sessions(&d, &m);
+    vault::auth::save_sessions(&d, &m);
     assert_eq!(ua::purge_sessions(&d, "nick"), 2);
-    let left = shelf::auth::load_sessions(&d);
+    let left = vault::auth::load_sessions(&d);
     assert_eq!(left.len(), 1);
     assert!(left.contains_key("b1"));
     assert_eq!(ua::purge_sessions(&d, "nick"), 0);
@@ -188,9 +188,9 @@ fn purge_sessions_removes_only_that_user() {
 fn tokens_issue_list_revoke() {
     let mut c = cfg_with_admin();
     ua::create_user(&mut c, &NewUser::new("nick"), &ctx()).unwrap();
-    let t = ua::issue_token(&mut c, "nick", "L", vec![rw("nick/sub")], None, false, NOW).unwrap();
-    assert!(t.starts_with("shelf_at_") && t.len() > 40);
-    assert_eq!(c.tokens[0].sha256, shelf::config::hash_token(&t));
+    let t = ua::issue_token_by(&mut c, Some("nick"), "nick", "L", vec![rw("nick/sub")], None, false, NOW).unwrap();
+    assert!(t.starts_with("vault_at_") && t.len() > 40);
+    assert_eq!(c.tokens[0].sha256, vault::config::hash_token(&t));
     assert!(!format!("{:?}", ua::list_tokens(&c, None)).contains(&t), "list never shows the token");
     // duplicate label, unknown user, exceeding the user, disabled user
     assert_eq!(ua::issue_token(&mut c, "nick", "L", vec![], None, false, NOW).unwrap_err().kind, Kind::Conflict);
@@ -198,7 +198,7 @@ fn tokens_issue_list_revoke() {
     let e = ua::issue_token(&mut c, "nick", "M", vec![rw("other")], None, false, NOW).unwrap_err();
     assert_eq!(e.message, "user 'nick' does not have readwrite on 'other'; a token cannot exceed its user");
     let ro = Grant { folder: "nick".into(), access: Access::Read };
-    assert!(ua::issue_token(&mut c, "nick", "M", vec![ro], None, false, NOW).is_ok());
+    assert!(ua::issue_token_by(&mut c, Some("nick"), "nick", "M", vec![ro], None, false, NOW).is_ok());
     ua::issue_token(&mut c, "nick", "A", vec![], Some(NOW + 5), true, NOW).unwrap();
     let info = ua::list_tokens(&c, Some("nick"));
     assert_eq!(info.len(), 3);
@@ -290,7 +290,7 @@ fn invite_create_redeem_single_use_expiry_revoke() {
     assert_eq!(id, i.id);
     let stored = &s.invites[0];
     assert_ne!(stored.secret_sha256, secret);
-    assert_eq!(stored.secret_sha256, shelf::config::sha256_hex(secret.as_bytes()));
+    assert_eq!(stored.secret_sha256, vault::config::sha256_hex(secret.as_bytes()));
     assert_eq!(stored.state(NOW), InviteState::Open);
 
     // password too short is a form error and does not burn the invite
@@ -308,17 +308,17 @@ fn invite_create_redeem_single_use_expiry_revoke() {
     assert_eq!(user, "nick");
     let h = c.user("nick").unwrap().password_hash.clone().unwrap();
     assert!(h.starts_with("$argon2id$") && !h.contains("long enough pw"));
-    assert!(shelf::auth::verify_password(&h, "long enough pw"));
+    assert!(vault::auth::verify_password(&h, "long enough pw"));
     assert_eq!(s.invites[0].used_at, Some(NOW + 10));
     // single use
     assert_eq!(invites::redeem(&mut s, &mut c, &i.token, "another long pw", NOW + 11).unwrap_err().message, uniform);
-    assert!(shelf::auth::verify_password(c.user("nick").unwrap().password_hash.as_ref().unwrap(), "long enough pw"));
+    assert!(vault::auth::verify_password(c.user("nick").unwrap().password_hash.as_ref().unwrap(), "long enough pw"));
     assert_eq!(invites::revoke(&mut s, &i.id, NOW).unwrap_err().kind, Kind::Conflict);
 
     // reset kind now fits, replaces the hash
     let r = invites::create(&mut s, &c, "nick", InviteKind::ResetPassword, None, Some(1), NOW).unwrap();
     invites::redeem(&mut s, &mut c, &r.token, "brand new pass", NOW + 1).unwrap();
-    assert!(shelf::auth::verify_password(c.user("nick").unwrap().password_hash.as_ref().unwrap(), "brand new pass"));
+    assert!(vault::auth::verify_password(c.user("nick").unwrap().password_hash.as_ref().unwrap(), "brand new pass"));
 
     // expiry (also at the exact second)
     let e = invites::create(&mut s, &c, "nick", InviteKind::ResetPassword, None, Some(1), NOW).unwrap();
@@ -414,8 +414,8 @@ fn profile_setters() {
     // config roundtrip keeps what A1 writes
     let d = tmp("roundtrip");
     ua::set_grant(&mut c, "sam", "a/b", Access::Read, true, false).unwrap();
-    c.save(&d.join("shelf.toml")).unwrap();
-    let back = Config::load(&d.join("shelf.toml")).unwrap();
+    c.save(&d.join("vault.toml")).unwrap();
+    let back = Config::load(&d.join("vault.toml")).unwrap();
     assert_eq!(back.user("sam").unwrap().delegate, c.user("sam").unwrap().delegate);
 }
 

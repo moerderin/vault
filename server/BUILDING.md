@@ -1,12 +1,12 @@
-# Building Shelf
+# Building Vault
 
-Shelf is a normal Rust crate. No special toolchain, system libraries or build scripts are needed.
+Vault is a normal Rust crate. No special toolchain, system libraries or build scripts are needed.
 
 1. Install Rust with [rustup](https://rustup.rs/) (a recent stable toolchain).
 2. From this `server/` directory:
 
 ```bash
-cargo build --release   # binary at target/release/shelf
+cargo build --release   # binary at target/release/vault
 cargo test              # runs the unit and integration tests
 ```
 

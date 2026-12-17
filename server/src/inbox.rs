@@ -1,6 +1,6 @@
-//! Inbox convention (`shelf inbox ...`). Only command: `setup`.
+//! Inbox convention (`vault inbox ...`). Only command: `setup`.
 //!
-//! `shelf inbox setup --a sam --b nick [--pattern inbox/to-{name}/] [--archive {name}/mail-archive/]
+//! `vault inbox setup --a sam --b nick [--pattern inbox/to-{name}/] [--archive {name}/mail-archive/]
 //! [--data DIR] [--as ADMIN]` creates one mail folder per user (the pattern with `{name}`
 //! replaced) and gives each of the two users readwrite on both folders (the sender can see what
 //! was sent), and nothing else. It also creates one archive folder per user (default
@@ -18,15 +18,15 @@ use crate::{
     paths,
 };
 
-/// Commands `shelf inbox` accepts.
+/// Commands `vault inbox` accepts.
 pub const COMMANDS: &[&str] = &["setup"];
 pub const DEFAULT_PATTERN: &str = "inbox/to-{name}/";
 pub const DEFAULT_ARCHIVE: &str = "{name}/mail-archive/";
 
-const USAGE: &str = "usage: shelf inbox setup --a USER --b USER [--pattern inbox/to-{name}/] [--archive {name}/mail-archive/ | off] [--data DIR] [--as ADMIN]
+const USAGE: &str = "usage: vault inbox setup --a USER --b USER [--pattern inbox/to-{name}/] [--archive {name}/mail-archive/ | off] [--data DIR] [--as ADMIN]
   commands: setup";
 
-/// Run `shelf inbox <args>`. Returns the process exit code (0 ok, 1 failed, 2 usage).
+/// Run `vault inbox <args>`. Returns the process exit code (0 ok, 1 failed, 2 usage).
 pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("setup") => {}
@@ -45,7 +45,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     let (mut a, mut b, mut pattern, mut acting) = (None, None, DEFAULT_PATTERN.to_string(), None);
     let mut archive = DEFAULT_ARCHIVE.to_string();
-    let mut data = env::var("SHELF_DATA").ok().map(PathBuf::from);
+    let mut data = env::var("VAULT_DATA").ok().map(PathBuf::from);
     let mut i = 1;
     while i < args.len() {
         let key = args[i].as_str();
@@ -72,10 +72,10 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     };
     let Some(data) = data else {
-        eprintln!("--data DIR or SHELF_DATA is required");
+        eprintln!("--data DIR or VAULT_DATA is required");
         return 2;
     };
-    let path = data.join("shelf.toml");
+    let path = data.join("vault.toml");
     let _lock = match Config::lock(&path) {
         Ok(l) => l,
         Err(e) => {
@@ -156,7 +156,7 @@ pub fn setup(
     for n in [a, b] {
         if cfg.user(n).is_none() {
             let known: Vec<&str> = cfg.users.iter().map(|u| u.name.as_str()).collect();
-            return Err(format!("no user '{n}' (add it first with `shelf add-user`); existing users: {}", if known.is_empty() { "none".into() } else { known.join(", ") }));
+            return Err(format!("no user '{n}' (add it first with `vault add-user`); existing users: {}", if known.is_empty() { "none".into() } else { known.join(", ") }));
         }
     }
     let fa = folder_for(pattern, a)?;
@@ -222,7 +222,8 @@ pub fn setup(
         // Who else can read an archive through grants that already existed?
         for (owner, x) in [(a, xa), (b, xb)] {
             for u in cfg.users.iter().filter(|u| u.name != owner) {
-                if u.grants.iter().any(|g| paths::covers(&g.folder, x)) {
+                // Inside a user's private home a broader grant does not open it (PRIVATE-HOMES.md).
+                if crate::config::home_owner(cfg, x).is_none() && u.grants.iter().any(|g| paths::covers(&g.folder, x)) {
                     lines.push(format!(
                         "WARNING: user '{}' can also read {x} (owner: {owner}) through an existing broader grant ({}); narrow that grant if the archive must be private",
                         u.name,
@@ -243,12 +244,17 @@ pub fn setup(
     lines.push("create tokens (only their hashes are stored, so run these and keep the output):".to_string());
     for n in [a, b] {
         let (own, theirs) = if n == a { (&fa, &fb) } else { (&fb, &fa) };
+        // Private homes: only the home's owner may have a token issued that reaches it, so the
+        // archive grant is printed only for the user running the command (anyone else makes that
+        // token themself on the account page).
+        let caller = acting.map(str::to_string).or_else(|| cfg.users.iter().find(|u| u.role == Role::Admin).map(|u| u.name.clone()));
         let arch = archives
             .as_ref()
+            .filter(|_| caller.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(n)))
             .map(|(xa, xb)| format!(" --grant {}:readwrite", if n == a { xa } else { xb }))
             .unwrap_or_default();
         lines.push(format!(
-            "  shelf add-token {n} {n}-inbox --grant {own}:readwrite --grant {theirs}:readwrite{arch}{as_admin} --data {}",
+            "  vault add-token {n} {n}-inbox --grant {own}:readwrite --grant {theirs}:readwrite{arch}{as_admin} --data {}",
             data.display()
         ));
     }

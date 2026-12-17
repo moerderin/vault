@@ -42,7 +42,7 @@ use crate::{
     },
     audit,
     config::{ct_eq, sha256_hex, Access, Config, Grant, Token},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     http::AppState,
     paths,
     peer::{
@@ -117,8 +117,8 @@ impl Ctx<'_> {
     }
 }
 
-fn forbidden(reason: &'static str, msg: impl Into<String>) -> ShelfError {
-    ShelfError::forbidden(msg).with_details(json!({ "reason": reason }))
+fn forbidden(reason: &'static str, msg: impl Into<String>) -> VaultError {
+    VaultError::forbidden(msg).with_details(json!({ "reason": reason }))
 }
 
 // ---- confirmation code -----------------------------------------------------------------------------
@@ -165,12 +165,12 @@ pub fn issue_confirm_code(data_dir: &Path, user: &str, id: &str, now: u64) -> Re
     let _g = store.lock()?;
     let mut book = store.load_incoming()?;
     let codes: CodeBook = store.load(CODES_FILE)?;
-    let r = book.requests.iter_mut().find(|r| r.id == id && r.to == user).ok_or_else(|| ShelfError::not_found("no such request"))?;
+    let r = book.requests.iter_mut().find(|r| r.id == id && r.to == user).ok_or_else(|| VaultError::not_found("no such request"))?;
     if r.status != RequestStatus::Pending {
-        return Err(ShelfError::conflict(format!("the request is already {}", r.status.as_str())).with_details(json!({ "reason": "already_answered", "status": r.status.as_str() })));
+        return Err(VaultError::conflict(format!("the request is already {}", r.status.as_str())).with_details(json!({ "reason": "already_answered", "status": r.status.as_str() })));
     }
     if now > r.expires_at {
-        return Err(ShelfError::expired("the request has expired").with_details(json!({ "reason": "request_expired" })));
+        return Err(VaultError::expired("the request has expired").with_details(json!({ "reason": "request_expired" })));
     }
     let code = new_code();
     r.confirm_code_sha256 = Some(sha256_hex(code.as_bytes()));
@@ -186,7 +186,7 @@ fn spend_code(c: &Ctx, id: &str, given: Option<&str>) -> Result<Option<String>> 
     let mut book = store.load_incoming()?;
     let mut codes: CodeBook = store.load(CODES_FILE)?;
     let Some(r) = book.requests.iter_mut().find(|r| r.id == id && r.to == c.user) else {
-        return Err(ShelfError::not_found("no such request"));
+        return Err(VaultError::not_found("no such request"));
     };
     if r.status != RequestStatus::Pending {
         return Ok(None); // answer_grant reports the real state (already answered, repeated)
@@ -296,7 +296,7 @@ fn grant_json(g: &GrantRef) -> Value {
 
 fn find_own(c: &Ctx, id: &str) -> Result<AccessRequest> {
     let book = AccessStore::open(c.data_dir)?.load_incoming()?;
-    book.get(id).filter(|r| r.to == c.user).cloned().ok_or_else(|| ShelfError::not_found("no such request"))
+    book.get(id).filter(|r| r.to == c.user).cloned().ok_or_else(|| VaultError::not_found("no such request"))
 }
 
 /// Grant or deny a pending request. See the module docs for the code rules. Partial answers are
@@ -369,7 +369,7 @@ fn grant_inner(c: &Ctx, req: &AccessRequest, inp: &AnswerInput) -> Result<(Appli
     let folders: Vec<String> = match &inp.folders {
         Some(f) if !f.is_empty() => f.clone(),
         _ if !req.ask_available && !req.paths.is_empty() => req.paths.clone(),
-        _ => return Err(ShelfError::bad_request("choose the folders to hand out").with_details(json!({ "reason": "folders_required" }))),
+        _ => return Err(VaultError::bad_request("choose the folders to hand out").with_details(json!({ "reason": "folders_required" }))),
     };
     // Duration: absent means what was asked; longer than asked is widening.
     let duration = match (inp.duration_days, req.duration_days_requested) {
@@ -399,19 +399,19 @@ fn add_block_user(data_dir: &Path, user: &str, from: &str) -> Result<()> {
     let _g = store.lock()?;
     let path = store.dir().join("policy.toml");
     let mut table: toml::Table = match std::fs::read_to_string(&path) {
-        Ok(t) => t.parse().map_err(|_| ShelfError::internal("storage error"))?,
+        Ok(t) => t.parse().map_err(|_| VaultError::internal("storage error"))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
-        Err(_) => return Err(ShelfError::internal("storage error")),
+        Err(_) => return Err(VaultError::internal("storage error")),
     };
     let entry = table.entry(user.to_string()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    let Some(t) = entry.as_table_mut() else { return Err(ShelfError::internal("storage error")) };
+    let Some(t) = entry.as_table_mut() else { return Err(VaultError::internal("storage error")) };
     let list = t.entry("block_users").or_insert_with(|| toml::Value::Array(Vec::new()));
     if let Some(a) = list.as_array_mut() {
         if !a.iter().any(|v| v.as_str() == Some(from)) {
             a.push(toml::Value::String(from.to_string()));
         }
     }
-    let text = toml::to_string(&table).map_err(|_| ShelfError::internal("storage error"))?;
+    let text = toml::to_string(&table).map_err(|_| VaultError::internal("storage error"))?;
     crate::store::write_atomic(&path, text.as_bytes())
 }
 
@@ -421,10 +421,10 @@ fn after_change(data_dir: &Path, id: &str, now: u64) {
     let Ok(book) = store.load_incoming() else { return };
     let Some(r) = book.get(id) else { return };
     if let Err(e) = inbound::rewrite_note(data_dir, r) {
-        eprintln!("shelf: access request note not rewritten: {e}");
+        eprintln!("vault: access request note not rewritten: {e}");
     }
     if let Err(e) = enqueue_for(data_dir, r, now) {
-        eprintln!("shelf: answer push not queued: {}", e.message);
+        eprintln!("vault: answer push not queued: {}", e.message);
     }
 }
 
@@ -451,12 +451,12 @@ pub(crate) fn enqueue_for(data_dir: &Path, r: &AccessRequest, now: u64) -> Resul
 pub fn snooze(c: &Ctx, id: &str, days: u64) -> Result<u64> {
     let r = (|| -> Result<u64> {
         if !(1..=MAX_SNOOZE_DAYS).contains(&days) {
-            return Err(ShelfError::bad_request(format!("days must be 1 to {MAX_SNOOZE_DAYS}")));
+            return Err(VaultError::bad_request(format!("days must be 1 to {MAX_SNOOZE_DAYS}")));
         }
         let until = c.now + days * 86_400;
         AccessStore::open(c.data_dir)?.update_incoming(|b| {
             if !b.requests.iter().any(|r| r.id == id && r.to == c.user) {
-                return Err(ShelfError::not_found("no such request"));
+                return Err(VaultError::not_found("no such request"));
             }
             b.snooze(id, c.user, until, c.now)?;
             Ok(b.get(id).and_then(|r| r.snoozed_until).unwrap_or(until))
@@ -488,7 +488,7 @@ pub fn revoke_grant(c: &Ctx, grant_id: &str) -> Result<Applied> {
         let store = AccessStore::open(c.data_dir)?;
         let _g = store.lock()?;
         let mut table = PeerGrants::load(c.data_dir)?;
-        let row = table.grants.iter().find(|g| g.id == grant_id && g.granted_by.as_deref() == Some(c.user)).cloned().ok_or_else(|| ShelfError::not_found("no such grant"))?;
+        let row = table.grants.iter().find(|g| g.id == grant_id && g.granted_by.as_deref() == Some(c.user)).cloned().ok_or_else(|| VaultError::not_found("no such grant"))?;
         if row.revoked_at.is_some() {
             return Ok((Applied::Repeated, None));
         }
@@ -683,9 +683,9 @@ pub fn push_body(job: &PushJob) -> Value {
 /// user). Never panics; a refusal that retrying cannot fix (404, 409) counts as done.
 pub async fn deliver(data_dir: &Path, cfg: &Config, job: &PushJob) -> Delivery {
     let attempt = async {
-        let me = cfg.peer_host.clone().ok_or_else(|| ShelfError::bad_request("[peer] host is not set"))?;
+        let me = cfg.peer_host.clone().ok_or_else(|| VaultError::bad_request("[peer] host is not set"))?;
         let id = Identity::load_or_create(data_dir)?;
-        let body = serde_json::to_vec(&push_body(job)).map_err(|_| ShelfError::internal("cannot encode answer"))?;
+        let body = serde_json::to_vec(&push_body(job)).map_err(|_| VaultError::internal("cannot encode answer"))?;
         let client = PeerClient::new(id.clone(), &me, cfg.allow_http_loopback).with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
         let base = client.base_url(&job.to_server);
         let authority = client.check_url(&base)?;
@@ -727,7 +727,7 @@ pub fn tick_sync(data_dir: &Path, cfg: &Config, now: u64) -> Result<TickReport> 
         for id in &rep.expired_incoming {
             if let Some(r) = book.get(id) {
                 if let Err(e) = inbound::rewrite_note(data_dir, r) {
-                    eprintln!("shelf: access request note not rewritten: {e}");
+                    eprintln!("vault: access request note not rewritten: {e}");
                 }
                 enqueue_for(data_dir, r, now)?;
             }
@@ -751,9 +751,9 @@ pub async fn tick_once(data_dir: &Path, hooks: &[TickHook], now: u64) {
     let dd = data_dir.to_path_buf();
     let hooks: Vec<TickHook> = hooks.to_vec();
     let cfg = tokio::task::spawn_blocking(move || {
-        let cfg = Config::load(&dd.join("shelf.toml")).ok()?;
+        let cfg = Config::load(&dd.join("vault.toml")).ok()?;
         if let Err(e) = tick_sync(&dd, &cfg, now) {
-            eprintln!("shelf: access tick: {}", e.message);
+            eprintln!("vault: access tick: {}", e.message);
         }
         for h in &hooks {
             h(&dd, &cfg, now);
@@ -887,7 +887,7 @@ pub fn mcp_call(state: &AppState, token: &Token, name: &str, args: &Value, ip: &
         ip,
         now,
     };
-    let id = || s(args, "id").map(str::to_string).ok_or_else(|| ShelfError::bad_request("id is required"));
+    let id = || s(args, "id").map(str::to_string).ok_or_else(|| VaultError::bad_request("id is required"));
     match name {
         "list_access_requests" => {
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
@@ -902,7 +902,7 @@ pub fn mcp_call(state: &AppState, token: &Token, name: &str, args: &Value, ip: &
             let id = id()?;
             let decision = s(args, "decision").unwrap_or("");
             if !matches!(decision, "grant" | "deny" | "snooze") {
-                return Err(ShelfError::bad_request("decision must be grant, deny or snooze"));
+                return Err(VaultError::bad_request("decision must be grant, deny or snooze"));
             }
             require_scope(&token.grants, &find_own(&c, &id)?)?;
             let inp = AnswerInput {
@@ -911,7 +911,7 @@ pub fn mcp_call(state: &AppState, token: &Token, name: &str, args: &Value, ip: &
                     None => None,
                     Some("read") => Some(Access::Read),
                     Some("readwrite") => Some(Access::ReadWrite),
-                    Some(_) => return Err(ShelfError::bad_request("level must be read or readwrite")),
+                    Some(_) => return Err(VaultError::bad_request("level must be read or readwrite")),
                 },
                 duration_days: args.get("duration_days").and_then(Value::as_u64),
                 message: s(args, "message").unwrap_or("").to_string(),
@@ -931,7 +931,7 @@ pub fn mcp_call(state: &AppState, token: &Token, name: &str, args: &Value, ip: &
             snooze_json(&c, &id, args.get("days").and_then(Value::as_u64).unwrap_or(7))
         }
         "revoke_access_grant" => {
-            let target = s(args, "id").or_else(|| s(args, "grant_id")).ok_or_else(|| ShelfError::bad_request("id (a grant id pg_... or a request id ar_...) is required"))?;
+            let target = s(args, "id").or_else(|| s(args, "grant_id")).ok_or_else(|| VaultError::bad_request("id (a grant id pg_... or a request id ar_...) is required"))?;
             let applied = if target.starts_with("ar_") {
                 let r = find_own(&c, target)?;
                 for g in r.answer.iter().flat_map(|a| a.grants.iter()) {
@@ -952,7 +952,7 @@ pub fn mcp_call(state: &AppState, token: &Token, name: &str, args: &Value, ip: &
             };
             Ok(json!({ "id": target, "revoked": true, "repeated": applied == Applied::Repeated }))
         }
-        other => Err(ShelfError::bad_request(format!("unknown tool {other}"))),
+        other => Err(VaultError::bad_request(format!("unknown tool {other}"))),
     }
 }
 

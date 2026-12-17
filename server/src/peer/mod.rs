@@ -1,4 +1,4 @@
-//! Federation between Shelf servers (PROTOCOL.md). H1 laid out the module boundaries; each
+//! Federation between Vault servers (PROTOCOL.md). H1 laid out the module boundaries; each
 //! submodule is owned by one later step and is a stub until then.
 
 pub mod cli;

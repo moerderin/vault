@@ -20,16 +20,16 @@ use serde::{de::DeserializeOwned, Serialize};
 
 use crate::{
     access::model::{Incoming, Outgoing},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     util,
 };
 
 /// A book file larger than this is refused (it is not ours, or something is badly wrong).
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-fn storage_err(path: &Path, e: impl std::fmt::Display) -> ShelfError {
-    eprintln!("shelf: access store {}: {e}", path.display());
-    ShelfError::internal("storage error")
+fn storage_err(path: &Path, e: impl std::fmt::Display) -> VaultError {
+    eprintln!("vault: access store {}: {e}", path.display());
+    VaultError::internal("storage error")
 }
 
 /// Held while a book is changed; releases on drop.
@@ -95,7 +95,7 @@ impl AccessStore {
         let path = self.dir.join(name);
         let text = serde_json::to_vec_pretty(book).map_err(|e| storage_err(&path, e))?;
         if text.len() as u64 > MAX_FILE_BYTES {
-            return Err(ShelfError::too_large("the access request book is full"));
+            return Err(VaultError::too_large("the access request book is full"));
         }
         let tmp = self.dir.join(format!(".{name}.{}.tmp", util::b64url(&util::random_bytes::<6>())));
         let result = (|| -> std::io::Result<()> {

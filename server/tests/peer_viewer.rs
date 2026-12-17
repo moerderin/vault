@@ -17,7 +17,7 @@ use std::{
 use axum::{http::StatusCode, Router};
 use common::{cookie_header, login, send, Resp, PW};
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::{hash_token, Access},
     error::Kind,
     peer::{client::PeerClient, identity::Identity, mounts, ops::PeerGrants, registry::Registry, viewer::ShareExpiry},
@@ -32,7 +32,7 @@ const T_SAM: &str = "sam-viewer-token-0123456789";
 const T_KIM: &str = "kim-viewer-token-0123456789";
 
 fn tmp(label: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-viewer-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-viewer-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -74,7 +74,7 @@ async fn world(label: &str) -> World {
     seed(&owner_dir, "projects/demo/b.md", "# B\nsibling-body\n");
     seed(&owner_dir, "projects/demo/sub/c.md", "# C\nsub-body\n");
     seed(&owner_dir, "projects/other/x.md", "# X\nungranted-body\n");
-    fs::write(owner_dir.join("shelf.toml"), "[peer]\nallow_http_loopback = true\n").unwrap();
+    fs::write(owner_dir.join("vault.toml"), "[peer]\nallow_http_loopback = true\n").unwrap();
     let now = util::now_secs();
     let mut reg = Registry::default();
     reg.add_pending(GRANTEE_HOST, &gid, None, &[], now - 100).unwrap();
@@ -84,7 +84,7 @@ async fn world(label: &str) -> World {
     g.add(SAM, "projects/demo", Access::ReadWrite, "root", now, None).unwrap();
     g.add(KIM, "projects/demo", Access::Read, "root", now, None).unwrap();
     g.save(&owner_dir).unwrap();
-    let owner = shelf::http::app(&owner_dir).unwrap();
+    let owner = vault::http::app(&owner_dir).unwrap();
     let bro_host = serve(owner.clone()).await;
 
     // A port nothing listens on (the dead mount).
@@ -92,9 +92,9 @@ async fn world(label: &str) -> World {
     let dead_host = l.local_addr().unwrap().to_string();
     drop(l);
 
-    let h = shelf::auth::hash_password(PW).unwrap();
+    let h = vault::auth::hash_password(PW).unwrap();
     fs::write(
-        grantee_dir.join("shelf.toml"),
+        grantee_dir.join("vault.toml"),
         format!(
             r#"trust_proxy = ["127.0.0.1"]
 
@@ -143,7 +143,7 @@ grants = [{{ folder = "", access = "readwrite" }}]
     reg.approve("gone.example", "test", now - 90).unwrap();
     reg.revoke("gone.example").unwrap();
     reg.save(&grantee_dir).unwrap();
-    let grantee = shelf::http::app(&grantee_dir).unwrap();
+    let grantee = vault::http::app(&grantee_dir).unwrap();
     World { owner_dir, owner, bro_host, grantee_dir, grantee, dead_host }
 }
 

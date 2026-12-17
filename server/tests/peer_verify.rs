@@ -1,7 +1,7 @@
 //! F4: verification pipeline (PROTOCOL section 3). In-memory registry, fake time, no network.
 
-use shelf::{
-    error::{Kind, ShelfError},
+use vault::{
+    error::{Kind, VaultError},
     peer::{
         identity::Identity,
         registry::Registry,
@@ -33,12 +33,12 @@ fn registry_with(peer: &str, key: &Identity, active: bool) -> Registry {
 
 #[allow(clippy::too_many_arguments)]
 fn request(key: &Identity, signer_host: &str, path: &str, body: &[u8], acting: Option<&str>, created: u64, nonce: &str) -> Msg {
-    let h = sig::sign_shelf_request(key.signing_key(), signer_host, "POST", ME, path, None, body, acting, created, nonce).unwrap();
+    let h = sig::sign_vault_request(key.signing_key(), signer_host, "POST", ME, path, None, body, acting, created, nonce).unwrap();
     let mut m = Msg::new("POST", ME, path, None)
         .with_header("content-digest", &h.content_digest)
         .with_header("signature-input", &h.signed.signature_input)
         .with_header("signature", &h.signed.signature);
-    if let Some(u) = &h.shelf_acting_user {
+    if let Some(u) = &h.vault_acting_user {
         m = m.with_header(sig::ACTING_USER, u);
     }
     m
@@ -52,11 +52,11 @@ fn v() -> Verifier {
     Verifier::new(BOOT)
 }
 
-fn reason(e: &ShelfError) -> String {
+fn reason(e: &VaultError) -> String {
     e.details.as_ref().and_then(|d| d.get("reason")).and_then(|r| r.as_str()).unwrap_or("").to_string()
 }
 
-fn expect_err(r: Result<Verified, ShelfError>, kind: Kind) -> ShelfError {
+fn expect_err(r: Result<Verified, VaultError>, kind: Kind) -> VaultError {
     match r {
         Ok(v) => panic!("expected {kind:?}, got Ok({v:?})"),
         Err(e) => {
@@ -74,7 +74,7 @@ fn valid_request_passes_all_steps() {
     assert_eq!(out.peer, BRO);
     assert_eq!(out.acting_user.as_deref(), Some("bob@bob.example"));
     assert_eq!(out.nonce, "n1");
-    assert_eq!(out.kid, shelf::peer::identity::kid_of(&k.public_bytes()));
+    assert_eq!(out.kid, vault::peer::identity::kid_of(&k.public_bytes()));
     assert_eq!(out.keyid, format!("{BRO}:{}", out.kid));
 }
 
@@ -172,7 +172,7 @@ fn step3_tampered_components_and_forged_signature_are_bad_signature() {
     expect_err(v().verify(&reg, &m, BODY, T0, true), Kind::BadSignature);
     // Signed by another key but claiming the pinned key's kid.
     let other = id(2);
-    let h = sig::sign_shelf_request(other.signing_key(), BRO, "POST", ME, PATH, None, BODY, Some("bob@bob.example"), T0, "n5").unwrap();
+    let h = sig::sign_vault_request(other.signing_key(), BRO, "POST", ME, PATH, None, BODY, Some("bob@bob.example"), T0, "n5").unwrap();
     let genuine = good(&k, "n5");
     let forged_input = genuine.header("signature-input").unwrap();
     let forged = Msg::new("POST", ME, PATH, None)

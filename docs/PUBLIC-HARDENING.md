@@ -1,10 +1,10 @@
-# Shelf: hardening checklist for public exposure
+# Vault: hardening checklist for public exposure
 
-Status: checklist and design targets, not a security audit. Shelf is alpha software. Some items are implemented (see `docs/` in the source tree, `server/ASSUMPTIONS.md` and the tests); others are goals. Check the code before relying on any of them.
+Status: checklist and design targets, not a security audit. Vault is alpha software. Some items are implemented (see `docs/` in the source tree, `server/ASSUMPTIONS.md` and the tests); others are goals. Check the code before relying on any of them.
 
-If you expose Shelf to the internet, put it behind a TLS reverse proxy and make sure the origin is reachable only through that proxy.
+If you expose Vault to the internet, put it behind a TLS reverse proxy and make sure the origin is reachable only through that proxy.
 
-## What Shelf itself should provide
+## What Vault itself should provide
 
 | # | Item | Target |
 |---|---|---|
@@ -17,17 +17,17 @@ If you expose Shelf to the internet, put it behind a TLS reverse proxy and make 
 | 7 | Security headers and CSP | `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'`. `X-Content-Type-Options: nosniff`. `Referrer-Policy: no-referrer` (share secrets are in URLs). `Cache-Control: no-store` on logged-in and share pages. Viewer escapes all note content. |
 | 8 | Audit log | Log: login ok and failed (no password, no hash), lockouts, token use denied, token and share create or revoke, peer calls (PROTOCOL 13 fields), admin changes. No note bodies, no tokens, no secrets. Rotate the log. |
 | 9 | Peer replay cache and rate limits | Replay cache 5,000 per peer, 50,000 total, fail closed with `overloaded` (PROTOCOL 3). Token buckets per peer, per acting user, per agent token (PROTOCOL 12). Replay cache filled only after a signature verifies. |
-| 10 | Token entropy | Agent token `shelf_at_` + 32 random bytes (256 bits). Share secret 256 bits. Invite nonce 128 bits. All from the OS random source. Stored as SHA-256 hashes (PROTOCOL 2, 8). |
-| 11 | No unauthenticated routes except an explicit list | Allowed without login: `/healthz`, `/.well-known/shelf`, `/v1/peer/*` (signed), `/login` and its static files, `/view/...` only with a valid share secret, `/llms.txt` and `/skill.md`. Everything else returns 401 or 404. |
+| 10 | Token entropy | Agent token `vault_at_` + 32 random bytes (256 bits). Share secret 256 bits. Invite nonce 128 bits. All from the OS random source. Stored as SHA-256 hashes (PROTOCOL 2, 8). |
+| 11 | No unauthenticated routes except an explicit list | Allowed without login: `/healthz`, `/.well-known/vault`, `/v1/peer/*` (signed), `/login` and its static files, `/view/...` only with a valid share secret, `/llms.txt` and `/skill.md`. Everything else returns 401 or 404. |
 | 12 | Error messages without path leaks | Responses never show filesystem paths, stack traces, TOML or SQL errors. Unknown path and forbidden path look the same to a caller who has no grant (`not_found`, PROTOCOL 7). Viewer shows the same page for "no grant" and "missing". |
 | 13 | trust_proxy and forwarded addresses | Use `CF-Connecting-IP` (or `X-Forwarded-For`) only when the TCP peer is in `trust_proxy`. Default empty: trust nothing. Rate limits and audit use the resolved client IP. |
 
 ## Reverse proxy and network
 
 - Terminate TLS at the proxy; redirect HTTP to HTTPS; minimum TLS 1.2.
-- Rate-limit `POST /login` and, once federation exists, `/v1/peer/*` at the proxy as well as in Shelf.
-- Do not forward the Shelf port from your router; bind Shelf to loopback or a private address.
-- Set `trust_proxy = true` in `shelf.toml` only when Shelf is reachable exclusively through your own proxy, so the first `X-Forwarded-For` hop can be trusted. If Shelf is directly reachable, leave it off, or clients can fake their address.
+- Rate-limit `POST /login` and, once federation exists, `/v1/peer/*` at the proxy as well as in Vault.
+- Do not forward the Vault port from your router; bind Vault to loopback or a private address.
+- Set `trust_proxy = true` in `vault.toml` only when Vault is reachable exclusively through your own proxy, so the first `X-Forwarded-For` hop can be trusted. If Vault is directly reachable, leave it off, or clients can fake their address.
 - Restrict any admin paths at the proxy if you can (for example by network or by an SSO layer).
 - Share links are bearer secrets inside URLs. Proxy access logs record full URLs, so treat those logs as sensitive, keep the default expiry and revoke links you no longer need.
 
@@ -38,14 +38,14 @@ If you expose Shelf to the internet, put it behind a TLS reverse proxy and make 
 3. A route is public by accident: keep a test that lists every route unauthenticated and checks the expected status.
 4. Proxy or WAF rules challenge legitimate API clients (agents, MCP connectors): test them after enabling bot protection.
 5. Share secrets leak through URLs, referrers, logs or screenshots.
-6. Per-account lockout can become a denial of service against a known user name; Shelf uses sliding limits rather than a hard lock.
+6. Per-account lockout can become a denial of service against a known user name; Vault uses sliding limits rather than a hard lock.
 
 ## Smoke tests (from outside your network)
 
 ```bash
-curl -sI https://shelf.example.com/ | grep -iE '^(HTTP|strict-transport-security|content-security-policy|referrer-policy|x-content-type-options|cache-control)'
-curl -s https://shelf.example.com/healthz
-curl -s -w '\n%{http_code}\n' https://shelf.example.com/no-such-route
-for i in $(seq 1 12); do curl -s -o /dev/null -w '%{http_code}\n' -X POST https://shelf.example.com/login -d 'name=nobody&password=wrong'; done
-curl -s -o /dev/null -w '%{http_code}\n' -H 'Authorization: Bearer <TOKEN>' https://shelf.example.com/mcp
+curl -sI https://vault.example.com/ | grep -iE '^(HTTP|strict-transport-security|content-security-policy|referrer-policy|x-content-type-options|cache-control)'
+curl -s https://vault.example.com/healthz
+curl -s -w '\n%{http_code}\n' https://vault.example.com/no-such-route
+for i in $(seq 1 12); do curl -s -o /dev/null -w '%{http_code}\n' -X POST https://vault.example.com/login -d 'name=nobody&password=wrong'; done
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Authorization: Bearer <TOKEN>' https://vault.example.com/mcp
 ```

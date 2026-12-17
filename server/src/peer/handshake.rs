@@ -6,7 +6,7 @@
 //!   handshake (server B)
 //! - `GET  /v1/admin/peers`              list peers
 //! - `GET|POST /v1/admin/peer-grants`, `POST /v1/admin/peer-grants/revoke`: the owner's grants to
-//!   peer users (`peer-grants.toml`), for `shelf peer grant add|list|rm`
+//!   peer users (`peer-grants.toml`), for `vault peer grant add|list|rm`
 //! - `POST /v1/admin/peers/{name}/approve` confirm B's fingerprint; calls B's `established`
 //! - `POST /v1/admin/peers/{name}/revoke`, `.../alias`
 //!
@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 use crate::{
     audit,
     config::{Config, Role},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     http::{AppState, Peer},
     peer::{
         client::{check_peer_target, remote_error, PeerClient},
@@ -70,8 +70,8 @@ impl Default for PeerCtx {
 }
 
 const BODY_LIMIT: usize = 16 * 1024;
-const PROTOCOL: &str = "shelf/1";
-const INVITE_PREFIX: &str = "shelf-invite-v1.";
+const PROTOCOL: &str = "vault/1";
+const INVITE_PREFIX: &str = "vault-invite-v1.";
 /// Time budget for one outbound pairing call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -113,7 +113,7 @@ pub fn encode_invite(i: &InviteInfo) -> String {
 /// Parse an invite string and check it is self-consistent (the fingerprint is the SHA-256 of the
 /// public key). Expiry is checked by the caller against its clock.
 pub fn decode_invite(s: &str) -> Result<InviteInfo> {
-    let bad = |m: &str| ShelfError::bad_request(format!("invalid invite: {m}"));
+    let bad = |m: &str| VaultError::bad_request(format!("invalid invite: {m}"));
     let body = s.trim().strip_prefix(INVITE_PREFIX).ok_or_else(|| bad("wrong prefix"))?;
     let raw = URL_SAFE_NO_PAD.decode(body).map_err(|_| bad("not base64url"))?;
     let v: Value = serde_json::from_slice(&raw).map_err(|_| bad("not JSON"))?;
@@ -133,7 +133,7 @@ pub fn decode_invite(s: &str) -> Result<InviteInfo> {
     }
     let key = identity::decode_public(&info.public)?;
     if !identity::fingerprints_match(&info.fingerprint, &identity::fingerprint_hex(&key.to_bytes())) {
-        return Err(ShelfError::forbidden("invite is inconsistent: fingerprint does not match its key")
+        return Err(VaultError::forbidden("invite is inconsistent: fingerprint does not match its key")
             .with_details(json!({ "reason": "invite_inconsistent" })));
     }
     Ok(info)
@@ -141,8 +141,8 @@ pub fn decode_invite(s: &str) -> Result<InviteInfo> {
 
 // ---- small helpers ---------------------------------------------------------------------------
 
-fn fp_mismatch(m: &str) -> ShelfError {
-    ShelfError::forbidden(m).with_details(json!({ "reason": "fingerprint_mismatch" }))
+fn fp_mismatch(m: &str) -> VaultError {
+    VaultError::forbidden(m).with_details(json!({ "reason": "fingerprint_mismatch" }))
 }
 
 pub(crate) fn reply(r: Result<Value>) -> Response {
@@ -167,7 +167,7 @@ fn bearer(headers: &HeaderMap) -> Result<String> {
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| ShelfError::unauthorized("expected 'Authorization: Bearer <token>'"))
+        .ok_or_else(|| VaultError::unauthorized("expected 'Authorization: Bearer <token>'"))
 }
 
 /// The admin user behind the bearer token, plus the token label for the audit line.
@@ -179,13 +179,13 @@ fn bearer(headers: &HeaderMap) -> Result<String> {
 pub(crate) fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(String, String)> {
     let b = bearer(headers)?;
     let cfg = state.config();
-    let token = cfg.authenticate(&b).ok_or_else(|| ShelfError::unauthorized("invalid bearer token"))?;
+    let token = cfg.authenticate(&b).ok_or_else(|| VaultError::unauthorized("invalid bearer token"))?;
     match cfg.user(&token.user) {
         Some(u) if u.role == Role::Admin => {}
-        _ => return Err(ShelfError::forbidden("peer administration needs an admin user")),
+        _ => return Err(VaultError::forbidden("peer administration needs an admin user")),
     }
     if !token_is_admin_capable(&token) {
-        return Err(ShelfError::forbidden("peer administration needs a full-access token (readwrite on the whole notes root); this token is narrower")
+        return Err(VaultError::forbidden("peer administration needs a full-access token (readwrite on the whole notes root); this token is narrower")
             .with_details(json!({ "reason": "token_scope" })));
     }
     Ok((token.user.clone(), format!("token:{}", token.label)))
@@ -219,12 +219,12 @@ pub(crate) async fn admin_gate(state: &Arc<AppState>, headers: &HeaderMap, ip: &
 pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     match tokio::task::spawn_blocking(f).await {
         Ok(r) => r,
-        Err(_) => Err(ShelfError::internal("request worker failed")),
+        Err(_) => Err(VaultError::internal("request worker failed")),
     }
 }
 
 pub(crate) fn json_body(body: &[u8]) -> Result<Value> {
-    serde_json::from_slice(body).map_err(|_| ShelfError::bad_request("body must be a JSON object"))
+    serde_json::from_slice(body).map_err(|_| VaultError::bad_request("body must be a JSON object"))
 }
 
 pub(crate) fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -232,15 +232,15 @@ pub(crate) fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 }
 
 pub(crate) fn need<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
-    str_field(v, k).ok_or_else(|| ShelfError::bad_request(format!("missing field {k:?}")))
+    str_field(v, k).ok_or_else(|| VaultError::bad_request(format!("missing field {k:?}")))
 }
 
 pub(crate) fn host_header(headers: &HeaderMap) -> Option<String> {
     headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty())
 }
 
-fn peer_host_unset() -> ShelfError {
-    ShelfError::forbidden("federation is off: the operator has not set this server's public name")
+fn peer_host_unset() -> VaultError {
+    VaultError::forbidden("federation is off: the operator has not set this server's public name")
         .with_details(json!({ "reason": "peer_host_unset" }))
 }
 
@@ -270,7 +270,7 @@ pub(crate) fn my_server(cfg: &Config, headers: &HeaderMap, body: &Value) -> Resu
     if let Some(own) = &cfg.peer_host {
         if let Some(s) = str_field(body, "server") {
             if !s.eq_ignore_ascii_case(own) {
-                return Err(ShelfError::bad_request(format!("server name {s:?} differs from this server's configured [peer] host {own:?}")));
+                return Err(VaultError::bad_request(format!("server name {s:?} differs from this server's configured [peer] host {own:?}")));
             }
         }
         return Ok(own.clone());
@@ -283,7 +283,7 @@ pub(crate) fn my_server(cfg: &Config, headers: &HeaderMap, body: &Value) -> Resu
         None => own_name(cfg, headers)?,
     };
     if !valid_peer_name(&name) {
-        return Err(ShelfError::bad_request(format!("server name {name:?} is not a lowercase DNS host (optional :port)")));
+        return Err(VaultError::bad_request(format!("server name {name:?} is not a lowercase DNS host (optional :port)")));
     }
     Ok(name)
 }
@@ -296,7 +296,7 @@ pub(crate) fn check_authority(cfg: &Config, headers: &HeaderMap) -> Result<()> {
     let own = own_name(cfg, headers)?;
     match host_header(headers) {
         Some(h) if h == own => Ok(()),
-        other => Err(ShelfError::bad_signature(format!("this request was signed for {}, not for {own}", other.as_deref().unwrap_or("no host")))
+        other => Err(VaultError::bad_signature(format!("this request was signed for {}, not for {own}", other.as_deref().unwrap_or("no host")))
             .with_details(json!({ "reason": "authority_mismatch" }))),
     }
 }
@@ -311,7 +311,7 @@ pub(crate) fn load_registry(state: &AppState) -> Result<Registry> {
 
 /// Signed-request view of an incoming HTTP request.
 pub(crate) fn msg_from(method: &Method, headers: &HeaderMap, uri: &Uri) -> Result<Msg> {
-    let authority = host_header(headers).ok_or_else(|| ShelfError::bad_signature("Host header is missing"))?;
+    let authority = host_header(headers).ok_or_else(|| VaultError::bad_signature("Host header is missing"))?;
     let mut m = Msg::new(method.as_str(), &authority, uri.path(), uri.query());
     for (k, v) in headers {
         if let Ok(s) = v.to_str() {
@@ -334,7 +334,7 @@ pub(crate) async fn http_post(cfg: &Config, id: &Identity, me: &str, host: &str,
 /// Sign a pairing call (no acting user) and return the headers to send.
 pub(crate) fn signed_headers(id: &Identity, signer: &str, authority: &str, path: &str, body: &[u8], now: u64) -> Result<Vec<(String, String)>> {
     let nonce = util::b64url(&util::random_bytes::<16>());
-    let h = sig::sign_shelf_request(id.signing_key(), signer, "POST", authority, path, None, body, None, now, &nonce)?;
+    let h = sig::sign_vault_request(id.signing_key(), signer, "POST", authority, path, None, body, None, now, &nonce)?;
     Ok(vec![
         ("content-digest".into(), h.content_digest),
         ("signature-input".into(), h.signed.signature_input),
@@ -417,7 +417,7 @@ async fn accept(state: &AppState, ctx: &PeerCtx, headers: &HeaderMap, body: &[u8
     let alias = str_field(&b, "alias");
     let now = util::now_secs();
     if invite.expires <= now {
-        return Err(ShelfError::forbidden("invite has expired").with_details(json!({ "reason": "invite_expired" })));
+        return Err(VaultError::forbidden("invite has expired").with_details(json!({ "reason": "invite_expired" })));
     }
     // The admin's check against the fingerprint read out over another channel. No network yet.
     if !identity::fingerprints_match(typed, &invite.fingerprint) {
@@ -426,7 +426,7 @@ async fn accept(state: &AppState, ctx: &PeerCtx, headers: &HeaderMap, body: &[u8
     let cfg = state.config();
     let me = my_server(&cfg, headers, &b)?;
     if me == invite.server {
-        return Err(ShelfError::bad_request("this server and the invite name the same host"));
+        return Err(VaultError::bad_request("this server and the invite name the same host"));
     }
     // SR5 #8: never send a signed call to a loopback, private or metadata address.
     check_peer_target(&invite.server, cfg.allow_http_loopback)?;
@@ -454,7 +454,7 @@ async fn accept(state: &AppState, ctx: &PeerCtx, headers: &HeaderMap, body: &[u8
     let same_key = str_field(&answer, "public") == Some(invite.public.as_str())
         && str_field(&answer, "fingerprint").is_some_and(|f| identity::fingerprints_match(f, &invite.fingerprint));
     if !same_key {
-        return Err(ShelfError::key_mismatch("the server answered with a different key than the invite").with_peer(&invite.server));
+        return Err(VaultError::key_mismatch("the server answered with a different key than the invite").with_peer(&invite.server));
     }
     let _g = ctx.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut reg = load_registry(state)?;
@@ -501,11 +501,11 @@ fn handshake(state: &AppState, ctx: &PeerCtx, method: &Method, uri: &Uri, header
     check_authority(&cfg, headers)?;
     let b = json_body(body)?;
     if str_field(&b, "protocol") != Some(PROTOCOL) {
-        return Err(ShelfError::bad_request("protocol must be shelf/1"));
+        return Err(VaultError::bad_request("protocol must be vault/1"));
     }
     let server = need(&b, "server")?.to_string();
     if !valid_peer_name(&server) {
-        return Err(ShelfError::bad_request("server must be a lowercase DNS host (optional :port)"));
+        return Err(VaultError::bad_request("server must be a lowercase DNS host (optional :port)"));
     }
     // SR5 #8: a server that names a loopback, private or metadata address is not paired.
     check_peer_target(&server, cfg.allow_http_loopback)?;
@@ -589,9 +589,9 @@ async fn approve(state: &AppState, ctx: &PeerCtx, name: &str, headers: &HeaderMa
     let now = util::now_secs();
     {
         let reg = load_registry(state)?;
-        let p = reg.peer(name).ok_or_else(|| ShelfError::not_found(format!("no peer named {name}")))?;
+        let p = reg.peer(name).ok_or_else(|| VaultError::not_found(format!("no peer named {name}")))?;
         if p.status != PeerStatus::Pending {
-            return Err(ShelfError::conflict(format!("peer {name} is {}, only pending peers can be approved", p.status.as_str())));
+            return Err(VaultError::conflict(format!("peer {name} is {}, only pending peers can be approved", p.status.as_str())));
         }
         // The admin's check against the fingerprint the other admin read out.
         if !identity::fingerprints_match(typed, &p.fingerprint) {
@@ -675,7 +675,7 @@ fn parse_access(s: &str) -> Result<Access> {
     match s {
         "read" => Ok(Access::Read),
         "readwrite" => Ok(Access::ReadWrite),
-        other => Err(ShelfError::bad_request(format!("invalid access '{other}'; valid options: {}", ACCESS_OPTIONS.join(", ")))),
+        other => Err(VaultError::bad_request(format!("invalid access '{other}'; valid options: {}", ACCESS_OPTIONS.join(", ")))),
     }
 }
 
@@ -700,12 +700,12 @@ async fn grants_list_route(
     }
     reply(blocking(move || {
         if let Some(k) = q.keys().find(|k| !matches!(k.as_str(), "all" | "peer" | "user")) {
-            return Err(ShelfError::bad_request(format!("unknown parameter '{k}'; valid options: all, peer, user")));
+            return Err(VaultError::bad_request(format!("unknown parameter '{k}'; valid options: all, peer, user")));
         }
         let all = match q.get("all").map(String::as_str) {
             None | Some("0") | Some("false") => false,
             Some("1") | Some("true") => true,
-            Some(o) => return Err(ShelfError::bad_request(format!("invalid all '{o}'; valid options: 0, 1"))),
+            Some(o) => return Err(VaultError::bad_request(format!("invalid all '{o}'; valid options: 0, 1"))),
         };
         let now = util::now_secs();
         let table = PeerGrants::load(&state.data_dir)?;
@@ -754,13 +754,20 @@ async fn grants_add_route(
             None | Some(Value::Null) => None,
             Some(v) => match v.as_u64().filter(|d| (1..=3650).contains(d)) {
                 Some(d) => Some(now + d * 86_400),
-                None => return Err(ShelfError::bad_request("expires_days must be a whole number from 1 to 3650")),
+                None => return Err(VaultError::bad_request("expires_days must be a whole number from 1 to 3650")),
             },
         };
         let _g = ctx.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
         // The peer must be known (a typo would otherwise grant to nobody, silently).
         if load_registry(&state)?.peer(peer_name).is_none() {
-            return Err(ShelfError::not_found(format!("no peer named {peer_name}; `shelf peer list` shows the known peers")));
+            return Err(VaultError::not_found(format!("no peer named {peer_name}; `vault peer list` shows the known peers")));
+        }
+        // Private homes: nobody (an admin included) hands a peer a folder inside a user's home.
+        // The home's owner delegates it themself (access requests), never through this route.
+        let norm = crate::paths::grant_folder(folder)?;
+        if let Some(owner) = crate::config::home_owner(&state.config(), &norm) {
+            return Err(VaultError::forbidden(format!("folder '{norm}' is inside the private home of user '{owner}'; only '{owner}' can delegate it (docs/PRIVATE-HOMES.md)"))
+                .with_details(json!({ "reason": "private_home" })));
         }
         let mut table = PeerGrants::load(&state.data_dir)?;
         let g = table.add(&format!("{grantee_user}@{peer_name}"), folder, access, &user, now, expires)?.clone();
@@ -799,7 +806,7 @@ async fn grants_revoke_route(
             table.grants.iter().filter(|g| g.active_at(now) && g.folder == f && grantee_matches(&g.grantee, Some(&p), Some(&u))).map(|g| g.id.clone()).collect()
         };
         if ids.is_empty() {
-            return Err(ShelfError::not_found("no active grant matches"));
+            return Err(VaultError::not_found("no active grant matches"));
         }
         for id in &ids {
             table.revoke(id, now)?;
@@ -842,7 +849,7 @@ fn established(state: &AppState, ctx: &PeerCtx, method: &Method, uri: &Uri, head
     check_authority(&state.config(), headers)?;
     let b = json_body(body)?;
     if str_field(&b, "protocol") != Some(PROTOCOL) {
-        return Err(ShelfError::bad_request("protocol must be shelf/1"));
+        return Err(VaultError::bad_request("protocol must be vault/1"));
     }
     let server = need(&b, "server")?.to_string();
     let _g = ctx.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -852,11 +859,11 @@ fn established(state: &AppState, ctx: &PeerCtx, method: &Method, uri: &Uri, head
     let p = match reg.peer(&server) {
         Some(p) => p.clone(),
         None => {
-            return Err(ShelfError::forbidden("unknown peer").with_peer(&server).with_details(json!({ "reason": "peer_unknown" })));
+            return Err(VaultError::forbidden("unknown peer").with_peer(&server).with_details(json!({ "reason": "peer_unknown" })));
         }
     };
     if p.status == PeerStatus::Revoked {
-        return Err(ShelfError::forbidden("peer is revoked").with_peer(&server).with_details(json!({ "reason": "peer_revoked" })));
+        return Err(VaultError::forbidden("peer is revoked").with_peer(&server).with_details(json!({ "reason": "peer_revoked" })));
     }
     let key = identity::decode_public(&p.public)?;
     let msg = msg_from(method, headers, uri)?;

@@ -24,7 +24,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     http::AppState,
 };
 
@@ -85,12 +85,12 @@ pub fn fingerprints_match(a: &str, b: &str) -> bool {
 pub fn decode_public(b64: &str) -> Result<VerifyingKey> {
     let raw = URL_SAFE_NO_PAD
         .decode(b64.trim())
-        .map_err(|_| ShelfError::bad_request("public key is not base64url"))?;
-    let arr: [u8; 32] = raw.try_into().map_err(|_| ShelfError::bad_request("public key must be 32 bytes"))?;
-    let key = VerifyingKey::from_bytes(&arr).map_err(|_| ShelfError::bad_request("public key is not a valid Ed25519 key"))?;
+        .map_err(|_| VaultError::bad_request("public key is not base64url"))?;
+    let arr: [u8; 32] = raw.try_into().map_err(|_| VaultError::bad_request("public key must be 32 bytes"))?;
+    let key = VerifyingKey::from_bytes(&arr).map_err(|_| VaultError::bad_request("public key is not a valid Ed25519 key"))?;
     // Small-order (weak) keys verify signatures for many messages; no honest server has one.
     if key.is_weak() {
-        return Err(ShelfError::bad_request("public key is a weak (small-order) Ed25519 key"));
+        return Err(VaultError::bad_request("public key is a weak (small-order) Ed25519 key"));
     }
     Ok(key)
 }
@@ -116,7 +116,7 @@ impl Identity {
                 // A key file that someone loosened is tightened again.
                 if let Ok(meta) = fs::metadata(&path) {
                     if meta.permissions().mode() & 0o077 != 0 {
-                        eprintln!("shelf: tightening permissions on {}", path.display());
+                        eprintln!("vault: tightening permissions on {}", path.display());
                         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
                     }
                 }
@@ -128,8 +128,8 @@ impl Identity {
                 Ok(ident)
             }
             Err(e) => {
-                eprintln!("shelf: cannot read {}: {e}", path.display());
-                Err(ShelfError::internal("storage error"))
+                eprintln!("vault: cannot read {}: {e}", path.display());
+                Err(VaultError::internal("storage error"))
             }
         }
     }
@@ -137,16 +137,16 @@ impl Identity {
     fn parse(text: &str) -> Result<Identity> {
         let raw = URL_SAFE_NO_PAD
             .decode(text.trim())
-            .map_err(|_| ShelfError::internal("server key file is damaged"))?;
-        let seed: [u8; 32] = raw.try_into().map_err(|_| ShelfError::internal("server key file is damaged"))?;
+            .map_err(|_| VaultError::internal("server key file is damaged"))?;
+        let seed: [u8; 32] = raw.try_into().map_err(|_| VaultError::internal("server key file is damaged"))?;
         Ok(Identity::from_seed(seed))
     }
 
     /// Create the key file exclusively (fails if it appeared meanwhile; the caller re-reads).
     fn write_new(&self, path: &Path) -> Result<()> {
         let io = |e: std::io::Error| {
-            eprintln!("shelf: cannot write {}: {e}", path.display());
-            ShelfError::internal("storage error")
+            eprintln!("vault: cannot write {}: {e}", path.display());
+            VaultError::internal("storage error")
         };
         let dir = path.parent().unwrap_or(Path::new("."));
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(io)?;
@@ -200,7 +200,7 @@ impl Identity {
     /// The discovery document for `server` (PROTOCOL section 1).
     pub fn well_known_json(&self, server: &str) -> serde_json::Value {
         json!({
-            "protocol": "shelf/1",
+            "protocol": "vault/1",
             "server": server,
             "key": {
                 "alg": "Ed25519",
@@ -212,7 +212,7 @@ impl Identity {
     }
 }
 
-/// `GET /.well-known/shelf`. Unauthenticated; discovery only, never trusted on its own.
+/// `GET /.well-known/vault`. Unauthenticated; discovery only, never trusted on its own.
 /// The server name is `[peer] host`; the `Host` header is never believed on its own. Without
 /// `[peer] host` the document is refused (`peer_host_unset`), except in loopback test mode
 /// (`allow_http_loopback`) where a loopback `Host` is used. A request whose `Host` is not this
@@ -241,6 +241,6 @@ pub async fn well_known(State(state): State<Arc<AppState>>, peer: crate::http::P
             state.ip_gate.failed(&ip);
             crate::http::error_response(e)
         }
-        Err(_) => crate::http::error_response(crate::error::ShelfError::internal("request worker failed")),
+        Err(_) => crate::http::error_response(crate::error::VaultError::internal("request worker failed")),
     }
 }

@@ -7,7 +7,7 @@ use axum::{
     http::{header, Request, StatusCode},
 };
 use common::{open, read_raw, seed, setup, token, ALICE};
-use shelf::error::Kind;
+use vault::error::Kind;
 use tower::ServiceExt;
 
 fn trash_files(dir: &std::path::Path) -> Vec<String> {
@@ -137,7 +137,7 @@ fn frontmatter_is_parsed_but_content_is_stored_exactly() {
 async fn move_and_delete_over_http() {
     let dir = setup("notes_http_move");
     seed(&dir, "projects/h.md", "http body");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let call = |op: &'static str, body: &'static str| {
         let app = app.clone();
         async move {

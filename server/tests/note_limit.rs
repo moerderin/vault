@@ -3,13 +3,13 @@ mod common;
 
 use axum::http::StatusCode;
 use common::*;
-use shelf::{config::Config, error::Kind, store::Limits};
+use vault::{config::Config, error::Kind, store::Limits};
 use std::fs;
 
 fn with_cfg(name: &str, extra: &str) -> std::path::PathBuf {
     let dir = web_setup(name);
-    let t = fs::read_to_string(dir.join("shelf.toml")).unwrap();
-    fs::write(dir.join("shelf.toml"), format!("{extra}\n{t}")).unwrap();
+    let t = fs::read_to_string(dir.join("vault.toml")).unwrap();
+    fs::write(dir.join("vault.toml"), format!("{extra}\n{t}")).unwrap();
     dir
 }
 
@@ -32,11 +32,11 @@ fn max_note_kb_has_a_default_a_named_range_and_survives_save() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let mut c = Config::parse("max_note_kb = 100\n").unwrap();
-    c.save(&dir.join("shelf.toml")).unwrap();
-    assert_eq!(Config::load(&dir.join("shelf.toml")).unwrap().max_note_kb, 100);
+    c.save(&dir.join("vault.toml")).unwrap();
+    assert_eq!(Config::load(&dir.join("vault.toml")).unwrap().max_note_kb, 100);
     c.max_note_kb = 2048;
-    c.save(&dir.join("shelf.toml")).unwrap();
-    assert!(!fs::read_to_string(dir.join("shelf.toml")).unwrap().contains("max_note_kb"));
+    c.save(&dir.join("vault.toml")).unwrap();
+    assert!(!fs::read_to_string(dir.join("vault.toml")).unwrap().contains("max_note_kb"));
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn a_lower_limit_refuses_big_writes_and_reads_with_the_limit_in_the_message() {
     let e = store.write(alice, "projects/big.md", &"a".repeat(4097), false, None).unwrap_err();
     assert_eq!(e.kind, Kind::TooLarge);
     assert!(e.message.contains("larger than 4 KiB"), "{}", e.message);
-    // A note made outside Shelf, over the limit: read refuses, append refuses.
+    // A note made outside Vault, over the limit: read refuses, append refuses.
     seed(&dir, "projects/outside.md", &"b".repeat(5000));
     assert_eq!(store.read(alice, "projects/outside.md").unwrap_err().kind, Kind::TooLarge);
     assert_eq!(store.write(alice, "projects/outside.md", "x", true, None).unwrap_err().kind, Kind::TooLarge);
@@ -100,7 +100,7 @@ fn the_count_is_exact_and_the_list_is_capped() {
     store.set_limits(Limits::from_config(&cfg));
     let r = store.search(token(&cfg, "alice-rw"), "z", None).unwrap();
     assert_eq!(r.skipped_count, 30);
-    assert_eq!(r.skipped.len(), shelf::store::MAX_SKIPPED_LISTED);
+    assert_eq!(r.skipped.len(), vault::store::MAX_SKIPPED_LISTED);
 }
 
 #[tokio::test]
@@ -108,7 +108,7 @@ async fn api_mcp_and_viewer_show_the_skipped_notes() {
     let dir = with_cfg("note_limit_surfaces", "max_note_kb = 4\n");
     seed(&dir, "projects/small.md", "needle\n");
     seed(&dir, "projects/long.md", &format!("needle\n{}", "x".repeat(6000)));
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let auth = ("authorization", format!("Bearer {ALICE}"));
 
     let r = send(&app, "POST", "/api/search", &[auth.clone()], r#"{"q":"needle"}"#).await;
@@ -133,13 +133,13 @@ async fn api_mcp_and_viewer_show_the_skipped_notes() {
 
 #[test]
 fn a_config_change_applies_to_the_running_limit() {
-    // The server reloads shelf.toml on change and hands the new limits to the store.
+    // The server reloads vault.toml on change and hands the new limits to the store.
     let dir = with_cfg("note_limit_live", "max_note_kb = 2\n");
-    let (app, state) = shelf::http::app_with_state(&dir, std::sync::Arc::new(shelf::peer::limits::SystemClock)).unwrap();
+    let (app, state) = vault::http::app_with_state(&dir, std::sync::Arc::new(vault::peer::limits::SystemClock)).unwrap();
     drop(app);
     assert_eq!(state.store.limits().max_note_bytes, 2048);
-    let t = fs::read_to_string(dir.join("shelf.toml")).unwrap().replace("max_note_kb = 2", "max_note_kb = 8");
-    fs::write(dir.join("shelf.toml"), t).unwrap();
+    let t = fs::read_to_string(dir.join("vault.toml")).unwrap().replace("max_note_kb = 2", "max_note_kb = 8");
+    fs::write(dir.join("vault.toml"), t).unwrap();
     state.config();
     assert_eq!(state.store.limits().max_note_bytes, 8192);
 }

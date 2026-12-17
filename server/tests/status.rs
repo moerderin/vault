@@ -1,4 +1,4 @@
-//! I3: schema-driven note-format check (`status.rs`, `[[inbox_schema]]` in shelf.toml).
+//! I3: schema-driven note-format check (`status.rs`, `[[inbox_schema]]` in vault.toml).
 //! Temp dirs only.
 
 use std::{
@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use shelf::{
+use vault::{
     config::{hash_token, Config},
     error::Kind,
     status::check_with,
@@ -19,17 +19,17 @@ const TOK: &str = "nick-status-test-token-0123456789abcdef";
 const TODAY: &str = "2026-12-13";
 
 /// Data dir with user `nick` (readwrite on everything) and the given extra config text.
-fn setup(extra: &str) -> (PathBuf, Store, shelf::config::Token) {
-    let d = std::env::temp_dir().join(format!("shelf-status-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+fn setup(extra: &str) -> (PathBuf, Store, vault::config::Token) {
+    let d = std::env::temp_dir().join(format!("vault-status-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     let cfg = format!(
         "[[users]]\nname = \"nick\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\n[[tokens]]\nlabel = \"n\"\nuser = \"nick\"\nsha256 = \"{}\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\n{extra}",
         hash_token(TOK)
     );
-    fs::write(d.join("shelf.toml"), cfg).unwrap();
+    fs::write(d.join("vault.toml"), cfg).unwrap();
     let store = Store::open(&d).unwrap();
-    let t = Config::load(&d.join("shelf.toml")).unwrap().authenticate(TOK).unwrap();
+    let t = Config::load(&d.join("vault.toml")).unwrap().authenticate(TOK).unwrap();
     (d, store, t)
 }
 
@@ -37,7 +37,7 @@ fn stored(d: &PathBuf, rel: &str) -> String {
     fs::read_to_string(d.join("notes").join(rel)).unwrap()
 }
 
-fn reason(e: &shelf::error::ShelfError) -> String {
+fn reason(e: &vault::error::VaultError) -> String {
     e.details.as_ref().and_then(|d| d["reason"].as_str()).unwrap_or("").to_string()
 }
 
@@ -144,7 +144,7 @@ fn a_wildly_different_schema_replaces_the_default() {
     assert!(text.contains("reporter: nick\n") && text.contains("escalated: false\n") && text.contains("opened: 20"), "{text}");
     assert!(!text.contains("type:"), "{text}");
     // Pure check with a fixed date.
-    let cfg = Config::load(&d.join("shelf.toml")).unwrap();
+    let cfg = Config::load(&d.join("vault.toml")).unwrap();
     let out = check_with(&cfg.inbox_schema, "tickets/2.md", "---\nseverity: low\ncustomer: c\n---\n", "nick", TODAY).unwrap().unwrap();
     assert_eq!(out, "---\nseverity: low\ncustomer: c\nreporter: nick\nopened: 2026-12-13\nescalated: false\n---\n");
 }
@@ -167,7 +167,7 @@ fn a_more_specific_entry_overrides_and_config_changes_apply_without_restart() {
     s.write(&t, "inbox/b.md", "bare\n", false, None).unwrap();
     assert_eq!(stored(&d, "inbox/b.md"), "---\nfrom: nick\n---\nbare\n");
     // Edit the config file: the next write follows the new rules, same Store.
-    let path = d.join("shelf.toml");
+    let path = d.join("vault.toml");
     let text = fs::read_to_string(&path).unwrap().replace("stamp_author = \"from\"", "stamp_author = \"author\"");
     fs::write(&path, text).unwrap();
     s.write(&t, "inbox/c.md", "bare\n", false, None).unwrap();
@@ -177,10 +177,10 @@ fn a_more_specific_entry_overrides_and_config_changes_apply_without_restart() {
 #[test]
 fn schema_config_round_trips_and_bad_config_is_refused_with_options() {
     let (d, _s, _t) = setup(WILD);
-    let cfg = Config::load(&d.join("shelf.toml")).unwrap();
+    let cfg = Config::load(&d.join("vault.toml")).unwrap();
     assert_eq!(cfg.inbox_schema.len(), 1);
-    cfg.save(&d.join("shelf.toml")).unwrap();
-    let again = Config::load(&d.join("shelf.toml")).unwrap();
+    cfg.save(&d.join("vault.toml")).unwrap();
+    let again = Config::load(&d.join("vault.toml")).unwrap();
     assert_eq!(again.inbox_schema, cfg.inbox_schema);
     let bad = |extra: &str| Config::parse(&format!("[[inbox_schema]]\nfolder = \"x\"\n{extra}")).unwrap_err().message;
     let m = bad("[[inbox_schema.field]]\nname = \"a\"\nkind = \"number\"\n");

@@ -11,13 +11,13 @@ use axum::{body::Body, http::Request};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use shelf::peer::identity::{self, Identity};
+use vault::peer::identity::{self, Identity};
 use tower::ServiceExt;
 
 static N: AtomicU32 = AtomicU32::new(0);
 
 fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-peer-identity-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-peer-identity-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -114,10 +114,10 @@ fn bad_public_keys_are_rejected() {
 #[tokio::test]
 async fn well_known_serves_the_discovery_document_without_auth() {
     let d = tmp("wk");
-    fs::write(d.join("shelf.toml"), "[peer]\nhost = \"host-a.example\"\n").unwrap();
-    let app = shelf::http::app(&d).unwrap();
+    fs::write(d.join("vault.toml"), "[peer]\nhost = \"host-a.example\"\n").unwrap();
+    let app = vault::http::app(&d).unwrap();
     let mut req = Request::builder()
-        .uri("/.well-known/shelf")
+        .uri("/.well-known/vault")
         .header("host", "Host-A.example")
         .body(Body::empty())
         .unwrap();
@@ -127,7 +127,7 @@ async fn well_known_serves_the_discovery_document_without_auth() {
     let body = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
     let v: Value = serde_json::from_slice(&body).unwrap();
     let id = Identity::load_or_create(&d).unwrap();
-    assert_eq!(v["protocol"], "shelf/1");
+    assert_eq!(v["protocol"], "vault/1");
     assert_eq!(v["server"], "host-a.example");
     assert_eq!(v["key"]["alg"], "Ed25519");
     assert_eq!(v["key"]["kid"], id.kid());
@@ -141,8 +141,8 @@ async fn well_known_serves_the_discovery_document_without_auth() {
 }
 
 async fn wk_status(d: &PathBuf, host: &str) -> (u16, Value) {
-    let app = shelf::http::app(d).unwrap();
-    let mut req = Request::builder().uri("/.well-known/shelf").header("host", host).body(Body::empty()).unwrap();
+    let app = vault::http::app(d).unwrap();
+    let mut req = Request::builder().uri("/.well-known/vault").header("host", host).body(Body::empty()).unwrap();
     req.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap()));
     let resp = app.oneshot(req).await.unwrap();
     let st = resp.status().as_u16();
@@ -159,7 +159,7 @@ async fn well_known_refuses_when_host_is_unset_or_does_not_match() {
     assert_eq!(st, 403, "{v}");
     assert_eq!(v["error"]["details"]["reason"], "peer_host_unset");
     let d = tmp("wk-mismatch");
-    fs::write(d.join("shelf.toml"), "[peer]\nhost = \"host-a.example\"\n").unwrap();
+    fs::write(d.join("vault.toml"), "[peer]\nhost = \"host-a.example\"\n").unwrap();
     let (st, v) = wk_status(&d, "evil.example").await;
     assert_eq!(st, 401, "{v}");
     assert_eq!(v["error"]["details"]["reason"], "authority_mismatch");

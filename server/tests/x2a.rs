@@ -11,7 +11,7 @@ use std::{
 use axum::{http::StatusCode, Router};
 use common::{cookie_header, form_headers, login, open, seed, send, send_from, session_pair, token, web_setup, ALICE, BOB, CSRF, PW};
 use serde_json::Value;
-use shelf::{
+use vault::{
     audit,
     config::{hash_token, sha256_hex, Config},
     share,
@@ -33,7 +33,7 @@ async fn share_url(app: &Router, body: &str) -> String {
 }
 
 fn cfg_path(dir: &Path) -> std::path::PathBuf {
-    dir.join("shelf.toml")
+    dir.join("vault.toml")
 }
 
 /// Replace the `n`th (0-based) occurrence of `pat` in the config file.
@@ -65,7 +65,7 @@ const RW_PROJECTS: &str = r#"grants = [{ folder = "projects", access = "readwrit
 async fn share_dies_when_the_creator_loses_the_grant_even_if_it_never_expires() {
     for never in [false, true] {
         let dir = web_setup(&format!("x2a_share_grants_{never}"));
-        let app = shelf::http::app(&dir).unwrap();
+        let app = vault::http::app(&dir).unwrap();
         let body = if never { r#"{"path":"projects/a.md","never":true}"# } else { r#"{"path":"projects/a.md"}"# };
         let url = share_url(&app, body).await;
         assert_eq!(send(&app, "GET", &url, &[], "").await.status, StatusCode::OK);
@@ -84,7 +84,7 @@ async fn share_dies_when_the_creator_loses_the_grant_even_if_it_never_expires() 
 #[tokio::test]
 async fn share_dies_when_the_creating_token_is_removed_or_narrowed() {
     let dir = web_setup("x2a_share_token");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let url = share_url(&app, r#"{"path":"projects/a.md","never":true}"#).await;
     assert_eq!(send(&app, "GET", &url, &[], "").await.status, StatusCode::OK);
     // Narrow the token's own grant (second occurrence of the line): the link dies.
@@ -103,7 +103,7 @@ async fn share_dies_when_the_creating_token_is_removed_or_narrowed() {
 #[tokio::test]
 async fn share_dies_when_the_creator_is_removed() {
     let dir = web_setup("x2a_share_user");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let url = share_url(&app, r#"{"path":"projects/a.md"}"#).await;
     let text = fs::read_to_string(cfg_path(&dir)).unwrap();
     // Drop alice's user block and her token (a token must name an existing user).
@@ -156,7 +156,7 @@ grants = [{{ folder = "projects/sub", access = "readwrite" }}]
     seed(&dir, "alice/private/x.md", "# p\n");
     seed(&dir, "projects/a.md", "# a\n");
     seed(&dir, "projects/sub/n.md", "# n\n");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     // Read on the target is not enough.
     let (s, _) = api(&app, m, "share_create", r#"{"path":"alice/private/x.md"}"#).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
@@ -194,7 +194,7 @@ async fn burst(app: &Router, n: usize, make: impl Fn(usize) -> (String, String))
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_burst_on_one_account_reaches_the_password_check_at_most_five_times() {
     let dir = web_setup("x2a_burst_user");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     // One IP.
     let r = burst(&app, 100, |i| (format!("username=alice&password=guess{i}&csrf={CSRF}"), "10.20.0.1".into())).await;
     let verified = r.iter().filter(|s| **s == StatusCode::UNAUTHORIZED).count();
@@ -203,7 +203,7 @@ async fn parallel_burst_on_one_account_reaches_the_password_check_at_most_five_t
     assert_eq!(verified + refused, 100);
     // Many IPs, same account: the account limit still holds.
     let dir = web_setup("x2a_burst_user2");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let r = burst(&app, 100, |i| (format!("username=alice&password=guess{i}&csrf={CSRF}"), format!("10.21.0.{i}"))).await;
     let verified = r.iter().filter(|s| **s == StatusCode::UNAUTHORIZED).count();
     assert!(verified <= 5, "{verified} reached verify");
@@ -212,7 +212,7 @@ async fn parallel_burst_on_one_account_reaches_the_password_check_at_most_five_t
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_burst_from_one_ip_is_capped_at_twenty_per_minute() {
     let dir = web_setup("x2a_burst_ip");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let r = burst(&app, 100, |i| (format!("username=ghost{i}&password=guess&csrf={CSRF}"), "10.22.0.1".into())).await;
     let verified = r.iter().filter(|s| **s == StatusCode::UNAUTHORIZED).count();
     assert!(verified <= 20, "{verified} reached verify");
@@ -272,7 +272,7 @@ fn audit_log_rotates_by_size_and_keeps_a_fixed_number_of_files() {
 #[tokio::test]
 async fn oversize_login_bodies_get_413_and_leave_no_audit_line() {
     let dir = web_setup("x2a_login_cap");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let body = format!("username={}&password=x&csrf={CSRF}", "A".repeat(100_000));
     let r = send(&app, "POST", "/login", &form_headers(vec![]), &body).await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -294,7 +294,7 @@ async fn forwarded_headers_from_an_untrusted_peer_cannot_dodge_the_ip_limit() {
     let dir = web_setup("x2a_xff_untrusted");
     prepend_cfg(&dir, "# no trusted proxies");
     edit_nth(&dir, r#"trust_proxy = ["127.0.0.1"]"#, "trust_proxy = []", 0);
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let mut last = StatusCode::OK;
     for i in 0..21 {
         let body = format!("username=ghost{i}&password=guess&csrf={CSRF}");
@@ -309,7 +309,7 @@ async fn forwarded_headers_from_an_untrusted_peer_cannot_dodge_the_ip_limit() {
 #[tokio::test]
 async fn trusted_proxy_uses_the_address_it_appended_not_a_forged_first_hop() {
     let dir = web_setup("x2a_xff_trusted");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let mut last = StatusCode::OK;
     for i in 0..21 {
         let body = format!("username=ghost{i}&password=guess&csrf={CSRF}");
@@ -342,7 +342,7 @@ fn trust_proxy_true_is_refused_and_parse_errors_do_not_quote_hashes() {
 #[tokio::test]
 async fn account_delay_refuses_the_right_password_briefly_but_never_for_good() {
     let dir = web_setup("x2a_delay");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for i in 0..5 {
         let body = format!("username=alice&password=wrong{i}&csrf={CSRF}");
         let r = send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.30.1.1".into())]), &body).await;
@@ -366,7 +366,7 @@ async fn account_delay_refuses_the_right_password_briefly_but_never_for_good() {
 #[tokio::test]
 async fn login_events_cover_ok_failed_locked_and_rate_limited_without_secrets() {
     let dir = web_setup("x2a_login_events");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for i in 0..5 {
         let body = format!("username=alice&password=never-log-me-{i}&csrf={CSRF}");
         send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.31.0.1".into())]), &body).await;
@@ -393,7 +393,7 @@ async fn login_events_cover_ok_failed_locked_and_rate_limited_without_secrets() 
 #[tokio::test]
 async fn unknown_user_and_wrong_password_look_alike() {
     let dir = web_setup("x2a_enum");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let mut known = Duration::ZERO;
     let mut unknown = Duration::ZERO;
     let (mut b_known, mut b_unknown) = (String::new(), String::new());
@@ -429,8 +429,8 @@ async fn weak_hashes_verify_and_are_rehashed_on_login() {
         .to_string();
     let text = fs::read_to_string(cfg_path(&dir)).unwrap();
     fs::write(cfg_path(&dir), text.replacen(&strong_of(&text), &weak, 1)).unwrap();
-    assert!(shelf::auth::needs_rehash(&weak));
-    let app = shelf::http::app(&dir).unwrap();
+    assert!(vault::auth::needs_rehash(&weak));
+    let app = vault::http::app(&dir).unwrap();
     let sess = login(&app, "alice", PW, "10.33.0.1").await;
     // The rehash must not strand the session it just created.
     assert_eq!(send(&app, "GET", "/view/projects/a.md", &[cookie_header(&sess)], "").await.status, StatusCode::OK);
@@ -438,8 +438,8 @@ async fn weak_hashes_verify_and_are_rehashed_on_login() {
     assert!(!after.contains("m=8,t=1,p=1"), "weak hash still stored");
     let cfg = Config::load(&cfg_path(&dir)).unwrap();
     let h = cfg.user("alice").unwrap().password_hash.clone().unwrap();
-    assert!(h.contains("m=19456,t=2,p=1") && !shelf::auth::needs_rehash(&h));
-    assert!(shelf::auth::verify_password(&h, PW));
+    assert!(h.contains("m=19456,t=2,p=1") && !vault::auth::needs_rehash(&h));
+    assert!(vault::auth::verify_password(&h, PW));
     // Other users' hashes and grants are untouched, and the file stays private.
     assert_eq!(cfg.user("bob").unwrap().password_hash.as_deref(), Some(strong_of(&text).as_str()));
     assert_eq!(fs::metadata(cfg_path(&dir)).unwrap().permissions().mode() & 0o777, 0o600);
@@ -455,7 +455,7 @@ fn strong_of(cfg: &str) -> String {
 async fn session_ends_when_idle_but_stays_while_in_use() {
     let dir = web_setup("x2a_idle");
     prepend_cfg(&dir, "session_idle_secs = 3");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let sess = login(&app, "alice", PW, "10.34.0.1").await;
     for _ in 0..5 {
         let r = send(&app, "GET", "/view/projects/a.md", &[cookie_header(&sess)], "").await;
@@ -471,7 +471,7 @@ async fn session_ends_when_idle_but_stays_while_in_use() {
 async fn session_ends_at_the_absolute_limit_even_when_in_use() {
     let dir = web_setup("x2a_absolute");
     prepend_cfg(&dir, "session_max_secs = 2");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let body = format!("username=alice&password={PW}&csrf={CSRF}");
     let r = send(&app, "POST", "/login", &form_headers(vec![("x-forwarded-for", "10.35.0.1".into())]), &body).await;
     assert!(r.set_cookies().iter().any(|c| c.contains("Max-Age=2")), "{:?}", r.set_cookies());
@@ -486,9 +486,9 @@ async fn session_ends_at_the_absolute_limit_even_when_in_use() {
 #[tokio::test]
 async fn logout_deletes_the_session_on_the_server() {
     let dir = web_setup("x2a_logout");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let sess = login(&app, "alice", PW, "10.36.0.1").await;
-    let id = sess.trim_start_matches("shelf_session=").to_string();
+    let id = sess.trim_start_matches("vault_session=").to_string();
     let hs = form_headers(vec![("cookie", sess.clone())]);
     let r = send(&app, "POST", "/logout", &hs, &format!("csrf={CSRF}")).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
@@ -501,10 +501,10 @@ async fn logout_deletes_the_session_on_the_server() {
 #[tokio::test]
 async fn changing_the_password_ends_that_users_sessions_only() {
     let dir = web_setup("x2a_setpw");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let a = login(&app, "alice", PW, "10.37.0.1").await;
     let b = login(&app, "bob", PW, "10.37.0.2").await;
-    let new_hash = shelf::auth::hash_password("a-brand-new-password").unwrap();
+    let new_hash = vault::auth::hash_password("a-brand-new-password").unwrap();
     let text = fs::read_to_string(cfg_path(&dir)).unwrap();
     fs::write(cfg_path(&dir), text.replacen(&strong_of(&text), &new_hash, 1)).unwrap();
     assert_eq!(send(&app, "GET", "/view/projects/a.md", &[cookie_header(&a)], "").await.status, StatusCode::SEE_OTHER);
@@ -515,20 +515,20 @@ async fn changing_the_password_ends_that_users_sessions_only() {
 async fn public_https_forces_secure_cookies_and_hsts() {
     let dir = web_setup("x2a_public_https");
     prepend_cfg(&dir, "public_https = true");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let r = send(&app, "GET", "/login", &[], "").await;
     assert!(r.set_cookies().iter().all(|c| c.contains("Secure")), "{:?}", r.set_cookies());
     assert!(r.header("strict-transport-security").starts_with("max-age="));
     let body = format!("username=alice&password={PW}&csrf={CSRF}");
     let r = send(&app, "POST", "/login", &form_headers(vec![]), &body).await;
     let c = r.set_cookies();
-    assert!(c.iter().any(|c| c.starts_with("shelf_session=") && c.contains("Secure")), "{c:?}");
+    assert!(c.iter().any(|c| c.starts_with("vault_session=") && c.contains("Secure")), "{c:?}");
 }
 
 #[tokio::test]
 async fn api_responses_are_not_cacheable_or_sniffable_and_files_are_private() {
     let dir = web_setup("x2a_headers");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let r = send(&app, "POST", "/api/whoami", &[], "{}").await;
     assert_eq!(r.header("cache-control"), "no-store");
     assert_eq!(r.header("x-content-type-options"), "nosniff");

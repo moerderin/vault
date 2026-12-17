@@ -1,0 +1,7 @@
+{
+  "name": "vault",
+  "version": "0.2.0",
+  "description": "Connector and skill for Vault, a self-hosted notes server: read, search and write notes over MCP with checksums, per-folder grants and federation.",
+  "author": { "name": "selbereth" },
+  "license": "MIT"
+}

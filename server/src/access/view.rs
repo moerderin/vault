@@ -44,7 +44,7 @@ use crate::{
     },
     audit, auth,
     config::{Access as Level, Config, Role},
-    error::ShelfError,
+    error::VaultError,
     http::{AppState, Peer},
     peer::{identity, ops::PeerGrants, registry::{PeerStatus, Registry}},
     util::{now_secs, rfc3339},
@@ -162,16 +162,16 @@ fn level_str(l: Level) -> &'static str {
     }
 }
 
-fn err_status(e: &ShelfError) -> StatusCode {
+fn err_status(e: &VaultError) -> StatusCode {
     StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-fn reason_of(e: &ShelfError) -> &str {
+fn reason_of(e: &VaultError) -> &str {
     e.details.as_ref().and_then(|d| d["reason"].as_str()).unwrap_or("")
 }
 
 /// A short, honest message for an error shown to the signed-in human.
-fn err_text(e: &ShelfError) -> String {
+fn err_text(e: &VaultError) -> String {
     let r = reason_of(e);
     if r.is_empty() { e.message.clone() } else { format!("{} ({r})", e.message) }
 }
@@ -239,6 +239,7 @@ fn render(state: &AppState, who: &Who, status: StatusCode, headers: &HeaderMap, 
         user: who.user.clone(),
         sha256: String::new(),
         grants: Vec::new(),
+        private: Default::default(),
     });
     let access = Access::Session { token, user: who.user.clone() };
     view::page_with_csrf(state, headers, &access, status, title, body)
@@ -701,9 +702,9 @@ fn account_response(state: &AppState, who: &Who, headers: &HeaderMap, status: St
             b.push_str("<p class=\"error\">Access requests are switched off on this server.</p>");
         } else {
             b.push_str(&format!(
-                "<p class=\"muted\">Ask a person on another Shelf server to share some folders with you. They decide. Your request is sent from this server, signed with its key.</p>\
+                "<p class=\"muted\">Ask a person on another Vault server to share some folders with you. They decide. Your request is sent from this server, signed with its key.</p>\
 <form class=\"login\" method=\"post\" action=\"/account/access/request\">{csrf}\
-<label>Who (name@server) <input name=\"target\" value=\"{target}\" placeholder=\"nick@shelf.example.org\" required></label>\
+<label>Who (name@server) <input name=\"target\" value=\"{target}\" placeholder=\"nick@vault.example.org\" required></label>\
 <label>Folders, one per line (leave empty to let them choose) <textarea name=\"paths\" rows=\"3\">{paths}</textarea></label>\
 <label>Level <select name=\"level\"><option value=\"read\">read</option><option value=\"readwrite\"{rw}>read and write</option></select></label>\
 <label>For how many days (empty: no end date) <input name=\"duration\" inputmode=\"numeric\" value=\"{dur}\"></label>\
@@ -741,13 +742,13 @@ async fn request_post(State(state): State<Arc<AppState>>, peer: Peer, headers: H
         };
         let cfg = state.config();
         let now = now_secs();
-        let fail = |e: ShelfError| account_response(&state, &who, &headers, err_status(&e), banner(false, &err_text(&e)), &f);
+        let fail = |e: VaultError| account_response(&state, &who, &headers, err_status(&e), banner(false, &err_text(&e)), &f);
         let paths: Vec<String> = raw_field(&f, "paths").split(['\n', ',']).map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty()).collect();
         let duration = match field(&f, "duration") {
             "" => None,
             d => match d.parse::<u64>() {
                 Ok(n) if n > 0 => Some(n),
-                _ => return fail(ShelfError::bad_request("the number of days must be a positive number")),
+                _ => return fail(VaultError::bad_request("the number of days must be a positive number")),
             },
         };
         let level = match field(&f, "level") {
@@ -900,7 +901,7 @@ async fn admin_page(State(state): State<Arc<AppState>>, peer: Peer, headers: Hea
 <table class=\"tokens\"><tbody>\
 <tr><th>Requests switched on</th><td>{en}</td></tr>\
 <tr><th>Unknown servers may introduce themselves</th><td>{intro}</td></tr>\
-<tr><th>Blocked hosts (shelf.toml)</th><td>{blocked}</td></tr>\
+<tr><th>Blocked hosts (vault.toml)</th><td>{blocked}</td></tr>\
 <tr><th>Servers met through requests</th><td>{introduced}</td></tr>\
 <tr><th>Live grants handed out through requests</th><td>{live}</td></tr>\
 <tr><th>Requests received / sent</th><td>{ni} / {no}</td></tr></tbody></table>\

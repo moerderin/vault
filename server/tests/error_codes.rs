@@ -1,15 +1,15 @@
 //! H1: JSON shape of the federation error codes (PROTOCOL.md section 7), the unchanged flat
 //! shape of the original codes, and the `peer.allow_http_loopback` flag.
 
-use shelf::config::{check_http_loopback, Config};
-use shelf::error::ShelfError;
+use vault::config::{check_http_loopback, Config};
+use vault::error::VaultError;
 use serde_json::{json, Value};
 
-fn body(e: &ShelfError) -> Value {
+fn body(e: &VaultError) -> Value {
     e.to_json()
 }
 
-fn check(e: ShelfError, code: &str, status: u16, retryable: bool, outcome: &str) -> Value {
+fn check(e: VaultError, code: &str, status: u16, retryable: bool, outcome: &str) -> Value {
     assert_eq!(e.code(), code);
     assert_eq!(e.status(), status, "{code}");
     let v = body(&e);
@@ -25,16 +25,16 @@ fn check(e: ShelfError, code: &str, status: u16, retryable: bool, outcome: &str)
 
 #[test]
 fn federation_codes_have_the_section_7_shape() {
-    check(ShelfError::bad_signature("digest mismatch"), "bad_signature", 401, false, "not_applied");
-    check(ShelfError::key_mismatch("not the pinned key"), "key_mismatch", 401, false, "not_applied");
-    check(ShelfError::expired("timestamp outside window"), "expired", 401, false, "not_applied");
-    check(ShelfError::replayed("nonce seen"), "replayed", 401, false, "not_applied");
-    check(ShelfError::overloaded("replay cache full"), "overloaded", 503, true, "not_applied");
+    check(VaultError::bad_signature("digest mismatch"), "bad_signature", 401, false, "not_applied");
+    check(VaultError::key_mismatch("not the pinned key"), "key_mismatch", 401, false, "not_applied");
+    check(VaultError::expired("timestamp outside window"), "expired", 401, false, "not_applied");
+    check(VaultError::replayed("nonce seen"), "replayed", 401, false, "not_applied");
+    check(VaultError::overloaded("replay cache full"), "overloaded", 503, true, "not_applied");
 
-    let v = check(ShelfError::rate_limited(7, "slow down"), "rate_limited", 429, true, "not_applied");
+    let v = check(VaultError::rate_limited(7, "slow down"), "rate_limited", 429, true, "not_applied");
     assert_eq!(v["error"]["details"]["retry_after"], 7);
 
-    let e = ShelfError::peer_unreachable("host-b.example", "timeout", "no answer");
+    let e = VaultError::peer_unreachable("host-b.example", "timeout", "no answer");
     assert_eq!(e.status(), 502);
     let v = body(&e);
     assert_eq!(v["error"]["code"], "peer_unreachable");
@@ -43,16 +43,16 @@ fn federation_codes_have_the_section_7_shape() {
     assert_eq!(v["error"]["retryable"], true);
     // A write that may have reached the owner must say so; callers refine it.
     assert_eq!(v["error"]["outcome"], "unknown");
-    let v = body(&ShelfError::peer_unreachable("h", "refused", "x").with_outcome("not_applied"));
+    let v = body(&VaultError::peer_unreachable("h", "refused", "x").with_outcome("not_applied"));
     assert_eq!(v["error"]["outcome"], "not_applied");
 }
 
 #[test]
 fn original_codes_stay_flat_until_they_carry_peer_metadata() {
-    assert_eq!(body(&ShelfError::not_found("no note")), json!({"error":"not_found","message":"no note"}));
-    assert_eq!(body(&ShelfError::conflict("x")), json!({"error":"conflict","message":"x"}));
+    assert_eq!(body(&VaultError::not_found("no note")), json!({"error":"not_found","message":"no note"}));
+    assert_eq!(body(&VaultError::conflict("x")), json!({"error":"conflict","message":"x"}));
     // A relayed owner error keeps its code and gains peer, outcome, retryable and details.
-    let e = ShelfError::conflict("checksum mismatch")
+    let e = VaultError::conflict("checksum mismatch")
         .with_peer("host-b.example")
         .with_details(json!({"current_checksum":"sha256:abc"}));
     assert_eq!(
@@ -66,7 +66,7 @@ fn original_codes_stay_flat_until_they_carry_peer_metadata() {
 #[test]
 fn http_and_mcp_carry_the_nested_body() {
     // retry_after also becomes the Retry-After header.
-    let resp = shelf::http::error_response(ShelfError::rate_limited(3, "slow"));
+    let resp = vault::http::error_response(VaultError::rate_limited(3, "slow"));
     assert_eq!(resp.status().as_u16(), 429);
     assert_eq!(resp.headers().get("retry-after").unwrap(), "3");
 }
@@ -77,9 +77,9 @@ fn allow_http_loopback_defaults_off_and_round_trips() {
     assert!(!Config::parse("").unwrap().allow_http_loopback);
     let c = Config::parse("[peer]\nallow_http_loopback = true\n").unwrap();
     assert!(c.allow_http_loopback);
-    let dir = std::env::temp_dir().join(format!("shelf-h1-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vault-h1-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let p = dir.join("shelf.toml");
+    let p = dir.join("vault.toml");
     c.save(&p).unwrap();
     assert!(Config::load(&p).unwrap().allow_http_loopback);
     let _ = std::fs::remove_dir_all(&dir);

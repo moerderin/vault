@@ -21,19 +21,19 @@ use serde_json::{json, Value};
 
 use crate::{
     auth,
-    config::{allows, check_user_name, hash_token, sha256_hex, Access, Config, Grant, Role, Token, User, UserStatus},
-    error::{Result, ShelfError},
+    config::{allows, check_home_grant, check_user_name, hash_token, home_owner, intersect, sha256_hex, Access, Config, Grant, Role, Token, User, UserStatus},
+    error::{Result, VaultError},
     invites::{self, InviteKind, InviteStore, IssuedInvite},
     paths,
     util::{b64url, random_bytes},
 };
 
-fn no_user(name: &str) -> ShelfError {
-    ShelfError::not_found(format!("no user '{name}'"))
+fn no_user(name: &str) -> VaultError {
+    VaultError::not_found(format!("no user '{name}'"))
 }
 
-fn last_admin(msg: String) -> ShelfError {
-    ShelfError::conflict(msg).with_details(json!({ "reason": "last_admin" }))
+fn last_admin(msg: String) -> VaultError {
+    VaultError::conflict(msg).with_details(json!({ "reason": "last_admin" }))
 }
 
 pub fn access_word(a: Access) -> &'static str {
@@ -44,7 +44,7 @@ pub fn parse_access(s: &str) -> Result<Access> {
     match s {
         "read" => Ok(Access::Read),
         "readwrite" => Ok(Access::ReadWrite),
-        other => Err(ShelfError::bad_request(format!("access must be 'read' or 'readwrite', not '{other}'"))),
+        other => Err(VaultError::bad_request(format!("access must be 'read' or 'readwrite', not '{other}'"))),
     }
 }
 
@@ -52,7 +52,7 @@ pub fn parse_role(s: &str) -> Result<Role> {
     match s {
         "owner" | "admin" => Ok(Role::Admin),
         "member" | "user" => Ok(Role::User),
-        other => Err(ShelfError::bad_request(format!("role must be 'owner' or 'member', not '{other}'"))),
+        other => Err(VaultError::bad_request(format!("role must be 'owner' or 'member', not '{other}'"))),
     }
 }
 
@@ -102,7 +102,7 @@ pub struct CreateCtx {
 
 fn check_display_name(d: &str) -> Result<()> {
     if d.chars().count() > 64 || d.chars().any(char::is_control) {
-        return Err(ShelfError::bad_request("display_name must be at most 64 characters, no control characters"));
+        return Err(VaultError::bad_request("display_name must be at most 64 characters, no control characters"));
     }
     Ok(())
 }
@@ -118,17 +118,33 @@ fn push_grant(user: &mut User, folder: String, access: Access, delegate: bool) {
     }
 }
 
+/// True when `name` equals an existing user name ignoring ASCII case. The one uniqueness rule for
+/// every creation path (admin page, bulk, CLI, MCP, name-less invite): `Alice` and `sam` must not
+/// both exist (they would share a home folder on a case-insensitive disk and confuse people).
+/// Login and lookup (`Config::user`) stay exact.
+pub fn name_taken(cfg: &Config, name: &str) -> bool {
+    cfg.users.iter().any(|u| u.name.eq_ignore_ascii_case(name))
+}
+
 /// Validate and build a user without a password (`password_hash = None`).
-fn build_user(cfg: &Config, spec: &NewUser, ctx: &CreateCtx) -> Result<User> {
+pub(crate) fn build_user(cfg: &Config, spec: &NewUser, ctx: &CreateCtx) -> Result<User> {
     check_user_name(&spec.name)?;
-    if cfg.user(&spec.name).is_some() {
-        return Err(ShelfError::conflict(format!("user '{}' already exists", spec.name)).with_details(json!({ "reason": "user_exists" })));
+    if name_taken(cfg, &spec.name) {
+        return Err(VaultError::conflict(format!("user '{}' already exists", spec.name)).with_details(json!({ "reason": "user_exists" })));
     }
     if ctx.reserved_names.iter().any(|r| r.eq_ignore_ascii_case(&spec.name)) {
-        return Err(ShelfError::conflict(format!("user name '{}' is taken by a peer alias", spec.name)));
+        return Err(VaultError::conflict(format!("user name '{}' is taken by a peer alias", spec.name)));
     }
     if let Some(d) = &spec.display_name {
         check_display_name(d)?;
+    }
+    // Private homes: a new user's home must not already hold someone else's grant or token.
+    if let Some(who) = foreign_claim(cfg, &spec.name) {
+        return Err(VaultError::conflict(format!(
+            "'{}' cannot be a user name: {who} already has access inside a folder of that name, which would become this user's private home",
+            spec.name
+        ))
+        .with_details(json!({ "reason": "home_in_use" })));
     }
     let mut user = User {
         name: spec.name.clone(),
@@ -145,7 +161,13 @@ fn build_user(cfg: &Config, spec: &NewUser, ctx: &CreateCtx) -> Result<User> {
     for g in &spec.grants {
         let folder = paths::grant_folder(&g.folder)?;
         if folder.is_empty() && !ctx.confirm_root {
-            return Err(ShelfError::bad_request("a grant on the whole tree needs confirmation (confirm_root)"));
+            return Err(VaultError::bad_request("a grant on the whole tree needs confirmation (confirm_root)"));
+        }
+        // Another user's home is never grantable (the new user's own home is fine).
+        if let Some(owner) = home_owner(cfg, &folder) {
+            if !owner.eq_ignore_ascii_case(&spec.name) {
+                return Err(home_refusal(owner, &folder));
+            }
         }
         push_grant(&mut user, folder, g.access, g.delegate);
     }
@@ -170,8 +192,8 @@ pub fn create_user(cfg: &mut Config, spec: &NewUser, ctx: &CreateCtx) -> Result<
 /// No home grant (CLI behavior unchanged), same name and duplicate rules.
 pub fn create_user_with_hash(cfg: &mut Config, name: &str, role: Role, hash: String, actor: Option<&str>, now: u64) -> Result<()> {
     check_user_name(name)?;
-    if cfg.user(name).is_some() {
-        return Err(ShelfError::conflict(format!("user '{name}' already exists (use set-password)")));
+    if name_taken(cfg, name) {
+        return Err(VaultError::conflict(format!("user '{name}' already exists (use set-password)")));
     }
     cfg.users.push(User {
         name: name.to_string(),
@@ -306,7 +328,7 @@ pub fn bulk_create(
         .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
         .collect();
     if lines.len() > BULK_MAX_LINES {
-        return Err(ShelfError::bad_request(format!("at most {BULK_MAX_LINES} users per bulk call, got {}", lines.len())));
+        return Err(VaultError::bad_request(format!("at most {BULK_MAX_LINES} users per bulk call, got {}", lines.len())));
     }
     let mut work = cfg.clone();
     let mut work_store = store.clone();
@@ -415,10 +437,10 @@ pub struct DeleteReport {
 pub fn delete_user(cfg: &mut Config, store: &mut InviteStore, name: &str, confirm_name: &str) -> Result<DeleteReport> {
     let u = cfg.user(name).ok_or_else(|| no_user(name))?;
     if confirm_name != name {
-        return Err(ShelfError::bad_request(format!("confirm_name must be exactly '{name}'")));
+        return Err(VaultError::bad_request(format!("confirm_name must be exactly '{name}'")));
     }
     if u.is_active() {
-        return Err(ShelfError::conflict(format!("user '{name}' must be disabled before it is deleted")));
+        return Err(VaultError::conflict(format!("user '{name}' must be disabled before it is deleted")));
     }
     if u.role == Role::Admin && other_active_admins(cfg, name) == 0 {
         return Err(last_admin(format!("'{name}' is the last admin and cannot be deleted")));
@@ -445,12 +467,37 @@ pub fn purge_sessions(data_dir: &Path, user: &str) -> usize {
     removed
 }
 
+// ---- private homes --------------------------------------------------------------------------
+
+fn home_refusal_msg(m: &str) -> VaultError {
+    VaultError::forbidden(m.to_string()).with_details(json!({ "reason": "private_home" }))
+}
+
+fn home_refusal(owner: &str, folder: &str) -> VaultError {
+    home_refusal_msg(&format!(
+        "folder '{folder}' is inside the private home of user '{owner}'; only '{owner}' can be given access to it (docs/PRIVATE-HOMES.md)"
+    ))
+}
+
+/// Who already holds a grant inside the folder `name/` (a user other than `name`, or one of their
+/// tokens), if anyone. Creating a user called `name` would make that folder a private home.
+fn foreign_claim(cfg: &Config, name: &str) -> Option<String> {
+    let inside = |folder: &str| folder.split('/').next().is_some_and(|h| h.eq_ignore_ascii_case(name));
+    for u in &cfg.users {
+        if u.grants.iter().any(|g| inside(&g.folder)) {
+            return Some(format!("user '{}'", u.name));
+        }
+    }
+    cfg.tokens.iter().find(|t| t.grants.iter().any(|g| inside(&g.folder))).map(|t| format!("token '{}'", t.label))
+}
+
 // ---- grants -------------------------------------------------------------------------------
 
 /// CLI `grant add`: add a grant, or raise the level of an existing one (never lowers it). With
 /// `delegate = Some(flag)` also set the delegate flag of the folder. Returns nothing; the caller
 /// words the message.
 pub fn add_grant(cfg: &mut Config, user: &str, grant: Grant, delegate: Option<bool>) -> Result<()> {
+    check_home_grant(cfg, user, &grant.folder).map_err(|m| home_refusal_msg(&m))?;
     let u = cfg.users.iter_mut().find(|u| u.name == user).ok_or_else(|| no_user(user))?;
     let folder = grant.folder.clone();
     match u.grants.iter_mut().find(|g| g.folder == folder) {
@@ -470,8 +517,9 @@ pub fn add_grant(cfg: &mut Config, user: &str, grant: Grant, delegate: Option<bo
 pub fn set_grant(cfg: &mut Config, user: &str, folder: &str, access: Access, delegate: bool, confirm_root: bool) -> Result<()> {
     let folder = paths::grant_folder(folder)?;
     if folder.is_empty() && !confirm_root {
-        return Err(ShelfError::bad_request("a grant on the whole tree needs confirmation (confirm_root)"));
+        return Err(VaultError::bad_request("a grant on the whole tree needs confirmation (confirm_root)"));
     }
+    check_home_grant(cfg, user, &folder).map_err(|m| home_refusal_msg(&m))?;
     let u = cfg.users.iter_mut().find(|u| u.name == user).ok_or_else(|| no_user(user))?;
     push_grant(u, folder, access, delegate);
     Ok(())
@@ -485,7 +533,7 @@ pub fn remove_grant(cfg: &mut Config, user: &str, folder: &str) -> Result<String
     let before = u.grants.len();
     u.grants.retain(|g| g.folder != folder);
     if u.grants.len() == before {
-        return Err(ShelfError::not_found(format!("{user} has no grant on '{}'", paths::show_folder(&folder))));
+        return Err(VaultError::not_found(format!("{user} has no grant on '{}'", paths::show_folder(&folder))));
     }
     u.delegate.retain(|f| f != &folder);
     Ok(folder)
@@ -530,24 +578,51 @@ pub fn issue_token(
     answer_access: bool,
     now: u64,
 ) -> Result<String> {
+    issue_token_by(cfg, None, user, label, grants, expires_at, answer_access, now)
+}
+
+/// `issue_token` with the caller named. Private homes: a token that can reach the user's own home
+/// is a bearer secret for it, so only that user may have one issued (`caller` = the user, ignoring
+/// case). With `caller = None` nobody is vouching for the request and such a token is refused.
+#[allow(clippy::too_many_arguments)]
+pub fn issue_token_by(
+    cfg: &mut Config,
+    caller: Option<&str>,
+    user: &str,
+    label: &str,
+    grants: Vec<Grant>,
+    expires_at: Option<u64>,
+    answer_access: bool,
+    now: u64,
+) -> Result<String> {
     if cfg.tokens.iter().any(|t| t.label == label) {
-        return Err(ShelfError::conflict(format!("token label '{label}' already exists")));
+        return Err(VaultError::conflict(format!("token label '{label}' already exists")));
     }
     let owner = cfg.user(user).ok_or_else(|| no_user(user))?;
     if !owner.is_active() {
-        return Err(ShelfError::conflict(format!("user '{user}' is disabled")));
+        return Err(VaultError::conflict(format!("user '{user}' is disabled")));
+    }
+    for g in &grants {
+        check_home_grant(cfg, user, &g.folder).map_err(|m| home_refusal_msg(&m))?;
+    }
+    let reaches_home = intersect(&grants, &owner.grants).iter().any(|g| g.folder.is_empty() || home_owner(cfg, &g.folder).is_some_and(|o| o.eq_ignore_ascii_case(user)));
+    if reaches_home && !caller.is_some_and(|c| c.eq_ignore_ascii_case(user)) {
+        return Err(VaultError::forbidden(format!(
+            "a token that can reach the private home of '{user}' can only be issued by '{user}' themself; choose folders outside it (docs/PRIVATE-HOMES.md)"
+        ))
+        .with_details(json!({ "reason": "private_home" })));
     }
     for g in &grants {
         if !allows(&owner.grants, g) {
-            return Err(ShelfError::forbidden(format!(
+            return Err(VaultError::forbidden(format!(
                 "user '{user}' does not have {} on '{}'; a token cannot exceed its user",
                 access_word(g.access),
                 paths::show_folder(&g.folder)
             )));
         }
     }
-    let token = format!("shelf_at_{}", b64url(&random_bytes::<32>()));
-    cfg.tokens.push(Token { label: label.to_string(), user: user.to_string(), sha256: hash_token(&token), grants });
+    let token = format!("vault_at_{}", b64url(&random_bytes::<32>()));
+    cfg.tokens.push(Token { label: label.to_string(), user: user.to_string(), sha256: hash_token(&token), grants, private: Default::default() });
     cfg.token_created.insert(label.to_string(), now);
     if let Some(e) = expires_at {
         cfg.token_expiry.insert(label.to_string(), e);
@@ -576,7 +651,7 @@ pub fn list_tokens(cfg: &Config, user: Option<&str>) -> Vec<TokenInfo> {
 
 /// Revoke a token by label. Returns the user it belonged to.
 pub fn revoke_token(cfg: &mut Config, label: &str) -> Result<String> {
-    let owner = cfg.tokens.iter().find(|t| t.label == label).map(|t| t.user.clone()).ok_or_else(|| ShelfError::not_found(format!("no token '{label}'")))?;
+    let owner = cfg.tokens.iter().find(|t| t.label == label).map(|t| t.user.clone()).ok_or_else(|| VaultError::not_found(format!("no token '{label}'")))?;
     cfg.tokens.retain(|t| t.label != label);
     forget_token_meta(cfg, label);
     Ok(owner)
@@ -709,7 +784,7 @@ impl IdempotencyStore {
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         let path = data_dir.join(IDEM_FILE);
-        let text = serde_json::to_string(self).map_err(|e| ShelfError::internal(format!("idempotency store: {e}")))?;
+        let text = serde_json::to_string(self).map_err(|e| VaultError::internal(format!("idempotency store: {e}")))?;
         let tmp = data_dir.join(format!(".{IDEM_FILE}.{}.tmp", b64url(&random_bytes::<6>())));
         let result = (|| -> std::io::Result<()> {
             let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
@@ -720,7 +795,7 @@ impl IdempotencyStore {
         })();
         if let Err(e) = result {
             let _ = fs::remove_file(&tmp);
-            return Err(ShelfError::internal(format!("idempotency store {}: {e}", path.display())));
+            return Err(VaultError::internal(format!("idempotency store {}: {e}", path.display())));
         }
         Ok(())
     }

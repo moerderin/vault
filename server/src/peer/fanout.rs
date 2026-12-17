@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     util::b64url,
 };
 
@@ -54,7 +54,7 @@ impl SourceStatus {
             .into_iter()
             .find(|v| v.name() == s)
             .ok_or_else(|| {
-                ShelfError::bad_request(format!("unknown source status {s:?}; valid options: {}", Self::OPTIONS.join(", ")))
+                VaultError::bad_request(format!("unknown source status {s:?}; valid options: {}", Self::OPTIONS.join(", ")))
             })
     }
 }
@@ -135,7 +135,7 @@ pub fn encode_cursor(c: &Cursor) -> String {
 
 /// Opaque text from a client back to a `Cursor`. Anything malformed is `bad_request`.
 pub fn decode_cursor(text: &str) -> Result<Cursor> {
-    let bad = |why: &str| ShelfError::bad_request(format!("invalid cursor: {why}"));
+    let bad = |why: &str| VaultError::bad_request(format!("invalid cursor: {why}"));
     if text.is_empty() || text.len() > MAX_CURSOR_LEN {
         return Err(bad("wrong length"));
     }
@@ -155,7 +155,7 @@ pub fn check_limit(limit: Option<usize>) -> Result<usize> {
     match limit {
         None => Ok(DEFAULT_LIMIT),
         Some(l) if (1..=MAX_LIMIT).contains(&l) => Ok(l),
-        Some(l) => Err(ShelfError::bad_request(format!("limit must be between 1 and {MAX_LIMIT}, not {l}"))),
+        Some(l) => Err(VaultError::bad_request(format!("limit must be between 1 and {MAX_LIMIT}, not {l}"))),
     }
 }
 
@@ -225,7 +225,7 @@ pub fn merge(prev: &Cursor, limit: usize, answers: &[SourceResult]) -> Result<Pa
     let limit = check_limit(Some(limit))?;
     let offset = prev.offset;
     if offset > MAX_MERGED {
-        return Err(ShelfError::bad_request("offset beyond the result cap"));
+        return Err(VaultError::bad_request("offset beyond the result cap"));
     }
     // (score, source, path, item)
     let mut all: Vec<(f64, &str, &str, &Value)> = Vec::new();
@@ -318,7 +318,7 @@ impl PeerRun {
 }
 
 /// Failure of one peer call as a `sources[]` status and cause (never hidden, never fatal).
-fn classify(e: &ShelfError) -> (SourceStatus, String) {
+fn classify(e: &VaultError) -> (SourceStatus, String) {
     match e.kind {
         Kind::PeerUnreachable => (SourceStatus::PeerUnreachable, mounts::cause_of(e).unwrap_or_else(|| "unknown".into())),
         Kind::RateLimited => (SourceStatus::RateLimited, "rate_limited".into()),
@@ -400,7 +400,7 @@ pub fn search(store: &Store, token: &Token, a: &Args) -> Result<Option<Value>> {
         // Token scope before anything else; an unknown alias is a plain `not_found`.
         mounts::check_scope(token, &scope, Access::Read)?;
         if runs.is_empty() {
-            return Err(ShelfError::not_found(format!("no mount @{}", sm.alias)));
+            return Err(VaultError::not_found(format!("no mount @{}", sm.alias)));
         }
     } else if runs.is_empty() {
         return Ok(None);

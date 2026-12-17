@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use shelf::{
+use vault::{
     access::{
         self,
         model::{
@@ -20,7 +20,7 @@ use shelf::{
         AccessStore, Answerer,
     },
     config::{Access, AccessConfig, Config},
-    error::{Kind, ShelfError},
+    error::{Kind, VaultError},
     peer::{
         identity::Identity,
         ops::{effective_grants, PeerGrants},
@@ -33,7 +33,7 @@ const T0: u64 = 1_765_600_000;
 const DAY: u64 = 86_400;
 
 fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-access-model-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-access-model-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
@@ -71,7 +71,7 @@ fn cfg() -> Config {
     Config::parse(&cfg_text("", "active")).unwrap()
 }
 
-fn reason(e: &ShelfError) -> String {
+fn reason(e: &VaultError) -> String {
     e.details.as_ref().and_then(|d| d["reason"].as_str()).unwrap_or("").to_string()
 }
 
@@ -153,7 +153,7 @@ fn store_modes_and_atomic_roundtrip() {
     // an error from the closure writes nothing
     let r: Result<(), _> = s.update_incoming(|b| {
         b.requests.clear();
-        Err(ShelfError::conflict("no"))
+        Err(VaultError::conflict("no"))
     });
     assert!(r.is_err());
     assert_eq!(s.load_incoming().unwrap().requests.len(), 1);
@@ -379,7 +379,9 @@ fn delegation_matrix() {
     // a read grant with delegate gives only read
     assert_eq!(reason(&ok(&[w("shared", Access::ReadWrite)], Some(7)).unwrap_err()), "not_delegable");
     // not delegable at all (own folder without the flag, someone else's, unknown)
-    for f in ["private", "private/x", "nick", "elsewhere"] {
+    // another user's private home is refused with its own reason (private homes)
+    assert_eq!(reason(&ok(&[w("nick", Access::Read)], Some(7)).unwrap_err()), "private_home");
+    for f in ["private", "private/x", "elsewhere"] {
         assert_eq!(reason(&ok(&[w(f, Access::Read)], Some(7)).unwrap_err()), "not_delegable", "{f}");
     }
     // wider than the delegable grant (parent of it)
@@ -456,7 +458,7 @@ fn answer_cannot_widen_the_request() {
 
 // ---- effective grants -------------------------------------------------------------------------
 
-fn delegated_row(folder: &str, access: Access, by: Option<&str>) -> shelf::peer::ops::PeerGrant {
+fn delegated_row(folder: &str, access: Access, by: Option<&str>) -> vault::peer::ops::PeerGrant {
     let mut t = PeerGrants::default();
     match by {
         Some(u) => t.add_delegated("kid@s1.example", folder, access, u, Some("ar_01JAAAAAAAAA"), T0, None).unwrap().clone(),
@@ -464,7 +466,7 @@ fn delegated_row(folder: &str, access: Access, by: Option<&str>) -> shelf::peer:
     }
 }
 
-fn eff(c: &Config, rows: Vec<shelf::peer::ops::PeerGrant>, introduced: bool) -> Vec<(String, Access)> {
+fn eff(c: &Config, rows: Vec<vault::peer::ops::PeerGrant>, introduced: bool) -> Vec<(String, Access)> {
     effective_grants(c, rows, introduced).into_iter().map(|g| (g.folder, g.access)).collect()
 }
 

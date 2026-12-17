@@ -6,27 +6,27 @@ use std::fs;
 use axum::{http::StatusCode, Router};
 use common::*;
 
-const HOSTN: &str = "shelf.test";
+const HOSTN: &str = "vault.test";
 
 fn fixture(name: &str) -> (std::path::PathBuf, Router) {
     let dir = web_setup(name);
-    let h = shelf::auth::hash_password(PW).unwrap();
-    let p = dir.join("shelf.toml");
+    let h = vault::auth::hash_password(PW).unwrap();
+    let p = dir.join("vault.toml");
     let t = fs::read_to_string(&p).unwrap();
     // Names and roles are the same in every fixture (the header link is remembered per user name).
     let extra = format!(
         "\n[[users]]\nname = \"sam\"\nrole = \"admin\"\npassword_hash = \"{h}\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\
 \n[[users]]\nname = \"dave\"\ndisplay_name = \"<script>alert(1)</script>\"\npassword_hash = \"{h}\"\ngrants = [{{ folder = \"projects\", access = \"read\" }}]\n\
 \n[[tokens]]\nlabel = \"<i>evil</i>\"\nuser = \"dave\"\nsha256 = \"{}\"\ngrants = [{{ folder = \"projects\", access = \"read\" }}]\n",
-        shelf::config::hash_token("dave-secret-token-value"),
+        vault::config::hash_token("dave-secret-token-value"),
     );
     fs::write(&p, format!("{t}{extra}")).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     (dir, app)
 }
 
 fn hs(session: &str, ip: &str) -> Vec<(&'static str, String)> {
-    let cookie = if session.is_empty() { format!("shelf_csrf={CSRF}") } else { format!("shelf_csrf={CSRF}; {session}") };
+    let cookie = if session.is_empty() { format!("vault_csrf={CSRF}") } else { format!("vault_csrf={CSRF}; {session}") };
     vec![
         ("content-type", "application/x-www-form-urlencoded".to_string()),
         ("cookie", cookie),
@@ -49,8 +49,8 @@ async fn reauth(app: &Router, session: &str, ip: &str) {
     assert_eq!(r.header("location"), "/admin/users");
 }
 
-fn cfg_of(dir: &std::path::Path) -> shelf::config::Config {
-    shelf::config::Config::load(&dir.join("shelf.toml")).unwrap()
+fn cfg_of(dir: &std::path::Path) -> vault::config::Config {
+    vault::config::Config::load(&dir.join("vault.toml")).unwrap()
 }
 
 /// The `<id>.<secret>` part of the first invite link in a page.
@@ -189,7 +189,7 @@ async fn csrf_and_origin_are_enforced_on_every_post() {
     }
     let cfg = cfg_of(&dir);
     assert!(cfg.user("mallory").is_none());
-    assert_eq!(cfg.user("alice").unwrap().role, shelf::config::Role::User);
+    assert_eq!(cfg.user("alice").unwrap().role, vault::config::Role::User);
     assert!(cfg.user("alice").unwrap().is_active());
     // Same origin is fine.
     let mut h = hs(&sam, "10.63.0.1");
@@ -203,9 +203,10 @@ async fn sensitive_actions_need_the_password_first() {
     let (dir, app) = fixture("a3_reauth");
     let sam = login(&app, "sam", PW, "10.64.0.1").await;
     let r = post(&app, &sam, "10.64.0.1", "/admin/users/alice/role", "role=admin").await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER);
-    assert!(r.header("location").starts_with("/admin/reauth?next="), "{}", r.header("location"));
-    assert_eq!(cfg_of(&dir).user("alice").unwrap().role, shelf::config::Role::User, "nothing changed");
+    // Pressing save asks for the password on the spot and keeps the fields.
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("type=\"password\"") && r.body.contains("name=\"role\" value=\"admin\"") && r.body.contains("action=\"/admin/users/alice/role\""), "{}", r.body);
+    assert_eq!(cfg_of(&dir).user("alice").unwrap().role, vault::config::Role::User, "nothing changed");
     for (uri, body) in [
         ("/admin/users/alice/disable", "confirm=1"),
         ("/admin/users/alice/ungrant", "folder=projects"),
@@ -216,8 +217,8 @@ async fn sensitive_actions_need_the_password_first() {
         ("/admin/users/new", "mode=commit&lines=newbie"),
     ] {
         let r = post(&app, &sam, "10.64.0.1", uri, body).await;
-        assert_eq!(r.status, StatusCode::SEE_OTHER, "{uri}");
-        assert!(r.header("location").starts_with("/admin/reauth"), "{uri}");
+        assert_eq!(r.status, StatusCode::OK, "{uri}");
+        assert!(r.body.contains("type=\"password\"") && r.body.contains("Nothing has been saved yet"), "{uri}");
     }
     let c = cfg_of(&dir);
     assert!(c.user("alice").unwrap().is_active() && c.user("newbie").is_none() && c.tokens.iter().all(|t| t.label != "t1"));
@@ -227,8 +228,10 @@ async fn sensitive_actions_need_the_password_first() {
     assert!(page.body.contains("type=\"password\"") && page.body.contains("value=\"/admin/users/alice\""));
     let bad = post(&app, &sam, "10.64.0.1", "/admin/reauth", "password=wrong-wrong-wrong&next=%2Fadmin%2Fusers").await;
     assert_eq!(bad.status, StatusCode::FORBIDDEN);
-    let still = post(&app, &sam, "10.64.0.1", "/admin/users/alice/role", "role=admin").await;
-    assert_eq!(still.status, StatusCode::SEE_OTHER);
+    let still = post(&app, &sam, "10.64.0.1", "/admin/users/alice/role", "role=admin&password=wrong-wrong-wrong").await;
+    assert_eq!(still.status, StatusCode::FORBIDDEN);
+    assert!(still.body.contains("The password is not right.") && !still.body.contains("wrong-wrong-wrong"));
+    assert_eq!(cfg_of(&dir).user("alice").unwrap().role, vault::config::Role::User);
     // A hostile next is replaced.
     let ok = post(&app, &sam, "10.64.0.1", "/admin/reauth", &format!("password={PW}&next=https%3A%2F%2Fevil.example%2F")).await;
     assert_eq!(ok.status, StatusCode::SEE_OTHER);
@@ -237,14 +240,20 @@ async fn sensitive_actions_need_the_password_first() {
     let r = post(&app, &sam, "10.64.0.1", "/admin/users/alice/role", "role=admin").await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.header("location"), "/admin/users/alice?done=role");
-    assert_eq!(cfg_of(&dir).user("alice").unwrap().role, shelf::config::Role::Admin);
+    assert_eq!(cfg_of(&dir).user("alice").unwrap().role, vault::config::Role::Admin);
     let sam2 = login(&app, "sam", PW, "10.64.0.2").await;
     let r = post(&app, &sam2, "10.64.0.2", "/admin/users/alice/role", "role=user").await;
-    assert!(r.header("location").starts_with("/admin/reauth"));
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("type=\"password\""));
+    // The right password typed with the save does the change in one step.
+    let r = post(&app, &sam2, "10.64.0.2", "/admin/users/alice/role", &format!("role=user&password={PW}")).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(cfg_of(&dir).user("alice").unwrap().role, vault::config::Role::User);
+    let sam3 = login(&app, "sam", PW, "10.64.0.3").await;
     // Wrong passwords are throttled like login failures.
     let mut last = StatusCode::OK;
     for _ in 0..12 {
-        last = post(&app, &sam2, "10.64.0.2", "/admin/reauth", "password=nope-nope-nope").await.status;
+        last = post(&app, &sam3, "10.64.0.3", "/admin/users/alice/role", "role=admin&password=nope-nope-nope").await.status;
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
@@ -289,7 +298,7 @@ async fn create_one_user_shows_the_link_once_and_it_works() {
         ("mode=single&name=audit", StatusCode::BAD_REQUEST),
         ("mode=single&name=zed&grants=oops", StatusCode::BAD_REQUEST),
         ("mode=single&name=zed&grants=%3Aread", StatusCode::BAD_REQUEST),
-        ("mode=single&name=shelf", StatusCode::BAD_REQUEST),
+        ("mode=single&name=vault", StatusCode::BAD_REQUEST),
     ] {
         let r = post(&app, &sam, "10.65.0.1", "/admin/users/new", body).await;
         assert_eq!(r.status, want, "{body}: {}", r.body);
@@ -321,8 +330,8 @@ async fn bulk_preview_writes_nothing_then_commit_creates_all() {
     assert!(!bad.body.contains("<x>"), "echoed text is escaped");
     // Commit needs the password.
     let c = post(&app, &sam, "10.66.0.1", "/admin/users/new", &format!("mode=commit&lines={enc}")).await;
-    assert_eq!(c.status, StatusCode::SEE_OTHER);
-    assert!(c.header("location").starts_with("/admin/reauth"));
+    assert_eq!(c.status, StatusCode::OK);
+    assert!(c.body.contains("type=\"password\""));
     assert!(cfg_of(&dir).user("ann").is_none());
     reauth(&app, &sam, "10.66.0.1").await;
     let c = post(&app, &sam, "10.66.0.1", "/admin/users/new", &format!("mode=commit&lines={enc}&ttl_hours=12")).await;
@@ -331,7 +340,7 @@ async fn bulk_preview_writes_nothing_then_commit_creates_all() {
     assert_eq!(c.body.matches("/invite/inv_").count(), 2, "{}", c.body);
     let cfg = cfg_of(&dir);
     assert!(cfg.user("ann").is_some());
-    assert_eq!(cfg.user("bob2").unwrap().role, shelf::config::Role::Admin);
+    assert_eq!(cfg.user("bob2").unwrap().role, vault::config::Role::Admin);
     // All or nothing: a bad line in a real commit creates none.
     let c = post(&app, &sam, "10.66.0.1", "/admin/users/new", "mode=commit&lines=fresh1%0Aalice").await;
     assert_eq!(c.status, StatusCode::BAD_REQUEST, "{}", c.body);
@@ -351,7 +360,7 @@ async fn user_page_actions_grants_tokens_invites_disable_delete() {
     assert_eq!(g.status, StatusCode::SEE_OTHER, "{}", g.body);
     let c = cfg_of(&dir);
     let u = c.user("carol").unwrap();
-    assert!(u.grants.iter().any(|g| g.folder == "shared" && g.access == shelf::config::Access::ReadWrite) && u.delegate.contains(&"shared".to_string()));
+    assert!(u.grants.iter().any(|g| g.folder == "shared" && g.access == vault::config::Access::ReadWrite) && u.delegate.contains(&"shared".to_string()));
     let page = get(&app, &sam, ip, "/admin/users/carol").await;
     assert!(page.body.contains("shared") && page.body.contains("readwrite") && page.body.contains(">yes<"), "{}", page.body);
     let r = post(&app, &sam, ip, "/admin/users/carol/grant", "folder=&access=read").await;
@@ -367,14 +376,14 @@ async fn user_page_actions_grants_tokens_invites_disable_delete() {
     assert_eq!(t.status, StatusCode::OK, "{}", t.body);
     assert!(t.header("cache-control").contains("no-store"));
     let tok = {
-        let i = t.body.find("shelf_at_").unwrap();
+        let i = t.body.find("vault_at_").unwrap();
         t.body[i..].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).next().unwrap().to_string()
     };
     let api = send(&app, "POST", "/api/whoami", &[("authorization", format!("Bearer {tok}")), ("content-type", "application/json".into())], "{}").await;
     assert_eq!(api.status, StatusCode::OK, "{}", api.body);
     let later = get(&app, &sam, ip, "/admin/users/alice").await;
     assert!(later.body.contains("agent-1") && !later.body.contains(&tok));
-    assert!(!fs::read_to_string(dir.join("shelf.toml")).unwrap().contains(&tok), "only the hash is stored");
+    assert!(!fs::read_to_string(dir.join("vault.toml")).unwrap().contains(&tok), "only the hash is stored");
     assert!(!fs::read_to_string(dir.join("audit.log")).unwrap().contains(&tok));
     let r = post(&app, &sam, ip, "/admin/users/alice/token-new", "label=agent-1").await;
     assert_eq!(r.status, StatusCode::CONFLICT);
@@ -438,7 +447,7 @@ async fn the_last_admin_cannot_be_removed_from_the_pages() {
     assert!(r.body.contains("last"));
     let r = post(&app, &sam, "10.68.0.1", "/admin/users/sam/disable", "confirm=1").await;
     assert_eq!(r.status, StatusCode::CONFLICT);
-    assert_eq!(cfg_of(&dir).user("sam").unwrap().role, shelf::config::Role::Admin);
+    assert_eq!(cfg_of(&dir).user("sam").unwrap().role, vault::config::Role::Admin);
     assert!(cfg_of(&dir).user("sam").unwrap().is_active());
 }
 
@@ -479,7 +488,7 @@ async fn disabled_admin_and_demoted_admin_lose_the_pages() {
     let carol = login(&app, "carol", PW, "10.70.0.2").await;
     assert_eq!(get(&app, &carol, "10.70.0.2", "/admin/users").await.status, StatusCode::OK);
     post(&app, &sam, "10.70.0.1", "/admin/users/carol/role", "role=user").await;
-    assert_eq!(cfg_of(&dir).user("carol").unwrap().role, shelf::config::Role::User);
+    assert_eq!(cfg_of(&dir).user("carol").unwrap().role, vault::config::Role::User);
     assert_eq!(get(&app, &carol, "10.70.0.2", "/admin/users").await.status, StatusCode::FORBIDDEN);
     let acc = get(&app, &carol, "10.70.0.2", "/account").await;
     assert!(!acc.body.contains("/admin/users"), "the link goes away with the role");

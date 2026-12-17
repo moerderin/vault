@@ -41,7 +41,7 @@ async fn spawn_server(app: Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = shelf::http::serve(listener, app).await;
+        let _ = vault::http::serve(listener, app).await;
     });
     addr
 }
@@ -129,7 +129,7 @@ fn check_common(label: &str, h: &axum::http::HeaderMap) {
     }
     for (k, v) in h {
         let v = v.to_str().unwrap_or("").to_ascii_lowercase();
-        for word in ["axum", "hyper", "tokio", "rustc", "cargo", "/srv/work/", "/srv/project", "/srv/shelf"] {
+        for word in ["axum", "hyper", "tokio", "rustc", "cargo", "/srv/work/", "/srv/project", "/srv/vault"] {
             assert!(!v.contains(word), "{label}: header {k} mentions {word}: {v}");
         }
     }
@@ -138,7 +138,7 @@ fn check_common(label: &str, h: &axum::http::HeaderMap) {
 #[tokio::test]
 async fn every_route_class_carries_the_full_security_header_set() {
     let dir = web_setup("ph2r_headers");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let sess = login(&app, "alice", PW, "10.20.0.1").await;
     let cookie = cookie_header(&sess);
     let mcp = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
@@ -148,8 +148,8 @@ async fn every_route_class_carries_the_full_security_header_set() {
         ("GET", "/skill.md", vec![], ""),
         ("GET", "/agents.md", vec![], ""),
         ("GET", "/login", vec![], ""),
-        ("GET", "/static/shelf.css", vec![], ""),
-        ("GET", "/.well-known/shelf", vec![], ""),
+        ("GET", "/static/vault.css", vec![], ""),
+        ("GET", "/.well-known/vault", vec![], ""),
         ("GET", "/view/", vec![cookie.clone()], ""),
         ("GET", "/view/projects/a.md", vec![cookie.clone()], ""),
         ("GET", "/view/projects/nope.md", vec![cookie.clone()], ""),
@@ -198,7 +198,7 @@ async fn every_route_class_carries_the_full_security_header_set() {
 #[tokio::test]
 async fn real_server_answers_without_a_server_header_and_hsts_follows_public_https() {
     let dir = web_setup("ph2r_real");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let addr = spawn_server(app).await;
     let reply = raw_exchange(addr, "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".into(), 0, false).await;
     let lower = reply.to_ascii_lowercase();
@@ -208,9 +208,9 @@ async fn real_server_answers_without_a_server_header_and_hsts_follows_public_htt
     assert!(!lower.contains("strict-transport-security"), "plain http: {reply}");
 
     let dir = web_setup("ph2r_hsts");
-    let t = fs::read_to_string(dir.join("shelf.toml")).unwrap();
-    fs::write(dir.join("shelf.toml"), format!("public_https = true\n{t}")).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    let t = fs::read_to_string(dir.join("vault.toml")).unwrap();
+    fs::write(dir.join("vault.toml"), format!("public_https = true\n{t}")).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for uri in ["/healthz", "/login", "/no-such-route", "/v1/peer/handshake"] {
         let m = if uri.starts_with("/v1") { "POST" } else { "GET" };
         let r = send(&app, m, uri, &[], "").await;
@@ -222,7 +222,7 @@ async fn real_server_answers_without_a_server_header_and_hsts_follows_public_htt
 
 fn assert_clean(label: &str, dir: &std::path::Path, body: &str) {
     let dir_s = dir.to_string_lossy().to_string();
-    let mut bad = vec![dir_s.as_str(), "/srv/work/", "/srv/shelf", "/srv/project", "/tmp/", "src/", "shelf.toml", "[[users]]", "[[tokens]]", "password_hash", "sha256 =", "trust_proxy", "panicked", "RUST_BACKTRACE", "os error", ".rs:"];
+    let mut bad = vec![dir_s.as_str(), "/srv/work/", "/srv/vault", "/srv/project", "/tmp/", "src/", "vault.toml", "[[users]]", "[[tokens]]", "password_hash", "sha256 =", "trust_proxy", "panicked", "RUST_BACKTRACE", "os error", ".rs:"];
     bad.retain(|b| !b.is_empty());
     for b in bad {
         assert!(!body.contains(b), "{label}: body leaks {b:?}: {body}");
@@ -232,7 +232,7 @@ fn assert_clean(label: &str, dir: &std::path::Path, body: &str) {
 #[tokio::test]
 async fn fuzzed_error_paths_show_no_absolute_path_and_no_toml() {
     let dir = web_setup("ph2r_fuzz");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let sess = login(&app, "alice", PW, "10.20.0.2").await;
     let cookie = cookie_header(&sess);
     let json_h = || vec![("authorization", format!("Bearer {ALICE}").into_bytes()), ("content-type", b"application/json".to_vec())];
@@ -244,7 +244,7 @@ async fn fuzzed_error_paths_show_no_absolute_path_and_no_toml() {
     bodies.push(("invalid utf-8".into(), vec![b'{', b'"', 0xff, 0xfe, 0xc0, 0x80, b'"', b'}']));
     bodies.push(("only 0xff".into(), vec![0xff; 64]));
     bodies.push(("deep nesting".into(), format!("{}{}", "[".repeat(5000), "]".repeat(5000)).into_bytes()));
-    let bad_paths = ["../etc/passwd", "/etc/passwd", "projects/../../etc/passwd", "projects/a.md/", "a\\b", "a\u{0}b", "projects//a.md", ".shelf/x", "projects/.trash/x", "C:\\x", "~root", &"p/".repeat(3000), "\u{202e}x", "projects/\u{ff}"];
+    let bad_paths = ["../etc/passwd", "/etc/passwd", "projects/../../etc/passwd", "projects/a.md/", "a\\b", "a\u{0}b", "projects//a.md", ".vault/x", "projects/.trash/x", "C:\\x", "~root", &"p/".repeat(3000), "\u{202e}x", "projects/\u{ff}"];
     for p in bad_paths {
         let esc = serde_json::to_string(p).unwrap();
         bodies.push((format!("path {p:.20?}"), format!("{{\"path\":{esc},\"content\":\"x\",\"q\":\"x\",\"folder\":{esc},\"to\":{esc},\"from\":{esc}}}").into_bytes()));
@@ -281,9 +281,9 @@ async fn fuzzed_error_paths_show_no_absolute_path_and_no_toml() {
 
     // GET routes with odd paths and queries, with and without a session.
     let gets = [
-        "/view/%ff", "/view/..%2f..%2fetc%2fpasswd", "/view/%2e%2e/%2e%2e/etc/passwd", "/view/projects/a.md%00", "/view/projects/\u{ff}", "/view/../shelf.toml",
-        "/view/shelf.toml", "/view/projects/a.md?share=%ff", "/view/projects/a.md?share=", "/view/projects/a.md?raw=%ff", "/search?q=%ff", "/search?q=", "/search", "/search?q=a&folder=../..",
-        "/search?folder=%2Fetc", "/account?x=%ff", "/login?next=%ff", "/login?next=//evil", "/static/..%2fshelf.toml", "/.well-known/shelf?x=%ff",
+        "/view/%ff", "/view/..%2f..%2fetc%2fpasswd", "/view/%2e%2e/%2e%2e/etc/passwd", "/view/projects/a.md%00", "/view/projects/\u{ff}", "/view/../vault.toml",
+        "/view/vault.toml", "/view/projects/a.md?share=%ff", "/view/projects/a.md?share=", "/view/projects/a.md?raw=%ff", "/search?q=%ff", "/search?q=", "/search", "/search?q=a&folder=../..",
+        "/search?folder=%2Fetc", "/account?x=%ff", "/login?next=%ff", "/login?next=//evil", "/static/..%2fvault.toml", "/.well-known/vault?x=%ff",
     ];
     for uri in gets {
         for hdrs in [vec![], vec![cookie.clone()]] {
@@ -300,7 +300,7 @@ async fn fuzzed_error_paths_show_no_absolute_path_and_no_toml() {
         ("authorization", b"Bearer ".to_vec()),
         ("authorization", b"Basic Zm9vOmJhcg==".to_vec()),
         ("cookie", vec![b's', b'h', b'e', b'l', b'f', b'_', b's', b'=', 0xff]),
-        ("cookie", b"shelf_session=;;;==".to_vec()),
+        ("cookie", b"vault_session=;;;==".to_vec()),
         ("x-forwarded-for", vec![0xff, 0xff]),
         ("x-forwarded-for", b"::::,999.1.1.1,,".to_vec()),
         ("host", vec![0xfe]),
@@ -315,7 +315,7 @@ async fn fuzzed_error_paths_show_no_absolute_path_and_no_toml() {
     }
 
     // Forms with bad bytes.
-    let (st, _, text) = send_bytes(&app, "POST", "/login", &[("content-type", b"application/x-www-form-urlencoded".to_vec()), ("cookie", format!("shelf_csrf={CSRF}").into_bytes())], b"username=%ff&password=%c0%80&csrf=x".to_vec()).await;
+    let (st, _, text) = send_bytes(&app, "POST", "/login", &[("content-type", b"application/x-www-form-urlencoded".to_vec()), ("cookie", format!("vault_csrf={CSRF}").into_bytes())], b"username=%ff&password=%c0%80&csrf=x".to_vec()).await;
     assert_ne!(st, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
     assert_clean("login bytes", &dir, &text);
     for body in ["not a form", "username", "a=b&&&&=", "%zz=%zz"] {
@@ -325,8 +325,8 @@ async fn fuzzed_error_paths_show_no_absolute_path_and_no_toml() {
     }
 
     // A broken config must not show its text either (everything is denied).
-    fs::write(dir.join("shelf.toml"), "secret_marker = = \n[[users]\nname = \"zedq9\"\npassword_hash = \"$argon2id$leakme\"\n").unwrap();
-    for (m, uri) in [("POST", "/api/whoami"), ("POST", "/mcp"), ("GET", "/view/projects/a.md"), ("GET", "/login"), ("POST", "/v1/peer/handshake"), ("GET", "/v1/admin/peers"), ("GET", "/.well-known/shelf")] {
+    fs::write(dir.join("vault.toml"), "secret_marker = = \n[[users]\nname = \"zedq9\"\npassword_hash = \"$argon2id$leakme\"\n").unwrap();
+    for (m, uri) in [("POST", "/api/whoami"), ("POST", "/mcp"), ("GET", "/view/projects/a.md"), ("GET", "/login"), ("POST", "/v1/peer/handshake"), ("GET", "/v1/admin/peers"), ("GET", "/.well-known/vault")] {
         let r = send(&app, m, uri, &[bearer()], "{}").await;
         assert_clean(&format!("broken config {uri}"), &dir, &r.body);
         assert!(!r.body.contains("secret_marker") && !r.body.contains("leakme") && !r.body.contains("zedq9"), "{uri}: {}", r.body);
@@ -336,7 +336,7 @@ async fn fuzzed_error_paths_show_no_absolute_path_and_no_toml() {
 #[tokio::test]
 async fn huge_headers_and_malformed_requests_get_a_clean_answer_or_a_close() {
     let dir = web_setup("ph2r_hugehdr");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let addr = spawn_server(app).await;
     let big = "a".repeat(100 * 1024);
     let many: String = (0..2000).map(|i| format!("X-H{i}: v\r\n")).collect();
@@ -376,7 +376,7 @@ fn assert_json_413(label: &str, reply: &str) {
 #[tokio::test]
 async fn body_over_the_limit_gets_a_json_too_large_answer() {
     let dir = web_setup("ph2r_413");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let addr = spawn_server(app).await;
     let auth = format!("Authorization: Bearer {ALICE}\r\nContent-Type: application/json\r\n");
     let cases: Vec<(&str, &str, usize)> = vec![
@@ -409,7 +409,7 @@ async fn body_over_the_limit_gets_a_json_too_large_answer() {
 #[tokio::test]
 async fn oversize_body_in_process_is_json_too_large_with_security_headers() {
     let dir = web_setup("ph2r_413b");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let r = send(&app, "POST", "/login", &form_headers(vec![]), &"u".repeat(300_000)).await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
     let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();

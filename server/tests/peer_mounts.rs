@@ -17,7 +17,7 @@ use axum::{
     Router,
 };
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::{hash_token, Access},
     peer::{identity::Identity, mounts, ops::PeerGrants, registry::Registry},
     util,
@@ -39,7 +39,7 @@ struct Pair {
 }
 
 fn tmp(label: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-mounts-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-mounts-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -66,7 +66,7 @@ async fn pair(label: &str, grant_access: Access) -> Pair {
         fs::create_dir_all(f.parent().unwrap()).unwrap();
         fs::write(f, text).unwrap();
     }
-    fs::write(owner_dir.join("shelf.toml"), "[peer]\nallow_http_loopback = true\n").unwrap();
+    fs::write(owner_dir.join("vault.toml"), "[peer]\nallow_http_loopback = true\n").unwrap();
     // The owner knows the grantee's server (by the key its data dir will load) and grants a folder.
     let now = util::now_secs();
     let grantee_id = Identity::load_or_create(&grantee_dir).unwrap();
@@ -77,11 +77,11 @@ async fn pair(label: &str, grant_access: Access) -> Pair {
     let mut g = PeerGrants::load(&owner_dir).unwrap();
     g.add(SAM, "projects/demo", grant_access, "root", now, None).unwrap();
     g.save(&owner_dir).unwrap();
-    let owner_host = serve(shelf::http::app(&owner_dir).unwrap()).await;
+    let owner_host = serve(vault::http::app(&owner_dir).unwrap()).await;
 
     // The grantee: user sam, three agent tokens, the owner as active peer `bob`.
     fs::write(
-        grantee_dir.join("shelf.toml"),
+        grantee_dir.join("vault.toml"),
         format!(
             r#"[peer]
 allow_http_loopback = true
@@ -125,7 +125,7 @@ grants = [{{ folder = "", access = "read" }}]
     reg.approve("old.example", "test", now - 90).unwrap();
     reg.revoke("old.example").unwrap();
     reg.save(&grantee_dir).unwrap();
-    let grantee = shelf::http::app(&grantee_dir).unwrap();
+    let grantee = vault::http::app(&grantee_dir).unwrap();
     Pair { owner_dir, owner_host, grantee_dir, grantee }
 }
 

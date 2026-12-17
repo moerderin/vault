@@ -11,7 +11,7 @@ use std::{
 
 use axum::{body::Body, http::Request, Router};
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::{hash_token, Config},
     peer::{
         identity::Identity,
@@ -40,14 +40,14 @@ fn a_key() -> Identity {
 /// A server whose `[peer] host` is its own address (`configured`), or unset. A pending record for
 /// A is already in its registry.
 async fn srv(label: &str, configured: bool) -> Srv {
-    let dir = std::env::temp_dir().join(format!("shelf-authority-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("vault-authority-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let peer_host = if configured { format!("host = \"{host}\"\n") } else { String::new() };
     fs::write(
-        dir.join("shelf.toml"),
+        dir.join("vault.toml"),
         format!(
             "[peer]\nallow_http_loopback = true\n{peer_host}\n[[users]]\nname = \"root\"\nrole = \"admin\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\n[[tokens]]\nlabel = \"root\"\nuser = \"root\"\nsha256 = \"{}\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n",
             hash_token(ADMIN)
@@ -57,7 +57,7 @@ async fn srv(label: &str, configured: bool) -> Srv {
     let mut reg = Registry::default();
     reg.add_pending(A, &a_key().public_b64(), None, &[], util::now_secs() - 10).unwrap();
     reg.save(&dir).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let serve = app.clone();
     tokio::spawn(async move {
         axum::serve(listener, serve.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
@@ -81,7 +81,7 @@ impl Srv {
 /// A signed pairing request, as A would send it to `signed_for` (the authority it signs).
 fn signed(path: &str, body: &Value, signed_for: &str, nonce: &str) -> (Vec<(String, String)>, String) {
     let raw = body.to_string();
-    let h = sig::sign_shelf_request(a_key().signing_key(), A, "POST", signed_for, path, None, raw.as_bytes(), None, util::now_secs(), nonce).unwrap();
+    let h = sig::sign_vault_request(a_key().signing_key(), A, "POST", signed_for, path, None, raw.as_bytes(), None, util::now_secs(), nonce).unwrap();
     (
         vec![
             ("content-digest".into(), h.content_digest),
@@ -109,7 +109,7 @@ fn reason(v: &Value) -> &str {
 async fn established_captured_for_one_server_is_refused_by_a_third() {
     let b = srv("b", true).await;
     let c = srv("c", true).await;
-    let body = json!({"protocol": "shelf/1", "server": A});
+    let body = json!({"protocol": "vault/1", "server": A});
     // A signs `established` for B.
     let (headers, raw) = signed("/v1/peer/established", &body, &b.host, "est-nonce-1");
     // The attacker replays it to C, setting Host to B's name so the signature verifies.
@@ -134,10 +134,10 @@ async fn handshake_captured_for_one_server_is_refused_by_a_third_before_the_invi
     let c = srv("c", true).await;
     // C holds an open invite; the replayed handshake names its nonce.
     let mut reg = Registry::load(&c.dir).unwrap();
-    let nonce = reg.create_invite_with(util::now_secs(), shelf::peer::registry::InviteExpiry::TwentyFourHours);
+    let nonce = reg.create_invite_with(util::now_secs(), vault::peer::registry::InviteExpiry::TwentyFourHours);
     reg.save(&c.dir).unwrap();
     let k = a_key();
-    let body = json!({"protocol": "shelf/1", "server": A, "public": k.public_b64(), "fingerprint": k.fingerprint(), "invite_nonce": nonce});
+    let body = json!({"protocol": "vault/1", "server": A, "public": k.public_b64(), "fingerprint": k.fingerprint(), "invite_nonce": nonce});
     let (headers, raw) = signed("/v1/peer/handshake", &body, &b.host, "hs-nonce-1");
     let (s, v) = deliver(&c, "/v1/peer/handshake", &headers, &raw, &b.host).await;
     assert_eq!((s, reason(&v)), (401, "authority_mismatch"), "{v}");
@@ -150,7 +150,7 @@ async fn without_peer_host_the_host_header_is_trusted_documented_limit() {
     // setting exists; the test pins the documented fallback.
     let b = srv("b", false).await;
     let c = srv("c", false).await;
-    let (headers, raw) = signed("/v1/peer/established", &json!({"protocol": "shelf/1", "server": A}), &b.host, "est-nonce-2");
+    let (headers, raw) = signed("/v1/peer/established", &json!({"protocol": "vault/1", "server": A}), &b.host, "est-nonce-2");
     let (s, v) = deliver(&c, "/v1/peer/established", &headers, &raw, &b.host).await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(c.status_of_a(), PeerStatus::Active);
@@ -162,7 +162,7 @@ async fn peer_host_setting_is_validated_round_trips_and_names_the_server() {
     let c = Config::parse("[peer]\nhost = \"Host-B.Example\"\n").unwrap();
     assert_eq!(c.peer_host.as_deref(), Some("host-b.example"));
     assert!(!c.allow_http_loopback);
-    let p = std::env::temp_dir().join(format!("shelf-authority-cfg-{}.toml", std::process::id()));
+    let p = std::env::temp_dir().join(format!("vault-authority-cfg-{}.toml", std::process::id()));
     c.save(&p).unwrap();
     assert_eq!(Config::load(&p).unwrap().peer_host.as_deref(), Some("host-b.example"));
     let _ = fs::remove_file(&p);

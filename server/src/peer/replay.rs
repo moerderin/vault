@@ -12,7 +12,7 @@ use std::{
     sync::Mutex,
 };
 
-use crate::error::{Result, ShelfError};
+use crate::error::{Result, VaultError};
 
 /// Seconds an entry outlives the signature's `expires` (covers clock skew).
 pub const SKEW_SECS: u64 = 30;
@@ -69,13 +69,13 @@ impl ReplayCache {
         prune(&mut g, now);
         let key = (keyid.to_string(), nonce.to_string());
         if g.seen.contains(&key) {
-            return Err(ShelfError::replayed("this nonce was already used").with_peer(peer));
+            return Err(VaultError::replayed("this nonce was already used").with_peer(peer));
         }
         if g.per_peer.get(peer).copied().unwrap_or(0) >= self.per_peer_cap {
-            return Err(ShelfError::rate_limited(1, "too many recent requests from this peer").with_peer(peer));
+            return Err(VaultError::rate_limited(1, "too many recent requests from this peer").with_peer(peer));
         }
         if g.seen.len() >= self.total_cap {
-            return Err(ShelfError::overloaded("replay cache is full; refusing requests it cannot check"));
+            return Err(VaultError::overloaded("replay cache is full; refusing requests it cannot check"));
         }
         let until = sig_expires.saturating_add(SKEW_SECS);
         g.by_expiry.push(Reverse((until, peer.to_string(), key.0.clone(), key.1.clone())));

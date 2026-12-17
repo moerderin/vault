@@ -6,8 +6,8 @@ use common::{login, send, web_setup, Resp, CSRF, PW};
 use serde_json::json;
 
 fn add_user(dir: &std::path::Path, name: &str, grants: &str) {
-    let h = shelf::auth::hash_password(PW).unwrap();
-    let p = dir.join("shelf.toml");
+    let h = vault::auth::hash_password(PW).unwrap();
+    let p = dir.join("vault.toml");
     let t = std::fs::read_to_string(&p).unwrap();
     std::fs::write(&p, format!("{t}\n[[users]]\nname = \"{name}\"\npassword_hash = \"{h}\"\ngrants = [{grants}]\n")).unwrap();
 }
@@ -15,7 +15,7 @@ fn add_user(dir: &std::path::Path, name: &str, grants: &str) {
 fn hdrs(session: &str, ip: &str) -> Vec<(&'static str, String)> {
     vec![
         ("content-type", "application/x-www-form-urlencoded".to_string()),
-        ("cookie", format!("shelf_csrf={CSRF}; {session}")),
+        ("cookie", format!("vault_csrf={CSRF}; {session}")),
         ("x-forwarded-for", ip.to_string()),
     ]
 }
@@ -33,7 +33,7 @@ async fn create(app: &Router, session: &str, ip: &str, body: &str) -> Resp {
 }
 
 fn token_in(r: &Resp) -> String {
-    let i = r.body.find("shelf_at_").unwrap_or_else(|| panic!("no token in {}", r.body));
+    let i = r.body.find("vault_at_").unwrap_or_else(|| panic!("no token in {}", r.body));
     r.body[i..].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).next().unwrap().to_string()
 }
 
@@ -44,11 +44,11 @@ async fn api(app: &Router, token: &str, op: &str, body: serde_json::Value) -> Re
 #[tokio::test]
 async fn create_needs_session_csrf_and_password() {
     let dir = web_setup("wt_gate");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let a = login(&app, "alice", PW, "10.20.0.1").await;
     let ok_body = create_body("laptop", &["projects"], "read", "30d", PW);
     // No session: sent to login, nothing stored.
-    let r = send(&app, "POST", "/account/tokens", &[("content-type", "application/x-www-form-urlencoded".into()), ("cookie", format!("shelf_csrf={CSRF}"))], &ok_body).await;
+    let r = send(&app, "POST", "/account/tokens", &[("content-type", "application/x-www-form-urlencoded".into()), ("cookie", format!("vault_csrf={CSRF}"))], &ok_body).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert!(r.header("location").starts_with("/login"));
     // Wrong CSRF.
@@ -60,9 +60,9 @@ async fn create_needs_session_csrf_and_password() {
     let r = create(&app, &a, "10.20.0.1", &create_body("laptop", &["projects"], "read", "30d", "")).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     // A bearer token is not a session.
-    let r = send(&app, "POST", "/account/tokens", &[("authorization", format!("Bearer {}", common::ALICE)), ("content-type", "application/x-www-form-urlencoded".into()), ("cookie", format!("shelf_csrf={CSRF}"))], &ok_body).await;
+    let r = send(&app, "POST", "/account/tokens", &[("authorization", format!("Bearer {}", common::ALICE)), ("content-type", "application/x-www-form-urlencoded".into()), ("cookie", format!("vault_csrf={CSRF}"))], &ok_body).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
-    let cfg = shelf::config::Config::load(&dir.join("shelf.toml")).unwrap();
+    let cfg = vault::config::Config::load(&dir.join("vault.toml")).unwrap();
     assert_eq!(cfg.tokens.len(), 2, "only the two fixture tokens exist");
     // Right password works.
     let r = create(&app, &a, "10.20.0.1", &ok_body).await;
@@ -73,14 +73,14 @@ async fn create_needs_session_csrf_and_password() {
 async fn token_shown_once_works_over_api_and_mcp_and_stays_in_scope() {
     let dir = web_setup("wt_scope");
     add_user(&dir, "wtdave", r#"{ folder = "projects", access = "readwrite" }, { folder = "shared", access = "read" }"#);
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let s = login(&app, "wtdave", PW, "10.21.0.1").await;
     let r = create(&app, &s, "10.21.0.1", &create_body("agent%2Bone", &["projects"], "read", "90d", PW)).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "plus sign is not a label character: {}", r.body);
     let r = create(&app, &s, "10.21.0.1", &create_body("agent%20one", &["projects"], "read", "90d", PW)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.header("cache-control").contains("no-store"));
-    assert!(!r.header("location").contains("shelf_at_"));
+    assert!(!r.header("location").contains("vault_at_"));
     let token = token_in(&r);
     assert!(r.body.contains("Copy it now"));
 
@@ -102,15 +102,15 @@ async fn token_shown_once_works_over_api_and_mcp_and_stays_in_scope() {
     assert!(!m.body.contains("bee body"), "{}", m.body);
 
     // Stored: only a hash, under a web/ label, with created and expiry; the CLI lists it.
-    let text = std::fs::read_to_string(dir.join("shelf.toml")).unwrap();
+    let text = std::fs::read_to_string(dir.join("vault.toml")).unwrap();
     assert!(!text.contains(&token));
-    let cfg = shelf::config::Config::load(&dir.join("shelf.toml")).unwrap();
+    let cfg = vault::config::Config::load(&dir.join("vault.toml")).unwrap();
     let t = cfg.tokens.iter().find(|t| t.label == "web/wtdave/agent one").expect("stored under web/<user>/<label>");
     assert_eq!(t.user, "wtdave");
     assert!(cfg.token_created.contains_key(&t.label));
     let exp = cfg.token_expiry[&t.label];
-    assert!(exp > shelf::config::now_secs() + 89 * 86_400 && exp < shelf::config::now_secs() + 91 * 86_400);
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_shelf")).args(["list-tokens", "--user", "wtdave", "--data"]).arg(&dir).output().unwrap();
+    assert!(exp > vault::config::now_secs() + 89 * 86_400 && exp < vault::config::now_secs() + 91 * 86_400);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_vault")).args(["list-tokens", "--user", "wtdave", "--data"]).arg(&dir).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("web/wtdave/agent one"));
 
     // Listing never shows the token, hash or other users' tokens; no-expiry option works.
@@ -120,7 +120,7 @@ async fn token_shown_once_works_over_api_and_mcp_and_stays_in_scope() {
     assert!(!page.body.contains(&token) && !page.body.contains(&t.sha256) && !page.body.contains("alice-rw"));
     let r = create(&app, &s, "10.21.0.1", &create_body("forever", &["shared"], "read", "never", PW)).await;
     assert_eq!(r.status, StatusCode::OK);
-    let cfg = shelf::config::Config::load(&dir.join("shelf.toml")).unwrap();
+    let cfg = vault::config::Config::load(&dir.join("vault.toml")).unwrap();
     assert!(!cfg.token_expiry.contains_key("web/wtdave/forever"));
     // Unknown expiry is refused with the list of options.
     let r = create(&app, &s, "10.21.0.1", &create_body("odd", &["shared"], "read", "42d", PW)).await;
@@ -140,13 +140,13 @@ async fn token_shown_once_works_over_api_and_mcp_and_stays_in_scope() {
 #[tokio::test]
 async fn scope_cannot_exceed_the_users_grants() {
     let dir = web_setup("wt_exceed");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     // bob: read on shared only.
     let b = login(&app, "bob", PW, "10.22.0.1").await;
     for (folders, access) in [(vec!["shared"], "readwrite"), (vec!["projects"], "read"), (vec!["/"], "read"), (vec!["shared", "secret"], "read"), (vec!["shared/../secret"], "read")] {
         let r = create(&app, &b, "10.22.0.1", &create_body("x", &folders, access, "7d", PW)).await;
         assert!(r.status == StatusCode::FORBIDDEN || r.status == StatusCode::BAD_REQUEST, "{folders:?} {access}: {} {}", r.status, r.body);
-        assert!(!r.body.contains("shelf_at_"));
+        assert!(!r.body.contains("vault_at_"));
     }
     // A subfolder of an own grant is allowed.
     let r = create(&app, &b, "10.22.0.1", &create_body("sub", &["shared/deeper"], "read", "7d", PW)).await;
@@ -157,7 +157,7 @@ async fn scope_cannot_exceed_the_users_grants() {
     assert!(page.body.contains("nothing a token could open") && !page.body.contains("name=\"folder\""));
     let r = create(&app, &c, "10.22.0.2", &create_body("x", &["projects"], "read", "7d", PW)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let cfg = shelf::config::Config::load(&dir.join("shelf.toml")).unwrap();
+    let cfg = vault::config::Config::load(&dir.join("vault.toml")).unwrap();
     assert_eq!(cfg.tokens.len(), 3);
 }
 
@@ -165,7 +165,7 @@ async fn scope_cannot_exceed_the_users_grants() {
 async fn limited_user_sees_only_his_folders_in_the_picker() {
     let dir = web_setup("wt_picker");
     add_user(&dir, "wtnick", r#"{ folder = "shared/nick", access = "readwrite" }"#);
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let n = login(&app, "wtnick", PW, "10.23.0.1").await;
     let page = send(&app, "GET", "/account", &[common::cookie_header(&n)], "").await;
     assert_eq!(page.status, StatusCode::OK);
@@ -186,7 +186,7 @@ async fn limited_user_sees_only_his_folders_in_the_picker() {
 #[tokio::test]
 async fn revoke_needs_csrf_only_and_only_own_tokens() {
     let dir = web_setup("wt_revoke");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let a = login(&app, "alice", PW, "10.24.0.1").await;
     let b = login(&app, "bob", PW, "10.24.0.2").await;
     let r = create(&app, &a, "10.24.0.1", &create_body("tmp", &["projects"], "read", "7d", PW)).await;
@@ -195,7 +195,7 @@ async fn revoke_needs_csrf_only_and_only_own_tokens() {
     let rev = |label: &str, csrf: &str| format!("csrf={csrf}&label={label}");
     // Wrong CSRF and no session change nothing.
     assert_eq!(send(&app, "POST", "/account/tokens/revoke", &hdrs(&a, "10.24.0.1"), &rev("web%2Falice%2Ftmp", "bad")).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(send(&app, "POST", "/account/tokens/revoke", &[("content-type", "application/x-www-form-urlencoded".into()), ("cookie", format!("shelf_csrf={CSRF}"))], &rev("web%2Falice%2Ftmp", CSRF)).await.status, StatusCode::SEE_OTHER);
+    assert_eq!(send(&app, "POST", "/account/tokens/revoke", &[("content-type", "application/x-www-form-urlencoded".into()), ("cookie", format!("vault_csrf={CSRF}"))], &rev("web%2Falice%2Ftmp", CSRF)).await.status, StatusCode::SEE_OTHER);
     // Another user cannot revoke it (or learn it exists).
     let r = send(&app, "POST", "/account/tokens/revoke", &hdrs(&b, "10.24.0.2"), &rev("web%2Falice%2Ftmp", CSRF)).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
@@ -205,12 +205,12 @@ async fn revoke_needs_csrf_only_and_only_own_tokens() {
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.header("location"), "/account?revoked=1");
     assert_ne!(api(&app, &token, "read", json!({"path": "projects/a.md"})).await.status, StatusCode::OK);
-    let cfg = shelf::config::Config::load(&dir.join("shelf.toml")).unwrap();
+    let cfg = vault::config::Config::load(&dir.join("vault.toml")).unwrap();
     assert!(cfg.tokens.iter().all(|t| t.label != "web/alice/tmp") && !cfg.token_expiry.contains_key("web/alice/tmp"));
     // Own CLI-made token can be revoked from the page too; the CLI can revoke web tokens.
     let r = create(&app, &a, "10.24.0.1", &create_body("viacli", &["projects"], "read", "7d", PW)).await;
     assert_eq!(r.status, StatusCode::OK);
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_shelf")).args(["revoke-token", "web/alice/viacli", "--data"]).arg(&dir).output().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_vault")).args(["revoke-token", "web/alice/viacli", "--data"]).arg(&dir).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let r = send(&app, "POST", "/account/tokens/revoke", &hdrs(&a, "10.24.0.1"), &rev("alice-rw", CSRF)).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
@@ -224,13 +224,13 @@ async fn cap_and_rate_limit() {
     // Cap: 20 unexpired tokens per user (CLI-made ones count; expired ones do not).
     let dir = web_setup("wt_cap");
     add_user(&dir, "wtcap", r#"{ folder = "projects", access = "read" }"#);
-    let mut t = std::fs::read_to_string(dir.join("shelf.toml")).unwrap();
+    let mut t = std::fs::read_to_string(dir.join("vault.toml")).unwrap();
     for i in 0..20 {
         let exp = if i == 0 { "expires_at = 1\n" } else { "" };
-        t.push_str(&format!("\n[[tokens]]\nlabel = \"seed{i}\"\nuser = \"wtcap\"\nsha256 = \"{}\"\n{exp}grants = [{{ folder = \"projects\", access = \"read\" }}]\n", shelf::config::hash_token(&format!("seed-token-number-{i:04}-xxxxxxxxxxxxxxxx"))));
+        t.push_str(&format!("\n[[tokens]]\nlabel = \"seed{i}\"\nuser = \"wtcap\"\nsha256 = \"{}\"\n{exp}grants = [{{ folder = \"projects\", access = \"read\" }}]\n", vault::config::hash_token(&format!("seed-token-number-{i:04}-xxxxxxxxxxxxxxxx"))));
     }
-    std::fs::write(dir.join("shelf.toml"), t).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    std::fs::write(dir.join("vault.toml"), t).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let s = login(&app, "wtcap", PW, "10.25.0.1").await;
     let r = create(&app, &s, "10.25.0.1", &create_body("one", &["projects"], "read", "7d", PW)).await;
     assert_eq!(r.status, StatusCode::OK, "19 unexpired + this one = 20: {}", r.body);
@@ -241,7 +241,7 @@ async fn cap_and_rate_limit() {
     // Rate: 10 creations per hour per user.
     let dir = web_setup("wt_rate");
     add_user(&dir, "wtrate", r#"{ folder = "projects", access = "read" }"#);
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let s = login(&app, "wtrate", PW, "10.26.0.1").await;
     for i in 0..10 {
         let r = create(&app, &s, "10.26.0.1", &create_body(&format!("r{i}"), &["projects"], "read", "7d", PW)).await;
@@ -253,13 +253,13 @@ async fn cap_and_rate_limit() {
     }
     let r = create(&app, &s, "10.26.0.1", &create_body("r10", &["projects"], "read", "7d", PW)).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
-    assert!(!r.body.contains("shelf_at_"));
+    assert!(!r.body.contains("vault_at_"));
 }
 
 #[tokio::test]
 async fn wrong_password_guesses_are_throttled() {
     let dir = web_setup("wt_throttle");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let s = login(&app, "bob", PW, "10.27.0.1").await;
     let mut last = StatusCode::OK;
     for _ in 0..8 {

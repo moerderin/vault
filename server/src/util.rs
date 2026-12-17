@@ -328,3 +328,31 @@ pub fn stamp_trusted(cached: Option<FileStamp>, current: Option<FileStamp>, load
         Some(s) => (s.mtime.0.max(s.ctime.0).max(0) as u64).saturating_add(STAMP_RACY_SECS) <= loaded_at,
     }
 }
+
+// ---- test fault injection ----------------------------------------------------------------------
+
+static FAULTS: std::sync::Mutex<Vec<(std::path::PathBuf, &'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Test hook: make the next `times` saves of `what` (`"invites"` or `"config"`) in `dir` fail.
+/// Keyed by directory, so tests running in parallel in one process do not disturb each other.
+/// Never armed outside tests; the check costs one uncontended mutex lock per save.
+#[doc(hidden)]
+pub fn fault_arm(dir: &std::path::Path, what: &'static str, times: u32) {
+    let mut f = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+    f.retain(|(d, w, _)| !(d == dir && *w == what));
+    if times > 0 {
+        f.push((dir.to_path_buf(), what, times));
+    }
+}
+
+/// True (and counts one use) when a fault is armed for this save.
+pub(crate) fn fault_hit(dir: &std::path::Path, what: &str) -> bool {
+    let mut f = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+    match f.iter_mut().find(|(d, w, n)| d == dir && *w == what && *n > 0) {
+        Some(e) => {
+            e.2 -= 1;
+            true
+        }
+        None => false,
+    }
+}

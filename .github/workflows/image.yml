@@ -1,4 +1,4 @@
-# Builds, tests and publishes the Shelf container image to ghcr.io/selbereth/shelf.
+# Builds, tests and publishes the Vault container image to ghcr.io/selbereth/vault.
 # UNTESTED until its first run: written without a Docker CLI. Expect to fix small things on run 1.
 #
 # Order: unit tests -> build image locally -> container smoke test -> push (only on main and v* tags).
@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  IMAGE: ghcr.io/selbereth/shelf
+  IMAGE: ghcr.io/selbereth/vault
 
 jobs:
   test:
@@ -59,46 +59,46 @@ jobs:
           context: .
           platforms: linux/amd64
           load: true
-          tags: shelf:ci
+          tags: vault:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Smoke test the image
         run: |
           set -eu
-          docker volume create shelf-ci-data
+          docker volume create vault-ci-data
           # Same hardening the example compose file uses: read-only root, tmpfs /tmp, no capabilities.
-          docker run -d --name shelf-ci -p 127.0.0.1:18787:8787 \
-            -v shelf-ci-data:/data --read-only --tmpfs /tmp --cap-drop ALL \
+          docker run -d --name vault-ci -p 127.0.0.1:18787:8787 \
+            -v vault-ci-data:/data --read-only --tmpfs /tmp --cap-drop ALL \
             --security-opt no-new-privileges:true \
-            -e SHELF_HOST=shelf.example.org -e SHELF_TRUST_PROXY=172.18.0.1/32 \
-            shelf:ci
+            -e VAULT_HOST=vault.example.org -e VAULT_TRUST_PROXY=172.18.0.1/32 \
+            vault:ci
           ok=0
           for i in $(seq 1 30); do
-            s=$(docker inspect -f '{{.State.Health.Status}}' shelf-ci)
+            s=$(docker inspect -f '{{.State.Health.Status}}' vault-ci)
             [ "$s" = healthy ] && ok=1 && break
             sleep 3
           done
-          docker logs shelf-ci
-          [ "$ok" = 1 ] || { echo "container never became healthy"; docker inspect -f '{{json .State}}' shelf-ci; docker exec shelf-ci ls -la /data 2>&1 || true; exit 1; }
+          docker logs vault-ci
+          [ "$ok" = 1 ] || { echo "container never became healthy"; docker inspect -f '{{json .State}}' vault-ci; docker exec vault-ci ls -la /data 2>&1 || true; exit 1; }
           curl -fsS http://127.0.0.1:18787/healthz | tee /dev/stderr | grep -q '"ok":true'
           # runs as uid 10001, init wrote the config once, trust_proxy and peer host are in it
-          [ "$(docker exec shelf-ci id -u)" = 10001 ]
-          docker exec shelf-ci grep -q '^trust_proxy = \["172.18.0.1/32"\]' /data/shelf.toml
-          docker exec shelf-ci grep -q 'host = "shelf.example.org"' /data/shelf.toml
-          docker exec shelf-ci sh -c '[ "$(stat -c %a /data/shelf.toml)" = 600 ]'
+          [ "$(docker exec vault-ci id -u)" = 10001 ]
+          docker exec vault-ci grep -q '^trust_proxy = \["172.18.0.1/32"\]' /data/vault.toml
+          docker exec vault-ci grep -q 'host = "vault.example.org"' /data/vault.toml
+          docker exec vault-ci sh -c '[ "$(stat -c %a /data/vault.toml)" = 600 ]'
           # first user over stdin, through docker exec (no tty)
-          printf 'ci-password-123\n' | docker exec -i shelf-ci shelf add-user ci --admin
+          printf 'ci-password-123\n' | docker exec -i vault-ci vault add-user ci --admin
           # restart keeps the config: a second start must not re-init
-          docker restart shelf-ci
+          docker restart vault-ci
           sleep 5
-          docker logs shelf-ci 2>&1 | tail -n 20
+          docker logs vault-ci 2>&1 | tail -n 20
           curl -fsS http://127.0.0.1:18787/healthz >/dev/null
-          docker exec shelf-ci grep -q '^\[\[users\]\]' /data/shelf.toml
+          docker exec vault-ci grep -q '^\[\[users\]\]' /data/vault.toml
           # nothing secret in the container logs
-          if docker logs shelf-ci 2>&1 | grep -q 'ci-password-123'; then echo "password leaked to logs"; exit 1; fi
-          docker rm -f shelf-ci
-          docker volume rm shelf-ci-data
+          if docker logs vault-ci 2>&1 | grep -q 'ci-password-123'; then echo "password leaked to logs"; exit 1; fi
+          docker rm -f vault-ci
+          docker volume rm vault-ci-data
 
       - name: Log in to ghcr.io
         uses: docker/login-action@v3.4.0

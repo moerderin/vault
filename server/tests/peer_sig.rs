@@ -3,7 +3,7 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::SigningKey;
-use shelf::{
+use vault::{
     error::Kind,
     peer::{
         identity::Identity,
@@ -108,7 +108,7 @@ fn rfc9421_b26_published_signature_verifies_and_tampering_breaks_it() {
     assert!(sig::verify(&rfc_msg(), &parsed, &Identity::generate().verifying_key()).is_err());
 }
 
-// ---- Shelf profile ---------------------------------------------------------------------------
+// ---- Vault profile ---------------------------------------------------------------------------
 
 const BODY: &[u8] = br#"{"path":"projects/demo/a.md"}"#;
 const CREATED: u64 = 1_765_600_000;
@@ -121,7 +121,7 @@ struct Signed {
 
 fn signed(acting: Option<&str>, body: &[u8]) -> Signed {
     let id = Identity::generate();
-    let h = sig::sign_shelf_request(
+    let h = sig::sign_vault_request(
         id.signing_key(),
         "host-a.example",
         "POST",
@@ -135,23 +135,23 @@ fn signed(acting: Option<&str>, body: &[u8]) -> Signed {
     )
     .unwrap();
     let mut msg = Msg::new("POST", "host-b.example", "/v1/peer/op/read", Some("a=1&b=2")).with_header("Content-Digest", &h.content_digest);
-    if let Some(u) = &h.shelf_acting_user {
-        msg = msg.with_header("Shelf-Acting-User", u);
+    if let Some(u) = &h.vault_acting_user {
+        msg = msg.with_header("Vault-Acting-User", u);
     }
     let parsed = sig::parse(&h.signed.signature_input, &h.signed.signature, sig::LABEL).unwrap();
     Signed { msg, parsed, key: id }
 }
 
 #[test]
-fn shelf_request_signs_and_verifies_with_the_protocol_component_order() {
+fn vault_request_signs_and_verifies_with_the_protocol_component_order() {
     let s = signed(Some("bob@example.net"), BODY);
     let comps: Vec<&str> = s.parsed.components.iter().map(String::as_str).collect();
-    assert_eq!(comps, ["@method", "@authority", "@path", "@query", "content-digest", "shelf-acting-user"]);
-    sig::validate_shelf(&s.parsed, true).unwrap();
+    assert_eq!(comps, ["@method", "@authority", "@path", "@query", "content-digest", "vault-acting-user"]);
+    sig::validate_vault(&s.parsed, true).unwrap();
     assert_eq!(s.parsed.params.created, Some(CREATED));
     assert_eq!(s.parsed.params.expires, Some(CREATED + 60));
     assert_eq!(s.parsed.params.alg.as_deref(), Some("ed25519"));
-    assert_eq!(s.parsed.params.tag.as_deref(), Some("shelf/1"));
+    assert_eq!(s.parsed.params.tag.as_deref(), Some("vault/1"));
     let keyid = s.parsed.params.keyid.clone().unwrap();
     assert_eq!(keyid, format!("host-a.example:{}", s.key.kid()));
     assert_eq!(sig::split_keyid(&keyid).unwrap(), ("host-a.example", s.key.kid().as_str()));
@@ -161,15 +161,15 @@ fn shelf_request_signs_and_verifies_with_the_protocol_component_order() {
 #[test]
 fn input_header_has_the_documented_shape() {
     let id = Identity::generate();
-    let h = sig::sign_shelf_request(id.signing_key(), "host-a.example", "GET", "h.example", "/x", None, b"", None, CREATED, "n").unwrap();
+    let h = sig::sign_vault_request(id.signing_key(), "host-a.example", "GET", "h.example", "/x", None, b"", None, CREATED, "n").unwrap();
     let want = format!(
-        "shelf=(\"@method\" \"@authority\" \"@path\" \"@query\" \"content-digest\");created={CREATED};expires={};nonce=\"n\";keyid=\"host-a.example:{}\";alg=\"ed25519\";tag=\"shelf/1\"",
+        "vault=(\"@method\" \"@authority\" \"@path\" \"@query\" \"content-digest\");created={CREATED};expires={};nonce=\"n\";keyid=\"host-a.example:{}\";alg=\"ed25519\";tag=\"vault/1\"",
         CREATED + 60,
         id.kid()
     );
     assert_eq!(h.signed.signature_input, want);
-    assert!(h.signed.signature.starts_with("shelf=:") && h.signed.signature.ends_with(':'));
-    assert_eq!(h.shelf_acting_user, None);
+    assert!(h.signed.signature.starts_with("vault=:") && h.signed.signature.ends_with(':'));
+    assert_eq!(h.vault_acting_user, None);
 }
 
 #[test]
@@ -186,12 +186,12 @@ fn empty_get_body_digest_is_the_known_sha256_of_nothing() {
 #[test]
 fn handshake_form_omits_the_acting_user() {
     let s = signed(None, BODY);
-    sig::validate_shelf(&s.parsed, false).unwrap();
-    assert!(sig::validate_shelf(&s.parsed, true).is_err(), "folder operations need shelf-acting-user");
+    sig::validate_vault(&s.parsed, false).unwrap();
+    assert!(sig::validate_vault(&s.parsed, true).is_err(), "folder operations need vault-acting-user");
     sig::verify_request(&s.msg, BODY, &s.parsed, &s.key.verifying_key()).unwrap();
 }
 
-fn assert_bad(r: shelf::error::Result<()>, what: &str) {
+fn assert_bad(r: vault::error::Result<()>, what: &str) {
     let e = r.expect_err(what);
     assert_eq!(e.kind, Kind::BadSignature, "{what}: {}", e.message);
 }
@@ -254,20 +254,20 @@ fn tamper_content_digest_header_and_body() {
 #[test]
 fn tamper_acting_user() {
     let mut s = signed(Some("bob@example.net"), BODY);
-    for h in s.msg.headers.iter_mut().filter(|(k, _)| k == "Shelf-Acting-User") {
+    for h in s.msg.headers.iter_mut().filter(|(k, _)| k == "Vault-Acting-User") {
         h.1 = "admin@host-b.example".into();
     }
-    assert_bad(sig::verify_request(&s.msg, BODY, &s.parsed, &s.key.verifying_key()), "shelf-acting-user");
+    assert_bad(sig::verify_request(&s.msg, BODY, &s.parsed, &s.key.verifying_key()), "vault-acting-user");
     let mut s = signed(Some("bob@example.net"), BODY);
-    s.msg.headers.retain(|(k, _)| k != "Shelf-Acting-User");
-    assert_bad(sig::verify_request(&s.msg, BODY, &s.parsed, &s.key.verifying_key()), "shelf-acting-user removed");
-    assert_eq!(ACTING_USER, "shelf-acting-user");
+    s.msg.headers.retain(|(k, _)| k != "Vault-Acting-User");
+    assert_bad(sig::verify_request(&s.msg, BODY, &s.parsed, &s.key.verifying_key()), "vault-acting-user removed");
+    assert_eq!(ACTING_USER, "vault-acting-user");
 }
 
 #[test]
 fn tamper_signature_parameters_and_key() {
     let id = Identity::generate();
-    let h = sig::sign_shelf_request(id.signing_key(), "host-a.example", "POST", "host-b.example", "/p", None, BODY, None, CREATED, "abc").unwrap();
+    let h = sig::sign_vault_request(id.signing_key(), "host-a.example", "POST", "host-b.example", "/p", None, BODY, None, CREATED, "abc").unwrap();
     let msg = Msg::new("POST", "host-b.example", "/p", None).with_header("content-digest", &h.content_digest);
     let key = id.verifying_key();
     for (from, to) in [
@@ -275,7 +275,7 @@ fn tamper_signature_parameters_and_key() {
         (format!("expires={}", CREATED + 60), format!("expires={}", CREATED + 3600)),
         ("nonce=\"abc\"".to_string(), "nonce=\"abd\"".to_string()),
         ("host-a.example:".to_string(), "other-host.example:".to_string()),
-        ("tag=\"shelf/1\"".to_string(), "tag=\"shelf/2\"".to_string()),
+        ("tag=\"vault/1\"".to_string(), "tag=\"vault/2\"".to_string()),
     ] {
         let altered = h.signed.signature_input.replace(&from, &to);
         assert_ne!(altered, h.signed.signature_input, "{from}");
@@ -286,14 +286,14 @@ fn tamper_signature_parameters_and_key() {
     let altered = h.signed.signature_input.replace(" \"@query\"", "");
     let p = sig::parse(&altered, &h.signed.signature, sig::LABEL).unwrap();
     assert_bad(sig::verify_request(&msg, BODY, &p, &key), "component dropped");
-    assert!(sig::validate_shelf(&p, false).is_err());
+    assert!(sig::validate_vault(&p, false).is_err());
     // A different signer's key does not verify.
     let p = sig::parse(&h.signed.signature_input, &h.signed.signature, sig::LABEL).unwrap();
     assert_bad(sig::verify_request(&msg, BODY, &p, &Identity::generate().verifying_key()), "wrong key");
 }
 
 #[test]
-fn validate_shelf_rejects_off_profile_signatures() {
+fn validate_vault_rejects_off_profile_signatures() {
     let id = Identity::generate();
     let msg = Msg::new("GET", "h.example", "/x", None).with_header("content-digest", &sig::content_digest(b""));
     let keyid = sig::keyid_for("host-a.example", &id.public_bytes());
@@ -311,10 +311,10 @@ fn validate_shelf_rejects_off_profile_signatures() {
             ("nonce", s("n")),
             ("keyid", s(&keyid)),
             ("alg", s("ed25519")),
-            ("tag", s("shelf/1")),
+            ("tag", s("vault/1")),
         ]
     };
-    sig::validate_shelf(&mk(good(), &comps), false).unwrap();
+    sig::validate_vault(&mk(good(), &comps), false).unwrap();
     let swap = |k: &str, v: ParamVal| {
         let mut g = good();
         for e in g.iter_mut().filter(|(n, _)| *n == k) {
@@ -322,38 +322,38 @@ fn validate_shelf_rejects_off_profile_signatures() {
         }
         g
     };
-    assert!(sig::validate_shelf(&mk(swap("alg", s("rsa-pss-sha512")), &comps), false).is_err());
-    assert!(sig::validate_shelf(&mk(swap("tag", s("other")), &comps), false).is_err());
-    assert!(sig::validate_shelf(&mk(swap("expires", ParamVal::Int(100_000)), &comps), false).is_err(), "validity over 60 s");
-    assert!(sig::validate_shelf(&mk(swap("expires", ParamVal::Int(100)), &comps), false).is_err());
-    assert!(sig::validate_shelf(&mk(swap("keyid", s("nocolon")), &comps), false).is_err());
-    assert!(sig::validate_shelf(&mk(swap("nonce", s("")), &comps), false).is_err());
+    assert!(sig::validate_vault(&mk(swap("alg", s("rsa-pss-sha512")), &comps), false).is_err());
+    assert!(sig::validate_vault(&mk(swap("tag", s("other")), &comps), false).is_err());
+    assert!(sig::validate_vault(&mk(swap("expires", ParamVal::Int(100_000)), &comps), false).is_err(), "validity over 60 s");
+    assert!(sig::validate_vault(&mk(swap("expires", ParamVal::Int(100)), &comps), false).is_err());
+    assert!(sig::validate_vault(&mk(swap("keyid", s("nocolon")), &comps), false).is_err());
+    assert!(sig::validate_vault(&mk(swap("nonce", s("")), &comps), false).is_err());
     let mut no_nonce = good();
     no_nonce.retain(|(k, _)| *k != "nonce");
-    assert!(sig::validate_shelf(&mk(no_nonce, &comps), false).is_err());
+    assert!(sig::validate_vault(&mk(no_nonce, &comps), false).is_err());
     // Wrong order or a missing component.
     let reordered = ["@authority", "@method", "@path", "@query", "content-digest"];
-    assert!(sig::validate_shelf(&mk(good(), &reordered), false).is_err());
-    assert!(sig::validate_shelf(&mk(good(), &comps[..4]), false).is_err());
+    assert!(sig::validate_vault(&mk(good(), &reordered), false).is_err());
+    assert!(sig::validate_vault(&mk(good(), &comps[..4]), false).is_err());
 }
 
 #[test]
 fn parser_handles_multiple_labels_and_rejects_garbage() {
     let id = Identity::generate();
-    let h = sig::sign_shelf_request(id.signing_key(), "a.example", "GET", "b.example", "/", None, b"", None, CREATED, "n").unwrap();
+    let h = sig::sign_vault_request(id.signing_key(), "a.example", "GET", "b.example", "/", None, b"", None, CREATED, "n").unwrap();
     let input = format!("other=(\"@method\");created=1, {}", h.signed.signature_input);
     let sigs = format!("other=:AAAA:, {}", h.signed.signature);
     let p = sig::parse(&input, &sigs, sig::LABEL).unwrap();
     assert_eq!(p.components.len(), 5);
     assert!(sig::parse(&input, &sigs, "missing").is_err());
-    for bad_input in ["", "shelf", "shelf=@method", "shelf=(\"@method\";sf)", "shelf=(@method)", "shelf=(\"@method\");created", "shelf=(\"@method\" \"x"] {
+    for bad_input in ["", "vault", "vault=@method", "vault=(\"@method\";sf)", "vault=(@method)", "vault=(\"@method\");created", "vault=(\"@method\" \"x"] {
         let r = sig::parse(bad_input, &h.signed.signature, sig::LABEL);
         if let Ok(p) = &r {
             // `created` with no value is syntactically a boolean; it just is not a usable timestamp.
             assert_eq!(p.params.created, None, "{bad_input}");
         }
     }
-    for bad_sig in ["shelf=AAAA", "shelf=:!!!:", ""] {
+    for bad_sig in ["vault=AAAA", "vault=:!!!:", ""] {
         assert!(sig::parse(&h.signed.signature_input, bad_sig, sig::LABEL).is_err(), "{bad_sig}");
     }
     // Duplicate labels are refused.

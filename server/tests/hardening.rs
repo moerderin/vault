@@ -7,8 +7,8 @@ use axum::{
     http::{header, Request, StatusCode},
 };
 use common::{open, read_raw, seed, setup, token, ALICE};
-use shelf::config::{ct_eq, sha256_hex};
-use shelf::error::Kind;
+use vault::config::{ct_eq, sha256_hex};
+use vault::error::Kind;
 use tower::ServiceExt;
 
 #[test]
@@ -104,7 +104,7 @@ fn non_utf8_note_gives_typed_error_everywhere() {
     // Over HTTP it is a 400 with a typed error, not a 500.
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let app = shelf::http::app(&dir).unwrap();
+        let app = vault::http::app(&dir).unwrap();
         let resp = app
             .oneshot(
                 Request::builder()
@@ -125,7 +125,7 @@ fn broken_or_missing_config_denies_everything_and_recovers() {
     let dir = setup("hard_config_reload");
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let app = shelf::http::app(&dir).unwrap();
+        let app = vault::http::app(&dir).unwrap();
         let call = |app: axum::Router| async move {
             app.oneshot(
                 Request::builder()
@@ -141,24 +141,24 @@ fn broken_or_missing_config_denies_everything_and_recovers() {
         };
         assert_eq!(call(app.clone()).await, StatusCode::OK);
 
-        let good = fs::read_to_string(dir.join("shelf.toml")).unwrap();
+        let good = fs::read_to_string(dir.join("vault.toml")).unwrap();
 
         // Broken TOML: fail closed (security review finding 1), never the last good config.
-        fs::write(dir.join("shelf.toml"), "this is = = not toml [[").unwrap();
+        fs::write(dir.join("vault.toml"), "this is = = not toml [[").unwrap();
         assert_eq!(call(app.clone()).await, StatusCode::UNAUTHORIZED);
 
         // Config file removed: deny-all too.
-        fs::remove_file(dir.join("shelf.toml")).unwrap();
+        fs::remove_file(dir.join("vault.toml")).unwrap();
         assert_eq!(call(app.clone()).await, StatusCode::UNAUTHORIZED);
 
         // Recovery: a valid file works again.
-        fs::write(dir.join("shelf.toml"), &good).unwrap();
+        fs::write(dir.join("vault.toml"), &good).unwrap();
         assert_eq!(call(app.clone()).await, StatusCode::OK);
 
         // A valid config without alice revokes her token at once.
         let other = sha256_hex(b"someone-else");
         fs::write(
-            dir.join("shelf.toml"),
+            dir.join("vault.toml"),
             format!(
                 "[[users]]\nname = \"zed\"\n[[tokens]]\nlabel = \"z\"\nuser = \"zed\"\nsha256 = \"{other}\"\ngrants = []\n"
             ),

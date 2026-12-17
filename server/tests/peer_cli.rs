@@ -1,4 +1,4 @@
-//! F6b: the `shelf peer ...` CLI drives two real servers (127.0.0.1, ephemeral ports, loopback
+//! F6b: the `vault peer ...` CLI drives two real servers (127.0.0.1, ephemeral ports, loopback
 //! http) from nothing to `active`. The CLI runs through `cli::run_with` with scripted stdin.
 //! Temp dirs only; no outward network.
 
@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use shelf::{
+use vault::{
     config::hash_token,
     peer::{
         cli::{run_with, Env},
@@ -29,11 +29,11 @@ struct Srv {
 }
 
 async fn srv(label: &str) -> Srv {
-    let dir = std::env::temp_dir().join(format!("shelf-peercli-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("vault-peercli-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes")).unwrap();
     fs::write(
-        dir.join("shelf.toml"),
+        dir.join("vault.toml"),
         format!(
             "[peer]\nallow_http_loopback = true\n\n[[users]]\nname = \"root\"\nrole = \"admin\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\n[[users]]\nname = \"sam\"\n\n\
              [[tokens]]\nlabel = \"root\"\nuser = \"root\"\nsha256 = \"{}\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n",
@@ -41,7 +41,7 @@ async fn srv(label: &str) -> Srv {
         ),
     )
     .unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
@@ -76,7 +76,7 @@ impl Srv {
 }
 
 fn invite_line(out: &str) -> String {
-    out.lines().find(|l| l.starts_with("shelf-invite-v1.")).expect("invite line in output").to_string()
+    out.lines().find(|l| l.starts_with("vault-invite-v1.")).expect("invite line in output").to_string()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -200,7 +200,7 @@ async fn named_options_unknown_values_and_bad_setup_are_rejected_with_the_valid_
     })
     .await
     .unwrap();
-    assert_eq!((code, err.contains("SHELF_TOKEN")), (2, true), "{err}");
+    assert_eq!((code, err.contains("VAULT_TOKEN")), (2, true), "{err}");
     let (code, err) = tokio::task::spawn_blocking(move || run(vec!["list".into(), "--url".into(), url], Some("not-a-real-token-xxxxxxxxxxxxxxxxxxxxxxxx"))).await.unwrap();
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("unauthorized"), "{err}");

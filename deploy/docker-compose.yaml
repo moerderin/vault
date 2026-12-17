@@ -1,26 +1,26 @@
-# Example: run one Shelf server from a pre-built binary in a stock Debian image.
-# Layout on the host (all state under ./shelf-data):
-#   ./shelf-data/bin/shelf   the release binary (chmod 755)
-#   ./shelf-data/state/      config, notes, audit log (SECRET, see docs/BACKUP.md)
+# Example: run one Vault server from a pre-built binary in a stock Debian image.
+# Layout on the host (all state under ./vault-data):
+#   ./vault-data/bin/vault   the release binary (chmod 755)
+#   ./vault-data/state/      config, notes, audit log (SECRET, see docs/BACKUP.md)
 # The directory must be owned by uid 1000. See docs/DEPLOY.md.
 
 services:
-  shelf:
+  vault:
     image: debian:12-slim
-    container_name: shelf
+    container_name: vault-server
     user: "1000:1000"
     command:
-      - /data/bin/shelf
+      - /data/bin/vault
       - serve
       - --data
       - /data/state
       - --bind
       - 0.0.0.0:8787
     volumes:
-      - ./shelf-data:/data
+      - ./vault-data:/data
     ports:
       # Bind to loopback and put a TLS reverse proxy in front of it.
-      - "127.0.0.1:${SHELF_PORT:-8040}:8787"
+      - "127.0.0.1:${VAULT_PORT:-8040}:8787"
     restart: unless-stopped
     privileged: false
     cap_drop:

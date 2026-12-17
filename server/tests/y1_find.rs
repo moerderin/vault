@@ -25,7 +25,7 @@ fn fixture(name: &str) -> (std::path::PathBuf, axum::Router) {
     seed(&dir, "projects/sub/data.txt", "not a note\n");
     seed(&dir, "projects/.hidden/x.md", "x");
     seed(&dir, "secret/s2.md", "---\nstatus: open\n---\nclassified\n");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     (dir, app)
 }
 
@@ -118,7 +118,7 @@ async fn find_pages_with_a_cursor() {
     for i in 0..25 {
         seed(&dir, &format!("projects/n{i:02}.md"), "x");
     }
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let mut seen = Vec::new();
     let mut cursor = Value::Null;
     let mut pages = 0;
@@ -175,7 +175,7 @@ async fn find_works_over_mcp_and_is_documented() {
     assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("2026-plan.md"));
     let docs = send(&app, "GET", "/agents.md", &[], "").await.body;
     assert!(docs.contains("### `find`") && docs.contains("with_frontmatter"));
-    let tools = shelf::mcp::tool_defs();
+    let tools = vault::mcp::tool_defs();
     let find = tools.as_array().unwrap().iter().find(|t| t["name"] == "find").unwrap();
     assert_eq!(find["inputSchema"]["properties"]["type"]["enum"], json!(["note", "folder", "all"]));
 }

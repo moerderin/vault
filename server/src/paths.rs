@@ -1,27 +1,27 @@
 //! Path normalization. Client paths are relative, '/'-separated, and never leave the
 //! notes root. Symlink handling lives in `store.rs` (it needs the filesystem).
 
-use crate::error::{Result, ShelfError};
+use crate::error::{Result, VaultError};
 
 /// Normalize a relative path. "" means the root. Rejects NUL, backslashes, absolute
 /// paths, `..`, and dot-prefixed names (hidden files and our temp files).
 pub fn normalize(input: &str) -> Result<String> {
     if input.contains('\0') {
-        return Err(ShelfError::bad_request("path contains NUL"));
+        return Err(VaultError::bad_request("path contains NUL"));
     }
     if input.contains('\\') {
-        return Err(ShelfError::bad_request("backslashes are not allowed in paths"));
+        return Err(VaultError::bad_request("backslashes are not allowed in paths"));
     }
     if input.starts_with('/') {
-        return Err(ShelfError::bad_request("absolute paths are not allowed"));
+        return Err(VaultError::bad_request("absolute paths are not allowed"));
     }
     let mut parts: Vec<&str> = Vec::new();
     for seg in input.split('/') {
         match seg {
             "" | "." => {}
-            ".." => return Err(ShelfError::bad_request("'..' is not allowed in paths")),
+            ".." => return Err(VaultError::bad_request("'..' is not allowed in paths")),
             s if s.starts_with('.') => {
-                return Err(ShelfError::bad_request("names starting with '.' are not allowed"))
+                return Err(VaultError::bad_request("names starting with '.' are not allowed"))
             }
             s => parts.push(s),
         }
@@ -51,14 +51,14 @@ pub const MAX_BASENAME_BYTES: usize = 200;
 pub fn note_path(input: &str) -> Result<String> {
     let mut p = normalize(input)?;
     if p.is_empty() {
-        return Err(ShelfError::bad_request("a note path is required"));
+        return Err(VaultError::bad_request("a note path is required"));
     }
     if !p.ends_with(".md") {
         p.push_str(".md");
     }
     let base = p.rsplit('/').next().unwrap_or("");
     if base.len() > MAX_BASENAME_BYTES {
-        return Err(ShelfError::bad_request(format!(
+        return Err(VaultError::bad_request(format!(
             "note file names are limited to {MAX_BASENAME_BYTES} bytes"
         )));
     }

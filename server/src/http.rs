@@ -3,7 +3,7 @@
 //! - `POST /mcp`: MCP JSON-RPC over streamable HTTP (JSON responses only).
 //! - `POST /login`, `POST /logout`, `GET /login`: browser sessions (see `auth`).
 //! - `GET /view/...`, `GET /search`: human viewer (see `view`). `GET /llms.txt`, `GET /skill.md`.
-//! - `GET /healthz`, `GET /agents.md`, `GET /.well-known/shelf` (stub, 404).
+//! - `GET /healthz`, `GET /agents.md`, `GET /.well-known/vault` (stub, 404).
 //!
 //! Public exposure: body limits (2 MiB notes, 64 KiB elsewhere), a 10 s header read timeout and
 //! a 30 s request timeout, HSTS behind a trusted https proxy, and the route tables below,
@@ -35,7 +35,7 @@ use serde_json::Value;
 use crate::{
     api, audit, auth, docs, mcp, peer,
     config::Config,
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     store::Store,
     util::{self, file_stamp, now_secs, stamp_trusted, FileStamp},
     view, webtokens,
@@ -128,16 +128,16 @@ pub struct AppState {
     /// Argon2 hash checked against when a login names an unknown user (timing parity).
     pub dummy_hash: String,
     /// Per-IP limits for the routes that need no login (`/v1/peer/*`, `/v1/admin/*`,
-    /// `/.well-known/shelf`), checked before any body is read or any file is touched.
+    /// `/.well-known/vault`), checked before any body is read or any file is touched.
     pub ip_gate: peer::limits::IpGate,
     /// `peers.toml` in memory, re-read only when the file changed (no disk parse per
     /// unauthenticated request).
     pub peer_registry: peer::registry::RegistryCache,
     /// True while the last config load failed (so the error is logged once, not per request).
     config_bad: AtomicBool,
-    /// The parsed config and the stamp of `shelf.toml` it came from (SR6 #2).
+    /// The parsed config and the stamp of `vault.toml` it came from (SR6 #2).
     cfg_cache: Mutex<Option<CfgEntry>>,
-    /// How many times `shelf.toml` was parsed (tests assert this stays flat under a flood).
+    /// How many times `vault.toml` was parsed (tests assert this stays flat under a flood).
     cfg_loads: AtomicU64,
     /// Per-IP request and failed-authentication limits on EVERY route (peer routes also have
     /// `ip_gate`). Charged before any body is read or any file is touched.
@@ -160,7 +160,7 @@ pub const WEB_FAIL_RATE: Rate = Rate { per_min: 30, burst: 60 };
 pub const TOKEN_RATE: Rate = Rate { per_min: 600, burst: 120 };
 
 impl AppState {
-    /// Current config, read from `shelf.toml` on every request so revocations apply at once.
+    /// Current config, read from `vault.toml` on every request so revocations apply at once.
     /// Fails closed: a missing file is an empty config, and an unreadable or invalid file is
     /// logged and treated as an empty config too. Either way every token, login and share
     /// link is denied until the file is valid again. The last good config is never reused.
@@ -168,7 +168,7 @@ impl AppState {
     /// The parse is cached against the file's stamp (mtime, ctime, size, inode), so a request
     /// costs one `stat`, and a change (or a file touched within the last 2 s) is seen at once.
     pub fn config(&self) -> Arc<Config> {
-        let path = self.data_dir.join("shelf.toml");
+        let path = self.data_dir.join("vault.toml");
         let stamp = file_stamp(&path);
         if let Some(e) = self.cfg_cache.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
             if stamp_trusted(e.stamp, stamp, e.loaded_at) {
@@ -180,7 +180,7 @@ impl AppState {
         match Config::load(&path) {
             Ok(cfg) => {
                 if self.config_bad.swap(false, Ordering::Relaxed) {
-                    eprintln!("shelf: config is valid again, access restored");
+                    eprintln!("vault: config is valid again, access restored");
                 }
                 self.store.set_limits(crate::store::Limits::from_config(&cfg));
                 let cfg = Arc::new(cfg);
@@ -190,7 +190,7 @@ impl AppState {
             }
             Err(e) => {
                 if !self.config_bad.swap(true, Ordering::Relaxed) {
-                    eprintln!("shelf: config reload failed, DENYING all access until it is fixed: {e}");
+                    eprintln!("vault: config reload failed, DENYING all access until it is fixed: {e}");
                 }
                 // Errors are never cached: the next request tries again.
                 *self.cfg_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -199,7 +199,7 @@ impl AppState {
         }
     }
 
-    /// Times `shelf.toml` has been parsed since start.
+    /// Times `vault.toml` has been parsed since start.
     pub fn config_parse_count(&self) -> u64 {
         self.cfg_loads.load(Ordering::Relaxed)
     }
@@ -221,8 +221,8 @@ pub const PUBLIC_ROUTES: &[(&str, &str)] = &[
     ("GET", "/login"),
     ("POST", "/login"),
     ("POST", "/logout"), // CSRF-gated, shows no data
-    ("GET", "/static/shelf.css"),
-    ("GET", "/.well-known/shelf"),
+    ("GET", "/static/vault.css"),
+    ("GET", "/.well-known/vault"),
     ("GET", "/invite/{token}"), // one-time link; every bad link gets the same 410
     ("POST", "/invite/{token}"), // CSRF-gated, limited, sets the person's own password
 ];
@@ -250,7 +250,7 @@ pub fn app(data_dir: &Path) -> Result<Router> {
 /// test can read counters and inject time).
 pub fn app_with_state(data_dir: &Path, clock: Arc<dyn Clock>) -> Result<(Router, Arc<AppState>)> {
     let store = Store::open(data_dir)?;
-    Config::load(&data_dir.join("shelf.toml"))?;
+    Config::load(&data_dir.join("vault.toml"))?;
     let dummy_hash = auth::hash_password(&util::b64url(&util::random_bytes::<16>()))?;
     let state = Arc::new(AppState {
         data_dir: data_dir.to_path_buf(),
@@ -285,11 +285,11 @@ pub fn app_with_state(data_dir: &Path, clock: Arc<dyn Clock>) -> Result<(Router,
         .route("/account/password", post(auth::password_post).layer(DefaultBodyLimit::max(auth::LOGIN_BODY_LIMIT)))
         .route("/account/tokens", post(webtokens::create_post).layer(DefaultBodyLimit::max(auth::LOGIN_BODY_LIMIT)))
         .route("/account/tokens/revoke", post(webtokens::revoke_post).layer(DefaultBodyLimit::max(auth::LOGIN_BODY_LIMIT)))
-        .route("/static/shelf.css", get(view::stylesheet))
+        .route("/static/vault.css", get(view::stylesheet))
         .route("/llms.txt", get(docs::llms_txt))
         .route("/skill.md", get(docs::skill_md))
         .route("/agents.md", get(docs::agents_md))
-        .route("/.well-known/shelf", get(peer::identity::well_known))
+        .route("/.well-known/vault", get(peer::identity::well_known))
         .route("/invite/{token}", get(crate::admin_http::invite_get).post(crate::admin_http::invite_post))
         .merge(crate::admin_http::routes())
         .merge(crate::admin_view::routes())
@@ -349,7 +349,7 @@ async fn hardening(State(state): State<Arc<AppState>>, req: Request, next: Next)
 /// Header set every response carries, whatever route made it (PH2r). Handlers that set their
 /// own value for one of these keep it; the rest get the defaults. No `Server` or
 /// `X-Powered-By` header is ever sent.
-/// Browser features Shelf never uses, denied for every page (and so for anything embedded).
+/// Browser features Vault never uses, denied for every page (and so for anything embedded).
 pub const PERMISSIONS_POLICY: &str = "accelerometer=(), autoplay=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), usb=(), xr-spatial-tracking=()";
 pub const DEFAULT_CSP: &str = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
@@ -431,7 +431,7 @@ pub async fn serve_with(listener: tokio::net::TcpListener, app: Router, limits: 
         let (stream, remote) = match listener.accept().await {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("shelf: accept failed: {e}");
+                eprintln!("vault: accept failed: {e}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -490,7 +490,7 @@ fn pre_auth(state: &AppState, headers: &HeaderMap, ip: &str) -> Result<crate::co
     let Some(token) = state.config().authenticate(&bearer) else {
         auth_failed(state, ip);
         state.web_gate.failed(ip);
-        return Err(ShelfError::unauthorized("invalid bearer token"));
+        return Err(VaultError::unauthorized("invalid bearer token"));
     };
     state.token_gate.admit(&format!("{}/{}", token.user, token.label))?;
     Ok(token)
@@ -499,7 +499,7 @@ fn pre_auth(state: &AppState, headers: &HeaderMap, ip: &str) -> Result<crate::co
 /// Read the body up to `limit` bytes. A longer declared length is refused without reading.
 async fn read_limited(headers: &HeaderMap, body: axum::body::Body, limit: usize) -> Result<Bytes> {
     let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    let too_big = || ShelfError::too_large(format!("request body is larger than {} KiB", limit / 1024));
+    let too_big = || VaultError::too_large(format!("request body is larger than {} KiB", limit / 1024));
     if declared.is_some_and(|n| n > limit as u64) {
         drain(body).await;
         return Err(too_big());
@@ -550,7 +550,7 @@ async fn api_call(
     match tokio::task::spawn_blocking(move || run_api(&state, &token, &op, &body, &ip)).await {
         Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
         Ok(Err(e)) => error_response(e),
-        Err(_) => error_response(ShelfError::internal("request worker failed")),
+        Err(_) => error_response(VaultError::internal("request worker failed")),
     }
 }
 
@@ -585,7 +585,7 @@ async fn mcp_call(State(state): State<Arc<AppState>>, peer: Peer, req: Request) 
         Ok(Ok(Some(v))) => Json(v).into_response(),
         Ok(Ok(None)) => StatusCode::ACCEPTED.into_response(),
         Ok(Err(e)) => error_response(e),
-        Err(_) => error_response(ShelfError::internal("request worker failed")),
+        Err(_) => error_response(VaultError::internal("request worker failed")),
     }
 }
 
@@ -593,19 +593,19 @@ fn bearer_token(headers: &HeaderMap) -> Result<String> {
     let value = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ShelfError::unauthorized("missing Authorization header"))?;
+        .ok_or_else(|| VaultError::unauthorized("missing Authorization header"))?;
     value
         .strip_prefix("Bearer ")
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| ShelfError::unauthorized("expected 'Authorization: Bearer <token>'"))
+        .ok_or_else(|| VaultError::unauthorized("expected 'Authorization: Bearer <token>'"))
 }
 
-pub fn error_response(mut e: ShelfError) -> Response {
+pub fn error_response(mut e: VaultError) -> Response {
     // An internal error's text can carry paths or parser output. The caller gets a fixed
     // message; the detail goes to the server log.
     if e.kind == crate::error::Kind::Internal && e.message != "storage error" {
-        eprintln!("shelf: internal error: {}", e.message);
+        eprintln!("vault: internal error: {}", e.message);
         e.message = "internal error".to_string();
     }
     let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

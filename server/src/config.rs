@@ -1,10 +1,10 @@
-//! Config file (`<data>/shelf.toml`): users (role, password hash, grants), agent tokens
+//! Config file (`<data>/vault.toml`): users (role, password hash, grants), agent tokens
 //! (stored as sha256), and the `trust_proxy` flag. Missing file means no users and no tokens,
 //! so everything is denied (default deny).
 //!
 //! Grant rule for tokens: a token's effective grants are the pairwise intersection of its own
 //! grants and its user's grants (see `intersect`). A token can therefore narrow its user but
-//! never widen it, whatever the file says. Creation (`shelf add-token`) also refuses a wider grant.
+//! never widen it, whatever the file says. Creation (`vault add-token`) also refuses a wider grant.
 
 use std::{collections::{HashMap, HashSet}, fs, io::Write, path::Path};
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     paths,
     util::Cidr,
 };
@@ -193,13 +193,13 @@ pub fn public_warnings(bind: &str, cfg: &Config) -> Vec<String> {
     if cfg.public_https {
         if cfg.trust_proxy.is_empty() {
             w.push(
-                "WARNING: public_https = true but trust_proxy is empty: behind a reverse proxy or tunnel every client shares ONE address, so one visitor can rate-limit or lock out everybody and the audit log names the proxy. Set trust_proxy = [\"<the proxy's address>/32\"] in shelf.toml (measure the address first; no wide ranges)"
+                "WARNING: public_https = true but trust_proxy is empty: behind a reverse proxy or tunnel every client shares ONE address, so one visitor can rate-limit or lock out everybody and the audit log names the proxy. Set trust_proxy = [\"<the proxy's address>/32\"] in vault.toml (measure the address first; no wide ranges)"
                     .to_string(),
             );
         }
         if cfg.peer_host.is_none() {
             w.push(
-                "WARNING: public_https = true but [peer] host is not set: /.well-known/shelf answers peer_host_unset and federation pairing is unsafe. Set [peer] host = \"<public name>\" in shelf.toml"
+                "WARNING: public_https = true but [peer] host is not set: /.well-known/vault answers peer_host_unset and federation pairing is unsafe. Set [peer] host = \"<public name>\" in vault.toml"
                     .to_string(),
             );
         }
@@ -374,6 +374,103 @@ pub struct Token {
     pub sha256: String,
     /// Effective grants when returned by `Config::authenticate`; declared grants otherwise.
     pub grants: Vec<Grant>,
+    /// Private homes (docs/PRIVATE-HOMES.md): which `<user>/` folders this principal may not
+    /// enter whatever its grants say. Live principals get it from `Private::for_user`; stored
+    /// tokens (`Config::tokens`) carry the default (nothing blocked) and are never used as is.
+    pub private: Private,
+}
+
+/// The private-homes rule. Every user `U` has a home folder `U/` (named after the user, compared
+/// ignoring ASCII case). A path inside a home is reachable only when some `allow` prefix covers
+/// it; grants cannot override that. Default: no homes, nothing blocked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Private {
+    /// Lowercased names of all users (every user has a home, active or not).
+    pub homes: Vec<String>,
+    /// Prefixes inside homes this principal may enter (first component lowercased).
+    pub allow: Vec<String>,
+}
+
+/// `rel` with its first component lowercased (the home name is compared ignoring case).
+fn lower_head(rel: &str) -> String {
+    match rel.split_once('/') {
+        Some((h, rest)) => format!("{}/{rest}", h.to_ascii_lowercase()),
+        None => rel.to_ascii_lowercase(),
+    }
+}
+
+impl Private {
+    /// The principal of user `user`: all homes are blocked except the user's own.
+    pub fn for_user(cfg: &Config, user: &str) -> Private {
+        let u = user.to_ascii_lowercase();
+        let homes: Vec<String> = cfg.users.iter().map(|x| x.name.to_ascii_lowercase()).collect();
+        let allow = if homes.contains(&u) { vec![u] } else { Vec::new() };
+        Private { homes, allow }
+    }
+
+    /// Every home blocked, nothing allowed (audit redaction, pages that show no home content).
+    pub fn all_homes(cfg: &Config) -> Private {
+        Private { homes: cfg.users.iter().map(|x| x.name.to_ascii_lowercase()).collect(), allow: Vec::new() }
+    }
+
+    /// The path as it may be written to an audit log: inside any home only the home name is kept
+    /// (`nick/(private)`), so a log reader learns no note titles or folder names from it.
+    pub fn redact(&self, path: &str) -> String {
+        let head = path.split('/').next().unwrap_or("");
+        if !head.is_empty() && self.homes.iter().any(|h| h.eq_ignore_ascii_case(head)) {
+            format!("{head}/(private)")
+        } else {
+            path.to_string()
+        }
+    }
+
+    /// True when `rel` is inside some home (or is one) the principal may not enter.
+    pub fn blocks(&self, rel: &str) -> bool {
+        if self.homes.is_empty() {
+            return false;
+        }
+        let head = rel.split('/').next().unwrap_or("").to_ascii_lowercase();
+        if !self.homes.iter().any(|h| *h == head) {
+            return false;
+        }
+        let l = lower_head(rel);
+        !self.allow.iter().any(|a| paths::covers(a, &l))
+    }
+
+    /// True when the folder `rel` is a home (or inside one) that must not even be listed:
+    /// no allowed prefix lies on its path or below it.
+    pub fn hides_dir(&self, rel: &str) -> bool {
+        if self.homes.is_empty() || rel.is_empty() {
+            return false;
+        }
+        let head = rel.split('/').next().unwrap_or("").to_ascii_lowercase();
+        if !self.homes.iter().any(|h| *h == head) {
+            return false;
+        }
+        let l = lower_head(rel);
+        !self.allow.iter().any(|a| paths::related(a, &l))
+    }
+}
+
+/// The name of the user whose home `folder` lies in (or is), if any. Case-insensitive.
+pub fn home_owner<'a>(cfg: &'a Config, folder: &str) -> Option<&'a str> {
+    let head = folder.split('/').next().unwrap_or("");
+    if head.is_empty() {
+        return None;
+    }
+    cfg.users.iter().find(|u| u.name.eq_ignore_ascii_case(head)).map(|u| u.name.as_str())
+}
+
+/// Refuse `folder` as a grant (user, token or peer grant) for `grantee` when it lies inside
+/// another user's home. A folder that merely covers homes (the root) is fine: the rule at use
+/// time keeps homes out. `grantee` is compared ignoring case.
+pub fn check_home_grant(cfg: &Config, grantee: &str, folder: &str) -> std::result::Result<(), String> {
+    match home_owner(cfg, folder) {
+        Some(owner) if !owner.eq_ignore_ascii_case(grantee) => Err(format!(
+            "folder '{folder}' is inside the private home of user '{owner}'; only '{owner}' can be given access to it (docs/PRIVATE-HOMES.md)"
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -412,8 +509,8 @@ pub struct Config {
     pub peer_host: Option<String>,
     /// `[[inbox_schema]]` entries. Empty: the built-in default (`status::default_schema`) applies.
     pub inbox_schema: Vec<InboxSchema>,
-    /// `bind = "0.0.0.0:8787"`: the address `shelf serve` listens on when neither `--bind` nor
-    /// `SHELF_BIND` is given. Absent: 127.0.0.1:8787.
+    /// `bind = "0.0.0.0:8787"`: the address `vault serve` listens on when neither `--bind` nor
+    /// `VAULT_BIND` is given. Absent: 127.0.0.1:8787.
     pub bind: Option<String>,
     /// How token reads are audited (default `aggregate`).
     pub audit_reads: AuditReads,
@@ -446,7 +543,7 @@ pub fn check_bind(addr: &str) -> std::result::Result<(), String> {
     }
 }
 
-/// Address `shelf serve` and `shelf healthcheck` use. Precedence: `--bind`, then `SHELF_BIND`
+/// Address `vault serve` and `vault healthcheck` use. Precedence: `--bind`, then `VAULT_BIND`
 /// (when not empty), then the config's `bind`, then 127.0.0.1:8787.
 pub fn resolve_bind(flag: Option<&str>, env_value: Option<&str>, cfg: Option<&str>) -> String {
     [flag, env_value, cfg]
@@ -475,10 +572,10 @@ pub fn check_http_loopback(allow: bool, addr: &str) -> Result<()> {
         _ => hostport,
     };
     if plain_http && !allow {
-        return Err(ShelfError::bad_request("plain http peer URLs need peer.allow_http_loopback = true (and loopback)"));
+        return Err(VaultError::bad_request("plain http peer URLs need peer.allow_http_loopback = true (and loopback)"));
     }
     if allow && !is_loopback_host(host) {
-        return Err(ShelfError::bad_request(format!(
+        return Err(VaultError::bad_request(format!(
             "peer.allow_http_loopback is only allowed for loopback addresses, not '{host}'"
         )));
     }
@@ -645,8 +742,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Shortest token `shelf hash-token` accepts (characters). Tokens made by `shelf new-token` and
-/// `shelf add-token` are 256-bit random values, far above this. Unsalted SHA-256 is acceptable
+/// Shortest token `vault hash-token` accepts (characters). Tokens made by `vault new-token` and
+/// `vault add-token` are 256-bit random values, far above this. Unsalted SHA-256 is acceptable
 /// for such tokens (nothing to brute-force, and a lookup table is useless), unlike passwords,
 /// which use argon2id.
 pub const MIN_TOKEN_LEN: usize = 32;
@@ -655,7 +752,7 @@ pub const MIN_TOKEN_LEN: usize = 32;
 pub fn check_token_strength(token: &str) -> std::result::Result<(), String> {
     if token.chars().count() < MIN_TOKEN_LEN {
         return Err(format!(
-            "token must be at least {MIN_TOKEN_LEN} characters; use `shelf new-token` for a random one"
+            "token must be at least {MIN_TOKEN_LEN} characters; use `vault new-token` for a random one"
         ));
     }
     Ok(())
@@ -700,21 +797,21 @@ fn to_raw(grants: &[Grant], delegate: &[String]) -> Vec<RawGrant> {
         .collect()
 }
 
-/// Names no user may take (the server stamps notes it writes itself as `shelf`).
-pub const RESERVED_USER_NAMES: &[&str] = &["shelf", "system"];
+/// Names no user may take (the server stamps notes it writes itself as `vault`).
+pub const RESERVED_USER_NAMES: &[&str] = &["vault", "system"];
 
 /// A local user name: 1 to 64 characters of letters, digits, `.`, `_` and `-`. `@` is out so a
 /// local name can never look like a peer user `name@host` (SR5 #21). The names in
 /// `RESERVED_USER_NAMES` are the server's own author names and are refused.
 pub fn check_user_name(name: &str) -> Result<()> {
     if RESERVED_USER_NAMES.iter().any(|r| name.eq_ignore_ascii_case(r)) {
-        return Err(ShelfError::bad_request(format!("user name {name:?} is reserved for the server")));
+        return Err(VaultError::bad_request(format!("user name {name:?} is reserved for the server")));
     }
     let ok = (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     if ok {
         Ok(())
     } else {
-        Err(ShelfError::bad_request(format!(
+        Err(VaultError::bad_request(format!(
             "user name {name:?} is not allowed: use 1 to 64 letters, digits, '.', '_' or '-' (no '@', spaces or slashes)"
         )))
     }
@@ -722,7 +819,7 @@ pub fn check_user_name(name: &str) -> Result<()> {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Config> {
-        let invalid = |m: String| ShelfError::internal(format!("invalid config: {m}"));
+        let invalid = |m: String| VaultError::internal(format!("invalid config: {m}"));
         // Only the message and position: toml's Display quotes the offending source line, which
         // can be a `password_hash = ...` line, and that must not reach logs.
         let raw: RawFile = toml::from_str(text).map_err(|e| {
@@ -801,14 +898,14 @@ impl Config {
             if t.answer_access {
                 token_answer_access.insert(t.label.clone());
             }
-            tokens.push(Token { label: t.label, user: t.user, sha256: t.sha256, grants });
+            tokens.push(Token { label: t.label, user: t.user, sha256: t.sha256, grants, private: Private::default() });
         }
         let peer_host = match raw.peer.as_ref().and_then(|p| p.host.as_deref()) {
             None => None,
             Some(h) => {
                 let h = h.trim().to_ascii_lowercase();
                 if !crate::peer::registry::valid_peer_name(&h) {
-                    return Err(ShelfError::bad_request(format!("[peer] host '{h}' must be a lowercase DNS host (optional :port)")));
+                    return Err(VaultError::bad_request(format!("[peer] host '{h}' must be a lowercase DNS host (optional :port)")));
                 }
                 Some(h)
             }
@@ -831,7 +928,7 @@ impl Config {
                 "max_note_kb must be between 1 and {DEFAULT_MAX_NOTE_KB} (KiB; default {DEFAULT_MAX_NOTE_KB}), got {max_note_kb}"
             )));
         }
-        Ok(Config {
+        let cfg = Config {
             max_note_kb,
             trust_proxy,
             public_https: raw.public_https,
@@ -852,7 +949,25 @@ impl Config {
             trash_max_mb: raw.trash_max_mb.unwrap_or(DEFAULT_TRASH_MAX_MB).max(1),
             trash_keep_days: raw.trash_keep_days.unwrap_or(DEFAULT_TRASH_KEEP_DAYS).max(1),
             default_quota_mb: raw.default_quota_mb.unwrap_or(DEFAULT_QUOTA_MB),
-        })
+        };
+        cfg.check_private_homes().map_err(invalid)?;
+        Ok(cfg)
+    }
+
+    /// Private homes at rest: no user or token may hold a grant inside another user's home.
+    /// Returns the first violation as a message naming the user or token and the folder.
+    pub fn check_private_homes(&self) -> std::result::Result<(), String> {
+        for u in &self.users {
+            for g in &u.grants {
+                check_home_grant(self, &u.name, &g.folder).map_err(|m| format!("user '{}': {m}", u.name))?;
+            }
+        }
+        for t in &self.tokens {
+            for g in &t.grants {
+                check_home_grant(self, &t.user, &g.folder).map_err(|m| format!("token '{}': {m}", t.label))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn load(path: &Path) -> Result<Config> {
@@ -865,6 +980,12 @@ impl Config {
 
     /// Write the config back (atomic: temp file, fsync, rename). Comments in the old file are lost.
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.check_private_homes().map_err(|m| VaultError::bad_request(format!("not saved: {m}")))?;
+        if let Some(dir) = path.parent() {
+            if crate::util::fault_hit(dir, "config") {
+                return Err(VaultError::internal("injected test failure saving the config"));
+            }
+        }
         let raw = RawFile {
             bind: self.bind.clone(),
             trust_proxy: self.trust_proxy.iter().map(|c| c.to_string()).collect(),
@@ -910,7 +1031,7 @@ impl Config {
                 .collect(),
             inbox_schema: self.inbox_schema.clone(),
         };
-        let text = toml::to_string(&raw).map_err(|e| ShelfError::internal(format!("serialize config: {e}")))?;
+        let text = toml::to_string(&raw).map_err(|e| VaultError::internal(format!("serialize config: {e}")))?;
         // A uniquely named temp file (pid and counter), created new: two writers never share one.
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -930,7 +1051,7 @@ impl Config {
         Ok(())
     }
 
-    /// Exclusive advisory lock (`shelf.toml.lock`, flock) for a load-modify-save of the config,
+    /// Exclusive advisory lock (`vault.toml.lock`, flock) for a load-modify-save of the config,
     /// across processes (the CLI and the running server). Hold it from before `load` until after
     /// `save`; it is released when the guard drops. `save` itself does not lock.
     pub fn lock(path: &Path) -> Result<ConfigLock> {
@@ -966,6 +1087,7 @@ impl Config {
             user: name.to_string(),
             sha256: String::new(),
             grants: user.grants.clone(),
+            private: Private::for_user(self, name),
         })
     }
 
@@ -990,6 +1112,7 @@ impl Config {
         let user = self.user(&t.user).filter(|u| u.is_active())?;
         let mut effective = t.clone();
         effective.grants = intersect(&t.grants, &user.grants);
+        effective.private = Private::for_user(self, &t.user);
         Some(effective)
     }
 }

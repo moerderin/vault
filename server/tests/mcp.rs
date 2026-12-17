@@ -45,7 +45,7 @@ async fn tool(app: &Router, token: &str, name: &str, args: Value) -> (bool, Valu
 #[tokio::test]
 async fn initialize_echoes_supported_version_and_advertises_tools() {
     let dir = setup("mcp_init");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (s, v) = rpc(
         &app,
         Some(ALICE),
@@ -56,7 +56,7 @@ async fn initialize_echoes_supported_version_and_advertises_tools() {
     assert_eq!(v["id"], 1);
     assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
     assert!(v["result"]["capabilities"]["tools"].is_object());
-    assert_eq!(v["result"]["serverInfo"]["name"], "shelf");
+    assert_eq!(v["result"]["serverInfo"]["name"], "vault");
 
     // Unknown version falls back to the default we support.
     let (_, v) = rpc(
@@ -71,7 +71,7 @@ async fn initialize_echoes_supported_version_and_advertises_tools() {
 #[tokio::test]
 async fn notifications_get_202_and_ping_works() {
     let dir = setup("mcp_notify");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (s, v) = rpc(&app, Some(ALICE), json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
     assert_eq!(s, StatusCode::ACCEPTED);
     assert_eq!(v, Value::Null);
@@ -87,7 +87,7 @@ async fn notifications_get_202_and_ping_works() {
 #[tokio::test]
 async fn tools_list_names_every_tool_with_schema() {
     let dir = setup("mcp_list");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (_, v) = rpc(&app, Some(ALICE), json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
     let tools = v["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -103,7 +103,7 @@ async fn tools_list_names_every_tool_with_schema() {
 async fn read_only_token_cannot_write_via_mcp_and_gets_is_error() {
     let dir = setup("mcp_readonly");
     common::seed(&dir, "shared/a.md", "original");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
 
     let (is_error, payload) = tool(&app, BOB, "write", json!({"path":"shared/a.md","content":"hacked"})).await;
     assert!(is_error);
@@ -126,7 +126,7 @@ async fn read_only_token_cannot_write_via_mcp_and_gets_is_error() {
 async fn outside_grant_is_is_error_not_success() {
     let dir = setup("mcp_outside");
     common::seed(&dir, "secret/s.md", "nope");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (is_error, payload) = tool(&app, ALICE, "read", json!({"path":"secret/s.md"})).await;
     assert!(is_error);
     assert_eq!(payload["error"], "forbidden");
@@ -135,7 +135,7 @@ async fn outside_grant_is_is_error_not_success() {
 #[tokio::test]
 async fn forgiving_write_append_creates_and_whoami_ignores_project() {
     let dir = setup("mcp_forgiving");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (is_error, payload) = tool(
         &app,
         ALICE,
@@ -155,7 +155,7 @@ async fn forgiving_write_append_creates_and_whoami_ignores_project() {
 #[tokio::test]
 async fn unauthorized_is_http_401_not_a_tool_result() {
     let dir = setup("mcp_unauth");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (s, v) = rpc(&app, None, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert_eq!(v["error"], "unauthorized");
@@ -168,7 +168,7 @@ async fn unauthorized_is_http_401_not_a_tool_result() {
 #[tokio::test]
 async fn unknown_tool_is_a_protocol_error() {
     let dir = setup("mcp_unknown_tool");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (_, v) = rpc(
         &app,
         Some(ALICE),
@@ -181,7 +181,7 @@ async fn unknown_tool_is_a_protocol_error() {
 #[tokio::test]
 async fn ordinary_tokens_do_not_see_or_call_admin_tools() {
     let dir = setup("mcp_no_admin");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (_, v) = rpc(&app, Some(ALICE), json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
     let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"read"));
@@ -194,7 +194,7 @@ async fn ordinary_tokens_do_not_see_or_call_admin_tools() {
 #[tokio::test]
 async fn requester_access_tools_are_listed_for_every_token_with_plain_descriptions() {
     let dir = setup("mcp_access_list");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     for token in [ALICE, BOB] {
         let (_, v) = rpc(&app, Some(token), json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
         let tools = v["result"]["tools"].as_array().unwrap();
@@ -214,7 +214,7 @@ async fn requester_access_tools_are_listed_for_every_token_with_plain_descriptio
 #[tokio::test]
 async fn request_access_without_a_peer_host_is_a_tool_error_not_a_crash() {
     let dir = setup("mcp_access_nohost");
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let (is_error, v) = tool(&app, ALICE, "request_access", json!({"target":"zed@other.example","reason":"x"})).await;
     assert!(is_error, "{v}");
     let (is_error, v) = tool(&app, ALICE, "list_my_access_requests", json!({})).await;

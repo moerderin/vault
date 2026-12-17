@@ -14,7 +14,7 @@ use std::{
 
 use axum::{body::Body, http::Request, Router};
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::{hash_token, Access, Grant, Token},
     error::Kind,
     peer::{
@@ -51,7 +51,7 @@ struct Owner {
 /// `peer_host`: `Some(name)` writes `[peer] host`; `None` leaves it unset. `loopback` turns on
 /// `allow_http_loopback` (test mode).
 async fn owner(label: &str, peer_host: Option<&str>, loopback: bool) -> Owner {
-    let dir = std::env::temp_dir().join(format!("shelf-attacks-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("vault-attacks-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&dir);
     let notes = dir.join("notes");
     for (p, text) in [
@@ -78,13 +78,13 @@ async fn owner(label: &str, peer_host: Option<&str>, loopback: bool) -> Owner {
         hash_token(READONLY),
         hash_token(SCOPED)
     ));
-    fs::write(dir.join("shelf.toml"), toml).unwrap();
+    fs::write(dir.join("vault.toml"), toml).unwrap();
     let now = util::now_secs();
     let mut reg = Registry::default();
     reg.add_pending(PEER, &peer_key().public_b64(), None, &[], now - 100).unwrap();
     reg.approve(PEER, "test", now - 90).unwrap();
     reg.save(&dir).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     Owner { dir, app }
 }
 
@@ -130,7 +130,7 @@ impl Owner {
     async fn signed(&self, key: &Identity, signer: &str, host: &str, ip: &str, op: &str, acting: Option<&str>, nonce: &str, created: u64, body: &Value) -> Resp {
         let path = format!("/v1/peer/op/{op}");
         let raw = body.to_string();
-        let h = sig::sign_shelf_request(key.signing_key(), signer, "POST", host, &path, None, raw.as_bytes(), acting, created, nonce).unwrap();
+        let h = sig::sign_vault_request(key.signing_key(), signer, "POST", host, &path, None, raw.as_bytes(), acting, created, nonce).unwrap();
         let mut rb = Request::builder()
             .method("POST")
             .uri(&path)
@@ -171,7 +171,7 @@ fn code(v: &Value) -> String {
 // ---- 1. handshake flood (SR5 #1, scenarios 1 and 2) -----------------------------------------------
 
 fn handshake_msg(key: &Identity, host: &str, body: &[u8], nonce: &str, created: u64) -> Msg {
-    let h = sig::sign_shelf_request(key.signing_key(), "evil.example", "POST", host, "/v1/peer/handshake", None, body, None, created, nonce).unwrap();
+    let h = sig::sign_vault_request(key.signing_key(), "evil.example", "POST", host, "/v1/peer/handshake", None, body, None, created, nonce).unwrap();
     Msg::new("POST", host, "/v1/peer/handshake", None)
         .with_header("content-digest", &h.content_digest)
         .with_header("signature-input", &h.signed.signature_input)
@@ -188,7 +188,7 @@ fn self_signed_handshakes_never_take_a_replay_slot() {
         let key = Identity::generate();
         let body = format!("{{\"n\":{i}}}");
         let msg = handshake_msg(&key, "owner.example", body.as_bytes(), "same-nonce", t0);
-        let vk = shelf::peer::identity::decode_public(&key.public_b64()).unwrap();
+        let vk = vault::peer::identity::decode_public(&key.public_b64()).unwrap();
         verifier.verify_self_signed("evil.example", &vk, &msg, body.as_bytes(), t0 + 1).unwrap();
         verifier.verify_self_signed("evil.example", &vk, &msg, body.as_bytes(), t0 + 2).unwrap();
     }
@@ -201,8 +201,8 @@ async fn handshake_flood_is_limited_per_ip_and_does_not_hurt_a_real_peer() {
     let mut limited = 0;
     for i in 0..60 {
         let key = Identity::generate();
-        let body = json!({"protocol": "shelf/1", "server": format!("fake{i}.example"), "public": key.public_b64(), "fingerprint": key.fingerprint(), "invite_nonce": "x"}).to_string();
-        let h = sig::sign_shelf_request(key.signing_key(), &format!("fake{i}.example"), "POST", OWN, "/v1/peer/handshake", None, body.as_bytes(), None, util::now_secs(), &nonce()).unwrap();
+        let body = json!({"protocol": "vault/1", "server": format!("fake{i}.example"), "public": key.public_b64(), "fingerprint": key.fingerprint(), "invite_nonce": "x"}).to_string();
+        let h = sig::sign_vault_request(key.signing_key(), &format!("fake{i}.example"), "POST", OWN, "/v1/peer/handshake", None, body.as_bytes(), None, util::now_secs(), &nonce()).unwrap();
         let req = Request::builder()
             .method("POST")
             .uri("/v1/peer/handshake")
@@ -264,7 +264,7 @@ fn a_signature_made_before_this_process_started_is_refused_without_slack() {
     reg.approve(PEER, "t", t0 - 400).unwrap();
     let body = b"{}";
     let sign = |created: u64, n: &str| {
-        let h = sig::sign_shelf_request(key.signing_key(), PEER, "POST", OWN, "/v1/peer/op/whoami", None, body, Some(BRO), created, n).unwrap();
+        let h = sig::sign_vault_request(key.signing_key(), PEER, "POST", OWN, "/v1/peer/op/whoami", None, body, Some(BRO), created, n).unwrap();
         Msg::new("POST", OWN, "/v1/peer/op/whoami", None)
             .with_header("content-digest", &h.content_digest)
             .with_header(sig::ACTING_USER, BRO)
@@ -299,7 +299,7 @@ async fn a_request_for_another_server_name_is_refused_on_ops_and_well_known() {
     let n = nonce();
     let path = "/v1/peer/op/read";
     let raw = body.to_string();
-    let h = sig::sign_shelf_request(peer_key().signing_key(), PEER, "POST", OWN, path, None, raw.as_bytes(), Some(BRO), util::now_secs(), &n).unwrap();
+    let h = sig::sign_vault_request(peer_key().signing_key(), PEER, "POST", OWN, path, None, raw.as_bytes(), Some(BRO), util::now_secs(), &n).unwrap();
     let req = Request::builder()
         .method("POST")
         .uri(path)
@@ -313,7 +313,7 @@ async fn a_request_for_another_server_name_is_refused_on_ops_and_well_known() {
     assert_eq!(o.send(req, "198.51.100.1").await.status, 401);
     // The discovery document is only served under the configured name.
     for (host, want) in [(OWN, 200), ("other.example", 401)] {
-        let req = Request::builder().uri("/.well-known/shelf").header("host", host).body(Body::empty()).unwrap();
+        let req = Request::builder().uri("/.well-known/vault").header("host", host).body(Body::empty()).unwrap();
         assert_eq!(o.send(req, "198.51.100.2").await.status, want, "{host}");
     }
 }
@@ -378,12 +378,12 @@ async fn list_hashes_a_bounded_number_of_bytes_per_call() {
 // ---- 7. atomic compare (SR5 #7, scenario 11) ----------------------------------------------------------
 
 fn full_token() -> Token {
-    Token { label: "t".into(), user: "root".into(), sha256: String::new(), grants: vec![Grant { folder: String::new(), access: Access::ReadWrite }] }
+    Token { label: "t".into(), user: "root".into(), sha256: String::new(), grants: vec![Grant { folder: String::new(), access: Access::ReadWrite }], private: Default::default() }
 }
 
 #[test]
 fn absent_write_delete_and_move_compare_under_the_store_lock() {
-    let dir = std::env::temp_dir().join(format!("shelf-attacks-store-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("vault-attacks-store-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes")).unwrap();
     let store = Arc::new(Store::open(&dir).unwrap());
@@ -394,11 +394,11 @@ fn absent_write_delete_and_move_compare_under_the_store_lock() {
     assert_eq!(e.kind, Kind::Conflict);
     assert_eq!(fs::read_to_string(dir.join("notes/a.md")).unwrap(), "one");
     // delete and move with a stale checksum: conflict, nothing happens.
-    let stale = shelf::config::sha256_hex(b"not the content");
+    let stale = vault::config::sha256_hex(b"not the content");
     assert_eq!(store.delete_if(&t, "a.md", Some(&stale)).unwrap_err().kind, Kind::Conflict);
     assert_eq!(store.move_note_if(&t, "a.md", "b.md", false, Some(&stale)).unwrap_err().kind, Kind::Conflict);
     assert!(dir.join("notes/a.md").exists() && !dir.join("notes/b.md").exists());
-    let good = shelf::config::sha256_hex(b"one");
+    let good = vault::config::sha256_hex(b"one");
     store.move_note_if(&t, "a.md", "b.md", false, Some(&good)).unwrap();
     store.delete_if(&t, "b.md", Some(&good)).unwrap();
     assert!(!dir.join("notes/b.md").exists());
@@ -494,7 +494,7 @@ async fn a_redirect_from_a_peer_is_not_followed() {
 async fn federation_refuses_when_peer_host_is_unset_and_ignores_the_host_header() {
     let o = owner("hostunset", None, false).await;
     let spoof = "evil.example";
-    let req = Request::builder().uri("/.well-known/shelf").header("host", spoof).body(Body::empty()).unwrap();
+    let req = Request::builder().uri("/.well-known/vault").header("host", spoof).body(Body::empty()).unwrap();
     let r = o.send(req, "198.51.100.50").await;
     assert_eq!((r.status, reason(&r.body).as_str()), (403, "peer_host_unset"), "{}", r.body);
     let r = o.op_as(spoof, "198.51.100.50", "whoami", BRO, &nonce(), &json!({})).await;
@@ -530,7 +530,7 @@ async fn an_idempotent_replay_is_refused_once_the_grant_is_revoked() {
 #[tokio::test(flavor = "multi_thread")]
 async fn hsts_does_not_cover_subdomains() {
     let o = owner("hsts", Some(OWN), false).await;
-    let req = Request::builder().uri("/.well-known/shelf").header("host", OWN).body(Body::empty()).unwrap();
+    let req = Request::builder().uri("/.well-known/vault").header("host", OWN).body(Body::empty()).unwrap();
     let r = o.send(req, "198.51.100.70").await;
     let v = r.headers.get("strict-transport-security").map(|v| v.to_str().unwrap().to_ascii_lowercase());
     if let Some(v) = v {
@@ -551,7 +551,7 @@ struct Parts {
 fn sign_parts(key: &Identity, signer: &str, host: &str, op: &str, acting: Option<&str>, nonce: &str, body: &Value) -> Parts {
     let path = format!("/v1/peer/op/{op}");
     let raw = body.to_string();
-    let h = sig::sign_shelf_request(key.signing_key(), signer, "POST", host, &path, None, raw.as_bytes(), acting, util::now_secs(), nonce).unwrap();
+    let h = sig::sign_vault_request(key.signing_key(), signer, "POST", host, &path, None, raw.as_bytes(), acting, util::now_secs(), nonce).unwrap();
     let mut headers = vec![
         ("content-type".to_string(), "application/json".to_string()),
         ("content-digest".to_string(), h.content_digest),
@@ -743,7 +743,7 @@ async fn scenario_13_17_a_huge_or_stalling_peer_costs_bounded_time_and_memory() 
 
 #[test]
 fn scenario_14_rotation_refuses_stale_forged_and_downgraded_statements_and_a_re_add_starts_fresh() {
-    use shelf::peer::{
+    use vault::peer::{
         identity::kid_of,
         rotate::{apply_statement, build_statement, Seqs},
         verify::Verified,
@@ -773,7 +773,7 @@ fn scenario_14_rotation_refuses_stale_forged_and_downgraded_statements_and_a_re_
     reg.revoke(PEER).unwrap();
     reg.add_pending(PEER, &k3.public_b64(), None, &[], t0 + 10).unwrap();
     reg.approve(PEER, "t", t0 + 11).unwrap();
-    let dir = std::env::temp_dir().join(format!("shelf-attacks-seq-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("vault-attacks-seq-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     fs::create_dir_all(&dir).unwrap();
     seqs.save(&dir).unwrap();
     Seqs::forget(&dir, PEER).unwrap();
@@ -827,7 +827,7 @@ async fn scenario_16_varying_the_actor_name_does_not_get_past_the_per_peer_bucke
 
 #[test]
 fn scenario_20_a_local_user_name_with_an_at_sign_is_rejected() {
-    use shelf::config::{check_user_name, Config};
+    use vault::config::{check_user_name, Config};
     for bad in ["x@host", "@", "a b", "", "a/b", "bob@bob.example", &"n".repeat(65)] {
         assert!(check_user_name(bad).is_err(), "{bad:?}");
         let toml = format!("[[users]]\nname = {bad:?}\n");
@@ -850,7 +850,7 @@ mod vw {
     use std::{fs, net::SocketAddr, path::PathBuf, sync::atomic::{AtomicU32, Ordering}};
     use axum::{http::StatusCode, Router};
     use serde_json::{json, Value};
-    use shelf::{
+    use vault::{
         config::{hash_token, Access},
         peer::{identity::Identity, ops::PeerGrants, registry::Registry},
         util,
@@ -865,7 +865,7 @@ mod vw {
     static N: AtomicU32 = AtomicU32::new(0);
 
     fn tmp(label: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("shelf-viewer-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let d = std::env::temp_dir().join(format!("vault-viewer-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("notes")).unwrap();
         d
@@ -907,7 +907,7 @@ mod vw {
         seed(&owner_dir, "projects/demo/b.md", "# B\nsibling-body\n");
         seed(&owner_dir, "projects/demo/sub/c.md", "# C\nsub-body\n");
         seed(&owner_dir, "projects/other/x.md", "# X\nungranted-body\n");
-        fs::write(owner_dir.join("shelf.toml"), "[peer]\nallow_http_loopback = true\n").unwrap();
+        fs::write(owner_dir.join("vault.toml"), "[peer]\nallow_http_loopback = true\n").unwrap();
         let now = util::now_secs();
         let mut reg = Registry::default();
         reg.add_pending(GRANTEE_HOST, &gid, None, &[], now - 100).unwrap();
@@ -917,7 +917,7 @@ mod vw {
         g.add(SAM, "projects/demo", Access::ReadWrite, "root", now, None).unwrap();
         g.add(KIM, "projects/demo", Access::Read, "root", now, None).unwrap();
         g.save(&owner_dir).unwrap();
-        let owner = shelf::http::app(&owner_dir).unwrap();
+        let owner = vault::http::app(&owner_dir).unwrap();
         let bro_host = serve(owner.clone()).await;
 
         // A port nothing listens on (the dead mount).
@@ -925,9 +925,9 @@ mod vw {
         let dead_host = l.local_addr().unwrap().to_string();
         drop(l);
 
-        let h = shelf::auth::hash_password(PW).unwrap();
+        let h = vault::auth::hash_password(PW).unwrap();
         fs::write(
-            grantee_dir.join("shelf.toml"),
+            grantee_dir.join("vault.toml"),
             format!(
                 r#"trust_proxy = ["127.0.0.1"]
 
@@ -976,7 +976,7 @@ mod vw {
         reg.approve("gone.example", "test", now - 90).unwrap();
         reg.revoke("gone.example").unwrap();
         reg.save(&grantee_dir).unwrap();
-        let grantee = shelf::http::app(&grantee_dir).unwrap();
+        let grantee = vault::http::app(&grantee_dir).unwrap();
         World { owner_dir, owner, bro_host, grantee_dir, grantee, dead_host }
     }
 

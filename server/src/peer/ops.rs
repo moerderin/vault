@@ -39,7 +39,7 @@ use serde_json::{json, Map, Value};
 use crate::{
     audit,
     config::{sha256_hex, Access, Config, Grant, Token},
-    error::{Kind, Result, ShelfError},
+    error::{Kind, Result, VaultError},
     http::{AppState, Peer, NOTE_BODY_LIMIT, SMALL_BODY_LIMIT},
     paths,
     peer::{
@@ -52,7 +52,7 @@ use crate::{
     util,
 };
 
-pub const PROTOCOL: &str = "shelf/1";
+pub const PROTOCOL: &str = "vault/1";
 const GRANTS_FILE: &str = "peer-grants.toml";
 
 /// Operations served by this module: F7a reads, F7b writes.
@@ -139,7 +139,7 @@ impl UnconditionalWrite {
         match s {
             "allow" => Ok(UnconditionalWrite::Allow),
             "deny" => Ok(UnconditionalWrite::Deny),
-            other => Err(ShelfError::bad_request(format!(
+            other => Err(VaultError::bad_request(format!(
                 "unknown unconditional_write value {other:?}; valid options: {}",
                 Self::OPTIONS.join(", ")
             ))),
@@ -194,9 +194,9 @@ pub struct PeerGrants {
     pub grants: Vec<PeerGrant>,
 }
 
-fn storage_err(path: &Path, e: impl std::fmt::Display) -> ShelfError {
-    eprintln!("shelf: peer grants {}: {e}", path.display());
-    ShelfError::internal("storage error")
+fn storage_err(path: &Path, e: impl std::fmt::Display) -> VaultError {
+    eprintln!("vault: peer grants {}: {e}", path.display());
+    VaultError::internal("storage error")
 }
 
 /// `name@host` with `name` in `[a-z0-9-]{2,32}` and a valid peer host.
@@ -254,7 +254,7 @@ impl PeerGrants {
     /// Add a grant. `folder` is normalized here (the same function every call uses).
     pub fn add(&mut self, grantee: &str, folder: &str, access: Access, created_by: &str, now: u64, expires_at: Option<u64>) -> Result<&PeerGrant> {
         if !valid_grantee(grantee) {
-            return Err(ShelfError::bad_request("grantee must be name@host"));
+            return Err(VaultError::bad_request("grantee must be name@host"));
         }
         let folder = paths::grant_folder(folder)?;
         let id = format!("pg_{}", util::b64url(&util::random_bytes::<9>()));
@@ -267,7 +267,7 @@ impl PeerGrants {
     /// current delegable grants on every call. `request_id` is absent for a direct grant.
     pub fn add_delegated(&mut self, grantee: &str, folder: &str, access: Access, granted_by: &str, request_id: Option<&str>, now: u64, expires_at: Option<u64>) -> Result<&PeerGrant> {
         if !valid_grantee(grantee) {
-            return Err(ShelfError::bad_request("grantee must be name@host"));
+            return Err(VaultError::bad_request("grantee must be name@host"));
         }
         let folder = paths::grant_folder(folder)?;
         let id = format!("pg_{}", util::b64url(&util::random_bytes::<9>()));
@@ -289,7 +289,7 @@ impl PeerGrants {
 
     /// Mark a grant revoked as of `now`.
     pub fn revoke(&mut self, id: &str, now: u64) -> Result<()> {
-        let g = self.grants.iter_mut().find(|g| g.id == id).ok_or_else(|| ShelfError::not_found("no such grant"))?;
+        let g = self.grants.iter_mut().find(|g| g.id == id).ok_or_else(|| VaultError::not_found("no such grant"))?;
         if g.revoked_at.is_none() {
             g.revoked_at = Some(now);
         }
@@ -333,6 +333,26 @@ pub fn effective_grants(cfg: &Config, rows: Vec<PeerGrant>, peer_introduced: boo
     out
 }
 
+/// Private homes for a peer principal (docs/PRIVATE-HOMES.md): every home is blocked except the
+/// parts a local user delegated from their OWN home (`granted_by` = the home's owner and the row's
+/// folder inside that home). A whole-tree row never opens a home, whoever made it.
+pub fn peer_private(cfg: &Config, rows: &[PeerGrant]) -> crate::config::Private {
+    let homes: Vec<String> = cfg.users.iter().map(|u| u.name.to_ascii_lowercase()).collect();
+    let mut allow = Vec::new();
+    for r in rows {
+        let Some(by) = r.granted_by.as_deref() else { continue };
+        let head = r.folder.split('/').next().unwrap_or("");
+        if !head.is_empty() && head.eq_ignore_ascii_case(by) && homes.contains(&by.to_ascii_lowercase()) {
+            let l = match r.folder.split_once('/') {
+                Some((h, rest)) => format!("{}/{rest}", h.to_ascii_lowercase()),
+                None => r.folder.to_ascii_lowercase(),
+            };
+            allow.push(l);
+        }
+    }
+    crate::config::Private { homes, allow }
+}
+
 /// The grant that decides access to `rel`: among the grants covering it, the most specific
 /// folder wins, and the higher access wins between grants of the same folder (PROTOCOL 4).
 fn deciding_grant<'a>(grants: &'a [PeerGrant], rel: &str) -> Option<&'a PeerGrant> {
@@ -365,7 +385,7 @@ fn carries_note(op: &str) -> bool {
     matches!(op, "write" | "edit" | "append")
 }
 
-fn audit_auth_failure(state: &AppState, e: &ShelfError, uri: &Uri, ip: &str) {
+fn audit_auth_failure(state: &AppState, e: &VaultError, uri: &Uri, ip: &str) {
     // The caller is not proven, so this goes to the shared log as an `auth` failure (which the
     // audit module aggregates per source), not to the peer table.
     let via = format!("peer:{}", e.peer.as_deref().unwrap_or("-"));
@@ -389,7 +409,7 @@ async fn op_route(
     }
     // 2. A body past the limit is refused unread (declared length), or cut off while it streams.
     let limit = if carries_note(&op) { NOTE_BODY_LIMIT } else { OP_SMALL_BODY_LIMIT };
-    let too_big = || ShelfError::too_large(format!("request body is larger than {} KiB", limit / 1024));
+    let too_big = || VaultError::too_large(format!("request body is larger than {} KiB", limit / 1024));
     if headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n > limit) {
         state.ip_gate.failed(&ip);
         return crate::http::error_response(too_big());
@@ -454,7 +474,7 @@ fn handle(state: &AppState, pctx: &PeerCtx, octx: &OpsCtx, op: &str, headers: &H
 #[allow(clippy::too_many_arguments)]
 fn run_op(state: &AppState, octx: &OpsCtx, v: &Verified, host: &str, op: &str, body: &[u8], now: u64, info: &mut AuditInfo) -> Result<Value> {
     let op = check_op(op)?;
-    let actor = v.acting_user.clone().ok_or_else(|| ShelfError::bad_signature("shelf-acting-user is missing"))?;
+    let actor = v.acting_user.clone().ok_or_else(|| VaultError::bad_signature("vault-acting-user is missing"))?;
     // PROTOCOL 12: the per-peer bucket, then the (peer, acting user, class) bucket. A refused
     // call costs nothing and never reaches the grants or the disk.
     octx.limiter.check_peer_call(&v.peer, &actor, OpClass::of_op(op)?)?;
@@ -470,6 +490,7 @@ fn run_op(state: &AppState, octx: &OpsCtx, v: &Verified, host: &str, op: &str, b
         user: actor.clone(),
         sha256: String::new(),
         grants: grants.iter().map(|g| Grant { folder: g.folder.clone(), access: g.access }).collect(),
+        private: peer_private(&state.config(), &grants),
     };
     let mut c = Call { state, octx, sum_budget: SUM_BUDGET_BYTES, grants, token, actor, peer: v.peer.clone(), host: host.to_string(), table, info };
     c.dispatch(op, &args)
@@ -477,7 +498,7 @@ fn run_op(state: &AppState, octx: &OpsCtx, v: &Verified, host: &str, op: &str, b
 
 fn check_op(op: &str) -> Result<&'static str> {
     OPS.iter().copied().find(|o| *o == op).ok_or_else(|| {
-        ShelfError::bad_request(format!("unknown operation {op:?}; valid options: {}", OPS.join(", ")))
+        VaultError::bad_request(format!("unknown operation {op:?}; valid options: {}", OPS.join(", ")))
             .with_details(json!({ "reason": "unknown_operation", "valid": OPS }))
     })
 }
@@ -488,7 +509,7 @@ fn parse_args(body: &[u8]) -> Result<Map<String, Value>> {
     }
     match serde_json::from_slice::<Value>(body) {
         Ok(Value::Object(m)) => Ok(m),
-        _ => Err(ShelfError::bad_request("body must be a JSON object")),
+        _ => Err(VaultError::bad_request("body must be a JSON object")),
     }
 }
 
@@ -496,18 +517,18 @@ fn opt_str<'a>(a: &'a Map<String, Value>, k: &str) -> Result<Option<&'a str>> {
     match a.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
-        Some(_) => Err(ShelfError::bad_request(format!("field {k:?} must be a string"))),
+        Some(_) => Err(VaultError::bad_request(format!("field {k:?} must be a string"))),
     }
 }
 
 fn need_str<'a>(a: &'a Map<String, Value>, k: &str) -> Result<&'a str> {
-    opt_str(a, k)?.ok_or_else(|| ShelfError::bad_request(format!("missing field {k:?}")))
+    opt_str(a, k)?.ok_or_else(|| VaultError::bad_request(format!("missing field {k:?}")))
 }
 
 fn opt_u64(a: &Map<String, Value>, k: &str) -> Result<Option<u64>> {
     match a.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().map(Some).ok_or_else(|| ShelfError::bad_request(format!("field {k:?} must be a non-negative integer"))),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| VaultError::bad_request(format!("field {k:?} must be a non-negative integer"))),
     }
 }
 
@@ -515,7 +536,7 @@ fn opt_u64(a: &Map<String, Value>, k: &str) -> Result<Option<u64>> {
 fn ranged(a: &Map<String, Value>, k: &str, default: u64, max: u64) -> Result<u64> {
     let n = opt_u64(a, k)?.unwrap_or(default);
     if n == 0 || n > max {
-        return Err(ShelfError::bad_request(format!("field {k:?} must be between 1 and {max}")));
+        return Err(VaultError::bad_request(format!("field {k:?} must be between 1 and {max}")));
     }
     Ok(n)
 }
@@ -527,7 +548,7 @@ pub fn wire_sum(hex: &str) -> String {
 
 /// Parse `sha256:<64 lowercase hex>` into bare hex.
 pub fn parse_sum(s: &str) -> Result<String> {
-    let bad = || ShelfError::bad_request(format!("checksum must look like sha256:<64 lowercase hex characters>, got {s:?}"));
+    let bad = || VaultError::bad_request(format!("checksum must look like sha256:<64 lowercase hex characters>, got {s:?}"));
     let hex = s.strip_prefix("sha256:").ok_or_else(bad)?;
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(bad());
@@ -538,9 +559,9 @@ pub fn parse_sum(s: &str) -> Result<String> {
 /// Store errors reach a peer without the local `forbidden` wording: grants were already
 /// checked on the normalized path, so a `forbidden` from the store is a symlink that leaves the
 /// granted area, and an outside path is `not_found` for peers (no existence leak).
-fn map_store(e: ShelfError) -> ShelfError {
+fn map_store(e: VaultError) -> VaultError {
     if e.kind == Kind::Forbidden {
-        ShelfError::not_found("path is not accessible")
+        VaultError::not_found("path is not accessible")
     } else {
         e
     }
@@ -585,15 +606,22 @@ impl Call<'_> {
         let root = fs::canonicalize(self.state.data_dir.join("notes")).ok()?;
         // Where the link really lands must itself be covered by one of the caller's grants.
         let landed = real.strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/");
+        if self.token.private.blocks(&landed) {
+            return None;
+        }
         deciding_grant(&self.grants, &landed).map(|_| p)
     }
 
     /// Access check on a normalized path. Outside every grant: `not_found`. Inside a grant that
     /// is too low: `forbidden` with `required`.
     fn require(&mut self, rel: &str, need: Access) -> Result<()> {
+        // Private homes: another user's home looks like a path that does not exist.
+        if self.token.private.blocks(rel) {
+            return Err(VaultError::not_found(format!("no note or folder '{rel}'")));
+        }
         match deciding_grant(&self.grants, rel) {
-            None => Err(ShelfError::not_found(format!("no note or folder '{rel}'"))),
-            Some(g) if g.access < need => Err(ShelfError::forbidden(format!("your grant for '{}' is read-only", folder_wire(&g.folder)))
+            None => Err(VaultError::not_found(format!("no note or folder '{rel}'"))),
+            Some(g) if g.access < need => Err(VaultError::forbidden(format!("your grant for '{}' is read-only", folder_wire(&g.folder)))
                 .with_details(json!({ "required": "readwrite", "grant_access": "read" }))),
             Some(g) => {
                 self.info.grant_id = Some(g.id.clone());
@@ -604,6 +632,9 @@ impl Call<'_> {
 
     /// A folder may be listed or searched when it is inside a grant or an ancestor of one.
     fn require_dir_visible(&mut self, rel: &str) -> Result<()> {
+        if self.token.private.hides_dir(rel) {
+            return Err(VaultError::not_found(format!("no folder '{rel}'")));
+        }
         if let Some(g) = deciding_grant(&self.grants, rel) {
             self.info.grant_id = Some(g.id.clone());
             return Ok(());
@@ -612,7 +643,7 @@ impl Call<'_> {
             self.info.grant_id = Some(g.id.clone());
             return Ok(());
         }
-        Err(ShelfError::not_found(format!("no folder '{rel}'")))
+        Err(VaultError::not_found(format!("no folder '{rel}'")))
     }
 
     fn dispatch(&mut self, op: &str, a: &Map<String, Value>) -> Result<Value> {
@@ -662,7 +693,7 @@ impl Call<'_> {
             let table = IdemTable::load(&self.state.data_dir, now)?;
             if let Some(e) = table.entries.get(slot) {
                 if e.op != op || e.req_hash != req_hash {
-                    return Err(ShelfError::conflict("this idempotency_key was already used for a different request")
+                    return Err(VaultError::conflict("this idempotency_key was already used for a different request")
                         .with_details(json!({ "reason": "idempotency_key_reuse" })));
                 }
                 if let Some(p) = e.result.get("path").and_then(Value::as_str) {
@@ -679,13 +710,13 @@ impl Call<'_> {
             "append" => self.append(a),
             "move" => self.move_op(a),
             "delete" => self.delete(a),
-            _ => Err(ShelfError::internal("operation is not wired")),
+            _ => Err(VaultError::internal("operation is not wired")),
         }?;
         if let Some(slot) = slot {
             let mut table = IdemTable::load(&self.state.data_dir, now)?;
             if table.entries.len() >= IDEMPOTENCY_MAX {
                 // The write already happened; say so rather than lose the key silently.
-                return Err(ShelfError::overloaded("idempotency table is full; the write was applied")
+                return Err(VaultError::overloaded("idempotency table is full; the write was applied")
                     .with_outcome("applied")
                     .with_details(json!({ "result": result })));
             }
@@ -714,7 +745,7 @@ impl Call<'_> {
         let reg = self.state.peer_registry.load(&self.state.data_dir)?;
         match reg.peers.iter().find(|p| p.name == self.peer) {
             Some(p) if matches!(p.status, PeerStatus::Active | PeerStatus::Introduced) => Ok(()),
-            _ => Err(ShelfError::forbidden("peer is not active").with_details(json!({ "reason": "peer_revoked" }))),
+            _ => Err(VaultError::forbidden("peer is not active").with_details(json!({ "reason": "peer_revoked" }))),
         }
     }
 
@@ -731,8 +762,8 @@ impl Call<'_> {
         self.disk_sum(rel)
     }
 
-    fn conflict_with(&self, rel: &str, msg: &str) -> ShelfError {
-        ShelfError::conflict(msg.to_string()).with_details(json!({ "current_checksum": self.current_sum(rel) }))
+    fn conflict_with(&self, rel: &str, msg: &str) -> VaultError {
+        VaultError::conflict(msg.to_string()).with_details(json!({ "current_checksum": self.current_sum(rel) }))
     }
 
     fn write(&mut self, a: &Map<String, Value>) -> Result<Value> {
@@ -742,7 +773,7 @@ impl Call<'_> {
         self.require(&rel, Access::ReadWrite)?;
         let cond = parse_condition(a, "if_checksum")?;
         if cond == Cond::Unconditional && self.table.unconditional_write != UnconditionalWrite::Allow {
-            return Err(ShelfError::bad_request(
+            return Err(VaultError::bad_request(
                 "if_checksum is required: use \"absent\" for a new note or sha256:<hex> for an existing one (unconditional overwrite is not enabled on this server)",
             )
             .with_details(json!({ "reason": "if_checksum_required", "valid": ["absent", "sha256:<hex>"] })));
@@ -750,7 +781,7 @@ impl Call<'_> {
         let existed = self.stat(&rel).is_some();
         if !existed && fs::symlink_metadata(self.notes_path(&rel)).is_ok() {
             // Something is there but it lands outside the grant (a link): not accessible, no details.
-            return Err(ShelfError::not_found("path is not accessible"));
+            return Err(VaultError::not_found("path is not accessible"));
         }
         self.info.checksum_before = self.current_sum(&rel);
         let expected = match &cond {
@@ -776,26 +807,26 @@ impl Call<'_> {
         self.require(&rel, Access::ReadWrite)?;
         let want = parse_sum(need_str(a, "checksum")?)?;
         let old = need_str(a, "old_text")?;
-        let new = opt_str(a, "new_text")?.ok_or_else(|| ShelfError::bad_request("missing field \"new_text\""))?;
+        let new = opt_str(a, "new_text")?.ok_or_else(|| VaultError::bad_request("missing field \"new_text\""))?;
         let replace_all = match a.get("replace_all") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(ShelfError::bad_request("field \"replace_all\" must be true or false")),
+            Some(_) => return Err(VaultError::bad_request("field \"replace_all\" must be true or false")),
         };
         let cur = self.store().read(&self.token, &rel).map_err(map_store)?;
         self.info.checksum_before = Some(wire_sum(&cur.checksum));
         if cur.checksum != want {
-            return Err(ShelfError::conflict("checksum mismatch").with_details(json!({ "current_checksum": wire_sum(&cur.checksum) })));
+            return Err(VaultError::conflict("checksum mismatch").with_details(json!({ "current_checksum": wire_sum(&cur.checksum) })));
         }
         if old.is_empty() {
-            return Err(ShelfError::bad_request("old_text must not be empty").with_details(json!({ "reason": "old_text_not_found" })));
+            return Err(VaultError::bad_request("old_text must not be empty").with_details(json!({ "reason": "old_text_not_found" })));
         }
         let count = cur.content.matches(old).count();
         if count == 0 {
-            return Err(ShelfError::bad_request("old_text was not found in the note").with_details(json!({ "reason": "old_text_not_found" })));
+            return Err(VaultError::bad_request("old_text was not found in the note").with_details(json!({ "reason": "old_text_not_found" })));
         }
         if count > 1 && !replace_all {
-            return Err(ShelfError::bad_request(format!("old_text occurs {count} times; add context or set replace_all"))
+            return Err(VaultError::bad_request(format!("old_text occurs {count} times; add context or set replace_all"))
                 .with_details(json!({ "reason": "old_text_ambiguous", "occurrences": count })));
         }
         let updated = if replace_all { cur.content.replace(old, new) } else { cur.content.replacen(old, new, 1) };
@@ -812,10 +843,10 @@ impl Call<'_> {
         let create = match a.get("create") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(ShelfError::bad_request("field \"create\" must be true or false")),
+            Some(_) => return Err(VaultError::bad_request("field \"create\" must be true or false")),
         };
         if !create && self.stat(&rel).is_none() {
-            return Err(ShelfError::not_found(format!("no note '{rel}'; pass create:true to create it")));
+            return Err(VaultError::not_found(format!("no note '{rel}'; pass create:true to create it")));
         }
         self.info.checksum_before = self.current_sum(&rel);
         let r = self.store().write(&self.token, &rel, content, true, None).map_err(map_store)?;
@@ -848,7 +879,7 @@ impl Call<'_> {
         self.require(&from, Access::ReadWrite)?;
         self.require(&to, Access::ReadWrite).map_err(|e| {
             if e.kind == Kind::NotFound {
-                ShelfError::not_found("the destination is outside your grants; a move cannot leave them")
+                VaultError::not_found("the destination is outside your grants; a move cannot leave them")
             } else {
                 e
             }
@@ -954,7 +985,7 @@ impl Call<'_> {
         let r = self.store().list(&self.token, folder).map_err(map_store)?;
         for e in r.entries {
             if out.len() >= MAX_LIST_COLLECT {
-                return Err(ShelfError::bad_request("too many entries; list a narrower folder or use a smaller depth").with_details(json!({ "reason": "too_many_entries" })));
+                return Err(VaultError::bad_request("too many entries; list a narrower folder or use a smaller depth").with_details(json!({ "reason": "too_many_entries" })));
             }
             if e.kind == "dir" && depth > 1 {
                 self.collect(&e.path, depth - 1, out)?;
@@ -980,7 +1011,7 @@ impl Call<'_> {
     fn search(&mut self, a: &Map<String, Value>) -> Result<Value> {
         let query = need_str(a, "query")?;
         if query.chars().count() > MAX_QUERY_CHARS {
-            return Err(ShelfError::bad_request(format!("query is limited to {MAX_QUERY_CHARS} characters")));
+            return Err(VaultError::bad_request(format!("query is limited to {MAX_QUERY_CHARS} characters")));
         }
         let scope = paths::normalize(opt_str(a, "scope")?.unwrap_or(""))?;
         self.info.path = Some(scope.clone());
@@ -1059,7 +1090,8 @@ fn write_peer_audit(state: &AppState, octx: &OpsCtx, v: &Verified, op: &str, inf
         Ok(_) => ("ok".to_string(), "applied"),
         Err(e) => (e.code().to_string(), e.outcome()),
     };
-    let clean = |s: &Option<String>, n: usize| s.as_ref().map(|s| util::clean_field(s, n));
+    let homes = crate::config::Private::all_homes(&state.config());
+    let clean = |s: &Option<String>, n: usize| s.as_ref().map(|s| util::clean_field(&homes.redact(s), n));
     let line = json!({
         "id": ulid(),
         "ts": util::rfc3339(now),
@@ -1097,7 +1129,7 @@ fn write_peer_audit(state: &AppState, octx: &OpsCtx, v: &Verified, op: &str, inf
     }
     let res = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(text.as_bytes()));
     if let Err(e) = res {
-        eprintln!("shelf: peer audit write failed: {e}");
+        eprintln!("vault: peer audit write failed: {e}");
     }
 }
 
@@ -1130,7 +1162,7 @@ fn read_tail(path: &Path, max: u64) -> Vec<Value> {
 /// An admin-capable bearer token (admin role and a root readwrite grant), else the same 404 as
 /// an unknown path (the endpoint is not advertised to callers without credentials).
 fn audit_admin(state: &AppState, headers: &HeaderMap) -> Result<()> {
-    crate::peer::handshake::require_admin(state, headers).map(|_| ()).map_err(|_| ShelfError::not_found("not found"))
+    crate::peer::handshake::require_admin(state, headers).map(|_| ()).map_err(|_| VaultError::not_found("not found"))
 }
 
 /// `GET /v1/admin/audit?limit=N&via=all|peer|local&peer=<host>`: newest first. Reads the peer
@@ -1148,15 +1180,15 @@ async fn audit_route(axum::extract::State(state): axum::extract::State<Arc<AppSt
             return Err(e);
         }
         if let Some(bad) = q.keys().find(|k| !AUDIT_PARAMS.contains(&k.as_str())) {
-            return Err(ShelfError::bad_request(format!("unknown parameter {bad:?}; valid parameters: {}", AUDIT_PARAMS.join(", "))));
+            return Err(VaultError::bad_request(format!("unknown parameter {bad:?}; valid parameters: {}", AUDIT_PARAMS.join(", "))));
         }
         let limit = match q.get("limit") {
             None => 100,
-            Some(s) => s.parse::<u64>().ok().filter(|n| (1..=AUDIT_MAX_LIMIT).contains(n)).ok_or_else(|| ShelfError::bad_request(format!("limit must be a number from 1 to {AUDIT_MAX_LIMIT}")))?,
+            Some(s) => s.parse::<u64>().ok().filter(|n| (1..=AUDIT_MAX_LIMIT).contains(n)).ok_or_else(|| VaultError::bad_request(format!("limit must be a number from 1 to {AUDIT_MAX_LIMIT}")))?,
         } as usize;
         let via = q.get("via").map(String::as_str).unwrap_or("all");
         if !AUDIT_VIA_OPTIONS.contains(&via) {
-            return Err(ShelfError::bad_request(format!("unknown via {via:?}; valid options: {}", AUDIT_VIA_OPTIONS.join(", "))));
+            return Err(VaultError::bad_request(format!("unknown via {via:?}; valid options: {}", AUDIT_VIA_OPTIONS.join(", "))));
         }
         let peer = q.get("peer").map(String::as_str);
         let mut all = Vec::new();
@@ -1205,7 +1237,7 @@ fn parse_condition(a: &Map<String, Value>, k: &str) -> Result<Cond> {
         None => Ok(Cond::Unconditional),
         Some("absent") => Ok(Cond::Absent),
         Some(s) => parse_sum(s).map(Cond::Sum).map_err(|_| {
-            ShelfError::bad_request(format!("{k} must be \"absent\" or sha256:<64 lowercase hex characters>, got {s:?}"))
+            VaultError::bad_request(format!("{k} must be \"absent\" or sha256:<64 lowercase hex characters>, got {s:?}"))
                 .with_details(json!({ "reason": "bad_if_checksum", "valid": ["absent", "sha256:<hex>"] }))
         }),
     }
@@ -1216,7 +1248,7 @@ fn valid_idempotency_key(k: &str) -> Result<&str> {
     if ok {
         Ok(k)
     } else {
-        Err(ShelfError::bad_request("idempotency_key must be 8 to 128 characters of letters, digits, '-', '_', '.' or ':' (a UUID works)")
+        Err(VaultError::bad_request("idempotency_key must be 8 to 128 characters of letters, digits, '-', '_', '.' or ':' (a UUID works)")
             .with_details(json!({ "reason": "bad_idempotency_key" })))
     }
 }
@@ -1296,7 +1328,7 @@ fn encode_cursor(after: &str) -> String {
 }
 
 fn decode_cursor(c: &str) -> Result<String> {
-    let bad = || ShelfError::bad_request("invalid cursor");
+    let bad = || VaultError::bad_request("invalid cursor");
     let raw = URL_SAFE_NO_PAD.decode(c).map_err(|_| bad())?;
     let v: Value = serde_json::from_slice(&raw).map_err(|_| bad())?;
     v.get("after").and_then(Value::as_str).map(str::to_string).ok_or_else(bad)
@@ -1307,7 +1339,7 @@ fn encode_offset(n: usize) -> String {
 }
 
 fn decode_offset(c: &str) -> Result<usize> {
-    let bad = || ShelfError::bad_request("invalid cursor");
+    let bad = || VaultError::bad_request("invalid cursor");
     let raw = URL_SAFE_NO_PAD.decode(c).map_err(|_| bad())?;
     let v: Value = serde_json::from_slice(&raw).map_err(|_| bad())?;
     v.get("offset").and_then(Value::as_u64).map(|n| n as usize).ok_or_else(bad)

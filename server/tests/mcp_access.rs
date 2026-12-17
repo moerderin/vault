@@ -11,7 +11,7 @@ use std::{
 
 use axum::{body::Body, http::Request, Router};
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     access::{answer, answer_grant, model::Wish, outbound, store::AccessStore, Answerer},
     config::{hash_token, Access, Config},
     util,
@@ -31,13 +31,13 @@ struct Srv {
 }
 
 async fn spawn(label: &str, cfg: impl FnOnce(&str) -> String) -> Srv {
-    let dir = std::env::temp_dir().join(format!("shelf-mcp-access-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let dir = std::env::temp_dir().join(format!("vault-mcp-access-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
-    fs::write(dir.join("shelf.toml"), cfg(&host)).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    fs::write(dir.join("vault.toml"), cfg(&host)).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     let serve = app.clone();
     tokio::spawn(async move {
         axum::serve(listener, serve.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
@@ -132,12 +132,12 @@ async fn call(s: &Srv, token: &str, name: &str, args: Value) -> (bool, Value) {
     (r["isError"].as_bool().unwrap_or(true), serde_json::from_str(r["content"][0]["text"].as_str().unwrap_or("null")).unwrap_or(Value::Null))
 }
 
-fn books(s: &Srv) -> shelf::access::model::Outgoing {
+fn books(s: &Srv) -> vault::access::model::Outgoing {
     AccessStore::open(&s.dir).unwrap().load_outgoing().unwrap()
 }
 
 fn cfg_of(s: &Srv) -> Config {
-    Config::load(&s.dir.join("shelf.toml")).unwrap()
+    Config::load(&s.dir.join("vault.toml")).unwrap()
 }
 
 fn grant_infinity(s2: &Srv, id: &str, message: &str) {
@@ -284,10 +284,10 @@ async fn docs_cover_the_access_tools_and_rules() {
             assert!(text.contains(phrase), "{path} misses '{phrase}'");
         }
     }
-    let skill = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../plugin/shelf/skills/shelf/SKILL.md")).unwrap();
+    let skill = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../plugin/vault/skills/vault/SKILL.md")).unwrap();
     for phrase in ["request_access", "answer_access_request", "never approve yourself", "confirmation code", "untrusted"] {
         assert!(skill.contains(phrase), "plugin skill misses '{phrase}'");
     }
-    let manifest = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../plugin/shelf/.claude-plugin/plugin.json")).unwrap();
+    let manifest = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../plugin/vault/.claude-plugin/plugin.json")).unwrap();
     assert!(manifest.contains("\"version\": \"0.2.0\""));
 }

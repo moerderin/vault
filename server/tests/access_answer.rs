@@ -18,14 +18,14 @@ use axum::{
     http::{header, Request, StatusCode},
 };
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     access::{
         answer::{self, AnswerInput, Channel, Ctx, Decision, Delivery, PushJob},
         model::{AccessRequest, Applied, Notified, RequestStatus},
         AccessStore,
     },
     config::{sha256_hex, Access, AccessConfig, Config, Grant},
-    error::{Kind, ShelfError},
+    error::{Kind, VaultError},
     peer::{identity::Identity, ops::PeerGrants, registry::Registry},
 };
 use tower::ServiceExt;
@@ -36,7 +36,7 @@ const DAY: u64 = 86_400;
 const ID: &str = "ar_01JAAAAAAAAA";
 
 fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-access-answer-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-access-answer-{}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
@@ -90,7 +90,7 @@ fn cfg() -> Config {
     Config::parse(&cfg_text()).unwrap()
 }
 
-fn reason(e: &ShelfError) -> String {
+fn reason(e: &VaultError) -> String {
     e.details.as_ref().and_then(|d| d["reason"].as_str()).unwrap_or("").to_string()
 }
 
@@ -386,7 +386,7 @@ fn a_grant_racing_a_withdraw_has_exactly_one_winner() {
         let (d2, g2) = (d.clone(), gate.clone());
         let b = std::thread::spawn(move || {
             g2.wait();
-            shelf::access::withdraw(&d2, ID, "kid@s1.example", "s1.example", T0 + 5)
+            vault::access::withdraw(&d2, ID, "kid@s1.example", "s1.example", T0 + 5)
         });
         let (ra, rb) = (a.join().unwrap(), b.join().unwrap());
         match status(&d, ID) {
@@ -519,7 +519,7 @@ fn retry_queue_backs_off_and_gives_up() {
 #[test]
 fn push_body_is_the_protocol_shape() {
     let mut j = job(ID, "granted", T0);
-    j.grants = vec![shelf::access::model::GrantRef { grant_id: "pg_1".into(), folder: "shared".into(), access: Access::Read, expires_at: Some(T0 + DAY) }];
+    j.grants = vec![vault::access::model::GrantRef { grant_id: "pg_1".into(), folder: "shared".into(), access: Access::Read, expires_at: Some(T0 + DAY) }];
     j.message = "hi".into();
     let b = answer::push_body(&j);
     assert_eq!(b, json!({"v":1,"request_id":ID,"status":"granted","grants":[{"grant_id":"pg_1","folder":"shared","access":"read","expires_at":T0 + DAY}],"message":"hi","answered_at":T0}));
@@ -575,7 +575,7 @@ fn switched_off_access_does_nothing() {
 #[tokio::test]
 async fn the_background_tick_runs_and_shuts_down_cleanly() {
     let d = world("tick", &["shared"], Access::Read);
-    fs::write(d.join("shelf.toml"), cfg_text()).unwrap();
+    fs::write(d.join("vault.toml"), cfg_text()).unwrap();
     let hits = Arc::new(AtomicU32::new(0));
     let h = hits.clone();
     let hook: answer::TickHook = Arc::new(move |_, _, _| {
@@ -620,9 +620,9 @@ async fn call(app: &axum::Router, token: &str, name: &str, args: Value) -> (bool
 #[tokio::test]
 async fn mcp_tools_for_the_target_side() {
     let d = world("mcp", &["shared"], Access::Read);
-    fs::write(d.join("shelf.toml"), cfg_text()).unwrap();
+    fs::write(d.join("vault.toml"), cfg_text()).unwrap();
     fs::create_dir_all(d.join("notes")).unwrap();
-    let app = shelf::http::app(&d).unwrap();
+    let app = vault::http::app(&d).unwrap();
     rebase(&d);
 
     // listed for every token
@@ -680,7 +680,7 @@ async fn mcp_tools_for_the_target_side() {
 }
 
 fn util_now() -> u64 {
-    shelf::util::now_secs()
+    vault::util::now_secs()
 }
 
 /// Move every stored request to the real clock (the MCP tools read the system time).

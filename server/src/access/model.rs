@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::{
     config::{intersect, Access, AccessConfig, Config, Grant},
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     paths,
 };
 
@@ -155,17 +155,17 @@ pub enum Applied {
     Repeated,
 }
 
-fn already_answered(status: RequestStatus) -> ShelfError {
-    ShelfError::conflict(format!("the request is already {}", status.as_str()))
+fn already_answered(status: RequestStatus) -> VaultError {
+    VaultError::conflict(format!("the request is already {}", status.as_str()))
         .with_details(json!({ "reason": "already_answered", "status": status.as_str() }))
 }
 
 fn bounded(s: &str, max: usize, what: &str) -> Result<()> {
     if s.len() > max {
-        return Err(ShelfError::bad_request(format!("{what} is longer than {max} bytes")));
+        return Err(VaultError::bad_request(format!("{what} is longer than {max} bytes")));
     }
     if s.chars().any(|c| c.is_control() && c != '\n') {
-        return Err(ShelfError::bad_request(format!("{what} contains control characters")));
+        return Err(VaultError::bad_request(format!("{what} contains control characters")));
     }
     Ok(())
 }
@@ -180,19 +180,19 @@ pub fn valid_request_id(s: &str) -> bool {
 /// (it means "ask what is available"). Duplicates collapse. Only syntax is checked.
 pub fn validate_paths(cfg: &AccessConfig, input: &[String]) -> Result<Vec<String>> {
     if input.len() as u64 > cfg.max_paths {
-        return Err(ShelfError::bad_request(format!("at most {} paths per request", cfg.max_paths)));
+        return Err(VaultError::bad_request(format!("at most {} paths per request", cfg.max_paths)));
     }
     let mut out: Vec<String> = Vec::new();
     for p in input {
         if p.len() > MAX_PATH_BYTES {
-            return Err(ShelfError::bad_request(format!("a path is longer than {MAX_PATH_BYTES} bytes")));
+            return Err(VaultError::bad_request(format!("a path is longer than {MAX_PATH_BYTES} bytes")));
         }
         let n = paths::normalize(p)?;
         if n.is_empty() {
-            return Err(ShelfError::bad_request("the whole tree cannot be requested; leave paths empty to ask what is available"));
+            return Err(VaultError::bad_request("the whole tree cannot be requested; leave paths empty to ask what is available"));
         }
         if n.starts_with('@') {
-            return Err(ShelfError::bad_request("mounts (@...) cannot be requested"));
+            return Err(VaultError::bad_request("mounts (@...) cannot be requested"));
         }
         if !out.contains(&n) {
             out.push(n);
@@ -211,11 +211,11 @@ pub fn validate_text(s: &str, max: usize, what: &str) -> Result<()> {
 pub fn check_level(cfg: &AccessConfig, level: Access, peer_active: bool) -> Result<()> {
     if level == Access::ReadWrite {
         if !peer_active {
-            return Err(ShelfError::forbidden("readwrite needs a paired server; across an unpaired server only read can be requested or granted")
+            return Err(VaultError::forbidden("readwrite needs a paired server; across an unpaired server only read can be requested or granted")
                 .with_details(json!({ "reason": "readwrite_needs_pairing" })));
         }
         if !cfg.allow_readwrite {
-            return Err(ShelfError::forbidden("readwrite access requests are switched off on this server").with_details(json!({ "reason": "readwrite_disabled" })));
+            return Err(VaultError::forbidden("readwrite access requests are switched off on this server").with_details(json!({ "reason": "readwrite_disabled" })));
         }
     }
     Ok(())
@@ -246,13 +246,13 @@ impl Incoming {
     /// handler answers uniformly, never with this error). Field checks are `validate_*`.
     pub fn insert(&mut self, req: AccessRequest, cfg: &AccessConfig, now: u64) -> Result<Inserted> {
         if !valid_request_id(&req.id) {
-            return Err(ShelfError::bad_request("request_id must look like ar_<ULID>"));
+            return Err(VaultError::bad_request("request_id must look like ar_<ULID>"));
         }
         if let Some(e) = self.requests.iter().find(|r| r.id == req.id && r.from_server == req.from_server) {
             return Ok(Inserted::Existing(e.id.clone()));
         }
         if self.requests.iter().any(|r| r.id == req.id) {
-            return Err(ShelfError::conflict("request id is already in use"));
+            return Err(VaultError::conflict("request id is already in use"));
         }
         if let Some(e) = self
             .requests
@@ -263,7 +263,7 @@ impl Incoming {
         }
         self.purge(now);
         let pending: Vec<&AccessRequest> = self.requests.iter().filter(|r| r.status == RequestStatus::Pending).collect();
-        let over = |what: &str| ShelfError::forbidden(format!("too many pending requests ({what})")).with_details(json!({ "reason": "too_many_pending" }));
+        let over = |what: &str| VaultError::forbidden(format!("too many pending requests ({what})")).with_details(json!({ "reason": "too_many_pending" }));
         if pending.len() as u64 >= cfg.max_pending_total {
             return Err(over("server"));
         }
@@ -287,12 +287,12 @@ impl Incoming {
     /// request past `expires_at` is `expired` (nothing is written here; the sweeper marks it).
     /// `by_user` (when given) must be the target user, else `not_found` (no leak).
     fn transition(&mut self, id: &str, by_user: Option<&str>, expect: RequestStatus, now: u64) -> Result<&mut AccessRequest> {
-        let r = self.requests.iter_mut().find(|r| r.id == id && by_user.is_none_or(|u| r.to == u)).ok_or_else(|| ShelfError::not_found("no such request"))?;
+        let r = self.requests.iter_mut().find(|r| r.id == id && by_user.is_none_or(|u| r.to == u)).ok_or_else(|| VaultError::not_found("no such request"))?;
         if r.status != expect {
             return Err(already_answered(r.status));
         }
         if expect == RequestStatus::Pending && now > r.expires_at {
-            return Err(ShelfError::expired("the request has expired").with_details(json!({ "reason": "request_expired" })));
+            return Err(VaultError::expired("the request has expired").with_details(json!({ "reason": "request_expired" })));
         }
         Ok(r)
     }
@@ -335,7 +335,7 @@ impl Incoming {
     /// Pending to withdrawn, by the sender only (`from` and `from_server` must match; anyone
     /// else gets `not_found`). A granted request is not undone by withdraw (`already_answered`).
     pub fn withdraw(&mut self, id: &str, from: &str, from_server: &str, now: u64) -> Result<Applied> {
-        let r = self.requests.iter_mut().find(|r| r.id == id && r.from == from && r.from_server == from_server).ok_or_else(|| ShelfError::not_found("no such request"))?;
+        let r = self.requests.iter_mut().find(|r| r.id == id && r.from == from && r.from_server == from_server).ok_or_else(|| VaultError::not_found("no such request"))?;
         match r.status {
             RequestStatus::Withdrawn => return Ok(Applied::Repeated),
             RequestStatus::Pending => {}
@@ -440,22 +440,22 @@ impl Outgoing {
     /// server is a paired (`active`) peer: `readwrite` is refused otherwise (`check_level`).
     pub fn insert(&mut self, req: OutRequest, cfg: &AccessConfig, peer_active: bool, now: u64) -> Result<()> {
         if !valid_request_id(&req.id) {
-            return Err(ShelfError::bad_request("request id must look like ar_<ULID>"));
+            return Err(VaultError::bad_request("request id must look like ar_<ULID>"));
         }
         check_level(cfg, req.level, peer_active)?;
         if self.requests.iter().any(|r| r.id == req.id) {
-            return Err(ShelfError::conflict("request id is already in use"));
+            return Err(VaultError::conflict("request id is already in use"));
         }
         self.purge(now);
         let mine = || self.requests.iter().filter(|r| r.user == req.user);
         if mine().filter(|r| r.status == RequestStatus::Pending).count() as u64 >= cfg.out_pending_per_user {
-            return Err(ShelfError::rate_limited(3600, "too many requests waiting for an answer; wait for one or withdraw it"));
+            return Err(VaultError::rate_limited(3600, "too many requests waiting for an answer; wait for one or withdraw it"));
         }
         if mine().filter(|r| r.created_at + 86_400 > now).count() as u64 >= cfg.out_per_user_per_day {
-            return Err(ShelfError::rate_limited(3600, "too many access requests in the last 24 hours"));
+            return Err(VaultError::rate_limited(3600, "too many access requests in the last 24 hours"));
         }
         if self.requests.len() >= MAX_RECORDS {
-            return Err(ShelfError::rate_limited(3600, "too many stored access requests"));
+            return Err(VaultError::rate_limited(3600, "too many stored access requests"));
         }
         self.requests.push(req);
         Ok(())
@@ -466,7 +466,7 @@ impl Outgoing {
     /// is `Repeated`; anything else is `already_answered`.
     pub fn record_answer(&mut self, id: &str, status: RequestStatus, grants: Vec<GrantRef>, message: &str, answered_at: u64) -> Result<Applied> {
         validate_text(message, MAX_MESSAGE_BYTES, "message")?;
-        let r = self.requests.iter_mut().find(|r| r.id == id).ok_or_else(|| ShelfError::not_found("no such request"))?;
+        let r = self.requests.iter_mut().find(|r| r.id == id).ok_or_else(|| VaultError::not_found("no such request"))?;
         if r.status == status {
             return Ok(Applied::Repeated);
         }
@@ -490,7 +490,7 @@ impl Outgoing {
 
     /// The requester withdraws a pending request (the push to S2 is the caller's).
     pub fn withdraw(&mut self, id: &str, user: &str, now: u64) -> Result<Applied> {
-        let r = self.requests.iter_mut().find(|r| r.id == id && r.user == user).ok_or_else(|| ShelfError::not_found("no such request"))?;
+        let r = self.requests.iter_mut().find(|r| r.id == id && r.user == user).ok_or_else(|| VaultError::not_found("no such request"))?;
         match r.status {
             RequestStatus::Withdrawn => Ok(Applied::Repeated),
             RequestStatus::Pending => {
@@ -552,8 +552,8 @@ pub struct DelegationInput<'a> {
     pub now: u64,
 }
 
-fn refuse(reason: &'static str, message: impl Into<String>) -> ShelfError {
-    ShelfError::forbidden(message).with_details(json!({ "reason": reason }))
+fn refuse(reason: &'static str, message: impl Into<String>) -> VaultError {
+    VaultError::forbidden(message).with_details(json!({ "reason": reason }))
 }
 
 /// Folders the server keeps for itself, never delegable: the notification area, the trash, and
@@ -596,10 +596,10 @@ pub fn delegable_folders(cfg: &Config, user: &str) -> Vec<Grant> {
 /// `mount_not_allowed`, `readwrite_needs_pairing`, `readwrite_disabled`, `duration_too_long`.
 pub fn check_delegation(inp: &DelegationInput, wishes: &[Wish], duration_days: Option<u64>) -> Result<Vec<Delegated>> {
     if wishes.is_empty() {
-        return Err(ShelfError::bad_request("nothing to grant"));
+        return Err(VaultError::bad_request("nothing to grant"));
     }
     if wishes.len() > MAX_GRANT_FOLDERS {
-        return Err(ShelfError::bad_request(format!("at most {MAX_GRANT_FOLDERS} folders per answer")));
+        return Err(VaultError::bad_request(format!("at most {MAX_GRANT_FOLDERS} folders per answer")));
     }
     let ac = &inp.cfg.access;
     let Some(user) = inp.cfg.user(inp.granter).filter(|u| u.is_active()) else {
@@ -608,7 +608,7 @@ pub fn check_delegation(inp: &DelegationInput, wishes: &[Wish], duration_days: O
     let delegable = user.delegable_grants();
     let cap = [inp.max_duration_days.filter(|d| *d > 0), Some(ac.max_grant_days).filter(|d| *d > 0)].into_iter().flatten().min();
     let expires_at = match duration_days {
-        Some(0) => return Err(ShelfError::bad_request("duration must be at least 1 day")),
+        Some(0) => return Err(VaultError::bad_request("duration must be at least 1 day")),
         Some(d) if d > MAX_DURATION_DAYS => return Err(refuse("duration_too_long", format!("duration is longer than {MAX_DURATION_DAYS} days"))),
         Some(d) if cap.is_some_and(|c| d > c) => return Err(refuse("duration_too_long", format!("duration is longer than the {} day limit", cap.unwrap_or(0)))),
         None if cap.is_some() => return Err(refuse("duration_too_long", "access without an end date is not allowed here; choose a duration")),
@@ -626,6 +626,10 @@ pub fn check_delegation(inp: &DelegationInput, wishes: &[Wish], duration_days: O
         }
         if folder.is_empty() && !ac.allow_root_delegation {
             return Err(refuse("root_not_allowed", "the whole tree cannot be shared; choose folders"));
+        }
+        // Private homes: only the home's owner may hand out a folder inside it, and only their own.
+        if let Err(m) = crate::config::check_home_grant(inp.cfg, inp.granter, &folder) {
+            return Err(refuse("private_home", m));
         }
         check_level(ac, w.access, inp.peer_active)?;
         let covered = delegable.iter().any(|g| paths::covers(&g.folder, &folder) && g.access >= w.access);

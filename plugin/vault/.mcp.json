@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "vault": {
+      "type": "http",
+      "url": "${VAULT_URL}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${VAULT_TOKEN}"
+      }
+    }
+  }
+}

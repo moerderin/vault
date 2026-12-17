@@ -29,7 +29,7 @@ use serde_json::{json, Map, Value};
 use crate::{
     api::Args,
     config::{intersect, Access, Grant, Token},
-    error::{Kind, Result, ShelfError},
+    error::{Kind, Result, VaultError},
     http::AppState,
     note, paths,
     peer::{
@@ -69,7 +69,7 @@ impl ShareExpiry {
             "14d" => Ok(ShareExpiry::Days(14)),
             "90d" => Ok(ShareExpiry::Days(90)),
             "never" => Ok(ShareExpiry::Never),
-            other => Err(ShelfError::bad_request(format!("invalid expiry {other:?}; valid options: {}", Self::options_text()))
+            other => Err(VaultError::bad_request(format!("invalid expiry {other:?}; valid options: {}", Self::options_text()))
                 .with_details(json!({ "reason": "invalid_option", "field": "expires", "valid": Self::OPTIONS }))),
         }
     }
@@ -87,12 +87,12 @@ impl ShareExpiry {
     /// refused with the list.
     pub fn from_agent_args(days: Option<u64>, never: Option<bool>) -> Result<ShareExpiry> {
         match (days, never.unwrap_or(false)) {
-            (Some(_), true) => Err(ShelfError::bad_request("give either expires_in_days or never=true, not both")),
+            (Some(_), true) => Err(VaultError::bad_request("give either expires_in_days or never=true, not both")),
             (None, true) => Ok(ShareExpiry::Never),
             (None, false) => Ok(ShareExpiry::DEFAULT),
             (Some(d), false) => {
                 Self::parse(&format!("{d}d")).map_err(|_| {
-                    ShelfError::bad_request(format!("invalid expires_in_days {d}; valid options: 1, 14 (default), 90, or never=true"))
+                    VaultError::bad_request(format!("invalid expires_in_days {d}; valid options: 1, 14 (default), 90, or never=true"))
                         .with_details(json!({ "reason": "invalid_option", "field": "expires_in_days", "valid": [1, 14, 90] }))
                 })
             }
@@ -113,7 +113,7 @@ pub const SHARE_ACCESS_OPTIONS: &[&str] = &["read"];
 fn check_access_option(v: Option<&str>) -> Result<()> {
     match v {
         None | Some("read") => Ok(()),
-        Some(other) => Err(ShelfError::bad_request(format!("invalid access {other:?}; valid options: {}", SHARE_ACCESS_OPTIONS.join(", ")))
+        Some(other) => Err(VaultError::bad_request(format!("invalid access {other:?}; valid options: {}", SHARE_ACCESS_OPTIONS.join(", ")))
             .with_details(json!({ "reason": "invalid_option", "field": "access", "valid": SHARE_ACCESS_OPTIONS }))),
     }
 }
@@ -122,7 +122,7 @@ fn str_arg<'a>(a: &'a Map<String, Value>, k: &str) -> Result<Option<&'a str>> {
     match a.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
-        Some(_) => Err(ShelfError::bad_request(format!("field {k:?} must be a string"))),
+        Some(_) => Err(VaultError::bad_request(format!("field {k:?} must be a string"))),
     }
 }
 
@@ -134,7 +134,7 @@ fn str_arg<'a>(a: &'a Map<String, Value>, k: &str) -> Result<Option<&'a str>> {
 /// (target must be an existing note or a fully covered folder, root refused) applies. The answer
 /// carries a RELATIVE url: the owner does not know how the grantee reaches it.
 pub fn owner_share_create(store: &Store, token: &Token, a: &Map<String, Value>) -> Result<Value> {
-    let path = str_arg(a, "path")?.ok_or_else(|| ShelfError::bad_request("missing field \"path\""))?;
+    let path = str_arg(a, "path")?.ok_or_else(|| VaultError::bad_request("missing field \"path\""))?;
     let expiry = match str_arg(a, "expires")? {
         Some(s) => ShareExpiry::parse(s)?,
         None => ShareExpiry::DEFAULT,
@@ -146,7 +146,7 @@ pub fn owner_share_create(store: &Store, token: &Token, a: &Map<String, Value>) 
 
 /// `share.revoke`: only the creator (the same acting user) can revoke.
 pub fn owner_share_revoke(store: &Store, token: &Token, a: &Map<String, Value>) -> Result<Value> {
-    let id = str_arg(a, "id")?.ok_or_else(|| ShelfError::bad_request("missing field \"id\""))?;
+    let id = str_arg(a, "id")?.ok_or_else(|| VaultError::bad_request("missing field \"id\""))?;
     share::revoke(store, token, id)
 }
 
@@ -170,25 +170,27 @@ pub fn peer_share_principal(state: &AppState, rec: &ShareRecord) -> Option<Token
     if grants.is_empty() {
         return None;
     }
-    Some(Token { label: format!("share:{}", rec.id), user: rec.created_by.clone(), sha256: String::new(), grants })
+    let active = table.active_for(&rec.created_by, util::now_secs());
+    let private = crate::peer::ops::peer_private(&state.config(), &active);
+    Some(Token { label: format!("share:{}", rec.id), user: rec.created_by.clone(), sha256: String::new(), grants, private })
 }
 
 // ---- grantee side: share.create / share.revoke on a mount ---------------------------------------
 
-fn bad_url(peer: &str) -> ShelfError {
-    ShelfError::internal("the owner returned a malformed share url").with_peer(peer)
+fn bad_url(peer: &str) -> VaultError {
+    VaultError::internal("the owner returned a malformed share url").with_peer(peer)
 }
 
 /// `share_create` on `@alias/...`: forwarded to the owner, answered with the owner's URL.
 pub fn share_create_on_mount(store: &Store, token: &Token, a: &Args) -> Result<Value> {
-    let raw = a.path.as_deref().ok_or_else(|| ShelfError::bad_request("path (or identifier) is required"))?;
+    let raw = a.path.as_deref().ok_or_else(|| VaultError::bad_request("path (or identifier) is required"))?;
     let full = paths::normalize(raw)?;
-    let m = mounts::resolve(&full).ok_or_else(|| ShelfError::bad_request("not a mount path"))?;
+    let m = mounts::resolve(&full).ok_or_else(|| VaultError::bad_request("not a mount path"))?;
     // Scope first, then the option check; nothing has left this server yet.
     mounts::check_scope(token, &full, Access::ReadWrite)?;
     let expiry = ShareExpiry::from_agent_args(a.expires_in_days, a.never)?;
     if m.remote_path.is_empty() {
-        return Err(ShelfError::bad_request("the root of a mount cannot be shared; share a note or a folder inside it"));
+        return Err(VaultError::bad_request("the root of a mount cannot be shared; share a note or a folder inside it"));
     }
     let ctx = mounts::ctx(store)?;
     let peer = ctx.peer_for(&token.user, &m.alias)?;
@@ -230,10 +232,10 @@ pub fn share_create_on_mount(store: &Store, token: &Token, a: &Args) -> Result<V
 
 /// `share_revoke` with `path` on a mount (`{id, path: "@bob/..."}`): the id lives on the owner.
 pub fn share_revoke_on_mount(store: &Store, token: &Token, a: &Args) -> Result<Value> {
-    let raw = a.path.as_deref().ok_or_else(|| ShelfError::bad_request("path (or identifier) is required"))?;
-    let id = a.id.as_deref().ok_or_else(|| ShelfError::bad_request("id is required"))?;
+    let raw = a.path.as_deref().ok_or_else(|| VaultError::bad_request("path (or identifier) is required"))?;
+    let id = a.id.as_deref().ok_or_else(|| VaultError::bad_request("id is required"))?;
     let full = paths::normalize(raw)?;
-    let m = mounts::resolve(&full).ok_or_else(|| ShelfError::bad_request("not a mount path"))?;
+    let m = mounts::resolve(&full).ok_or_else(|| VaultError::bad_request("not a mount path"))?;
     mounts::check_scope(token, &full, Access::ReadWrite)?;
     let ctx = mounts::ctx(store)?;
     let peer = ctx.peer_for(&token.user, &m.alias)?;
@@ -255,14 +257,14 @@ fn fetch(ctx: &MountCtx, peer: &str, op: &'static str, acting: &str, body: Value
     mounts::block_on(async move { client.call(&name, op, &acting, &body).await })
 }
 
-fn reason_of(e: &ShelfError) -> Option<&str> {
+fn reason_of(e: &VaultError) -> Option<&str> {
     e.details.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str)
 }
 
 /// The page for a failed fetch. Revoked and unreachable mounts say so; every other failure
 /// (not found, no grant, bad path, a refusal of any kind) is the plain 404 page, so a reader
 /// cannot tell a protected note from a missing one.
-fn failure_page(e: &ShelfError, alias: &str) -> Response {
+fn failure_page(e: &VaultError, alias: &str) -> Response {
     match e.kind {
         Kind::PeerUnreachable => {
             let cause = mounts::cause_of(e).unwrap_or_else(|| "unknown".to_string());

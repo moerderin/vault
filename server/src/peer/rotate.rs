@@ -16,7 +16,7 @@
 //! Then `Registry::replace_key` moves the old key into `key_history` for 24 h, so calls signed
 //! with it keep working until `valid_until` and fail with `key_mismatch` after.
 //!
-//! The sender side (`POST /v1/admin/peers/rotate-key`, `shelf peer rotate-key`) keeps the new key
+//! The sender side (`POST /v1/admin/peers/rotate-key`, `vault peer rotate-key`) keeps the new key
 //! in `keys/rotation.toml` as "pending" until every active peer acknowledged (or `force`), and
 //! only then replaces `keys/server.ed25519`; a retry reuses the same pending key and `seq`.
 
@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    error::{Result, ShelfError},
+    error::{Result, VaultError},
     http::{AppState, Peer},
     peer::{
         client::remote_error,
@@ -72,9 +72,9 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/admin/peers/rotate-key", post(rotate_own_route).layer(lim))
 }
 
-fn io_err(path: &Path, e: impl std::fmt::Display) -> ShelfError {
-    eprintln!("shelf: cannot write {}: {e}", path.display());
-    ShelfError::internal("storage error")
+fn io_err(path: &Path, e: impl std::fmt::Display) -> VaultError {
+    eprintln!("vault: cannot write {}: {e}", path.display());
+    VaultError::internal("storage error")
 }
 
 /// Write `text` to `path` through a 0600 temp file and a rename.
@@ -99,7 +99,7 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
 
 /// The text both keys sign.
 pub fn canonical(server: &str, old_kid: &str, new_public: &str, seq: u64, valid_from: u64) -> String {
-    format!("shelf-key-rotation/1\n{server}\n{old_kid}\n{new_public}\n{seq}\n{valid_from}")
+    format!("vault-key-rotation/1\n{server}\n{old_kid}\n{new_public}\n{seq}\n{valid_from}")
 }
 
 /// Build the statement `old` announces for `new`.
@@ -117,7 +117,7 @@ fn check_sig(key: &ed25519_dalek::VerifyingKey, text: &str, sig_b64: &str, what:
     let raw = URL_SAFE_NO_PAD.decode(sig_b64).ok().and_then(|r| <[u8; 64]>::try_from(r).ok());
     match raw {
         Some(b) if key.verify(text.as_bytes(), &Signature::from_bytes(&b)).is_ok() => Ok(()),
-        _ => Err(ShelfError::bad_signature(format!("the {what} of the rotation statement does not verify"))),
+        _ => Err(VaultError::bad_signature(format!("the {what} of the rotation statement does not verify"))),
     }
 }
 
@@ -162,7 +162,7 @@ impl Seqs {
 /// `seqs`, so tests drive it with any `now`.
 pub fn apply_statement(reg: &mut Registry, seqs: &mut Seqs, verified: &Verified, stmt: &Value, now: u64) -> Result<Value> {
     let peer = verified.peer.clone();
-    let bad = |m: &str| ShelfError::bad_request(m.to_string()).with_peer(&peer);
+    let bad = |m: &str| VaultError::bad_request(m.to_string()).with_peer(&peer);
     if stmt.get("type").and_then(Value::as_str) != Some(STATEMENT_TYPE) {
         return Err(bad("type must be key-rotation"));
     }
@@ -175,7 +175,7 @@ pub fn apply_statement(reg: &mut Registry, seqs: &mut Seqs, verified: &Verified,
     let valid_from = stmt.get("valid_from").and_then(Value::as_u64).ok_or_else(|| bad("valid_from must be a whole number"))?;
     let new_key = identity::decode_public(new_public).map_err(|_| bad("new_public is not a valid key"))?;
     let new_b64 = util::b64url(&new_key.to_bytes());
-    let record = reg.peer(&peer).ok_or_else(|| ShelfError::forbidden("unknown peer").with_peer(&peer))?.clone();
+    let record = reg.peer(&peer).ok_or_else(|| VaultError::forbidden("unknown peer").with_peer(&peer))?.clone();
     let last = seqs.last.get(&peer).copied().unwrap_or(0);
     // A retry of a statement that was applied (the answer got lost): same seq, same new key.
     if seq == last && record.public == new_b64 {
@@ -184,16 +184,16 @@ pub fn apply_statement(reg: &mut Registry, seqs: &mut Seqs, verified: &Verified,
     let current = identity::decode_public(&record.public)?;
     let current_kid = identity::kid_of(&current.to_bytes());
     if old_kid != current_kid || verified.kid != current_kid {
-        return Err(ShelfError::key_mismatch("a rotation must name and be signed by the peer's current key").with_peer(&peer));
+        return Err(VaultError::key_mismatch("a rotation must name and be signed by the peer's current key").with_peer(&peer));
     }
     let text = canonical(server, old_kid, new_public, seq, valid_from);
     check_sig(&current, &text, need(stmt, "signature")?, "signature")?;
     check_sig(&new_key, &text, need(stmt, "new_key_proof")?, "new_key_proof")?;
     if seq <= last {
-        return Err(ShelfError::conflict(format!("seq {seq} is not higher than the last accepted {last}")).with_peer(&peer).with_details(json!({ "reason": "seq_not_increasing", "last_seq": last })));
+        return Err(VaultError::conflict(format!("seq {seq} is not higher than the last accepted {last}")).with_peer(&peer).with_details(json!({ "reason": "seq_not_increasing", "last_seq": last })));
     }
     if valid_from.abs_diff(now) > MAX_SKEW_SECS {
-        return Err(ShelfError::expired("valid_from is more than 5 minutes away from this server's clock").with_peer(&peer));
+        return Err(VaultError::expired("valid_from is more than 5 minutes away from this server's clock").with_peer(&peer));
     }
     reg.replace_key(&peer, new_public, now, OVERLAP_SECS)?;
     seqs.last.insert(peer, seq);
@@ -309,7 +309,7 @@ async fn rotate_own(state: &AppState, headers: &HeaderMap, body: &[u8]) -> Resul
     let b = if body.is_empty() { json!({}) } else { json_body(body)? };
     let force = match b.get("force") {
         None | Some(Value::Null) => false,
-        Some(v) => v.as_bool().ok_or_else(|| ShelfError::bad_request("force must be true or false"))?,
+        Some(v) => v.as_bool().ok_or_else(|| VaultError::bad_request("force must be true or false"))?,
     };
     let cfg = state.config();
     let me = my_server(&cfg, headers, &b)?;
@@ -318,7 +318,7 @@ async fn rotate_own(state: &AppState, headers: &HeaderMap, body: &[u8]) -> Resul
     let new = st.pending(&state.data_dir)?;
     let seq = st.seq + 1;
     let now = util::now_secs();
-    let stmt = serde_json::to_vec(&build_statement(&me, &old, &new, seq, now)).map_err(|_| ShelfError::internal("cannot encode statement"))?;
+    let stmt = serde_json::to_vec(&build_statement(&me, &old, &new, seq, now)).map_err(|_| VaultError::internal("cannot encode statement"))?;
     let targets: Vec<String> = load_registry(state)?.peers.iter().filter(|p| p.status == PeerStatus::Active).map(|p| p.name.clone()).collect();
     let mut results = Vec::new();
     for name in &targets {
@@ -374,7 +374,7 @@ fn revoke_grants_to(data_dir: &Path, peer: &str, now: u64) -> Result<usize> {
     Ok(ids.len())
 }
 
-/// Owner side of `shelf peer revoke`: the peer becomes `revoked`, every grant to its users ends
+/// Owner side of `vault peer revoke`: the peer becomes `revoked`, every grant to its users ends
 /// (`revoked_at`), then a best-effort signed `POST /v1/peer/revoke` tells the peer so its mounts
 /// show `revoked` at once. The local part is done before the notice, and stays done whatever the
 /// notice does (an unreachable peer simply finds out on its next call: `forbidden`,
@@ -399,7 +399,7 @@ pub async fn revoke_peer(state: &AppState, ctx: &PeerCtx, headers: &HeaderMap, n
     let sent = async {
         let me = my_server(&cfg, headers, &json!({}))?;
         let id = Identity::load_or_create(&state.data_dir)?;
-        let body = serde_json::to_vec(&json!({ "type": REVOKE_TYPE, "server": me })).map_err(|_| ShelfError::internal("cannot encode notice"))?;
+        let body = serde_json::to_vec(&json!({ "type": REVOKE_TYPE, "server": me })).map_err(|_| VaultError::internal("cannot encode notice"))?;
         let h = signed_headers(&id, &me, name, "/v1/peer/revoke", &body, util::now_secs())?;
         let client = crate::peer::client::PeerClient::new(id, &me, cfg.allow_http_loopback).with_timeouts(NOTICE_TIMEOUT, NOTICE_TIMEOUT);
         let (status, bytes) = client.post_signed(&client.base_url(name), "/v1/peer/revoke", &h, body).await?;
@@ -447,7 +447,7 @@ async fn revoke_in_route(
         *act.lock().unwrap_or_else(|e| e.into_inner()) = v.peer.clone();
         let b = json_body(&body)?;
         if b.get("type").and_then(Value::as_str) != Some(REVOKE_TYPE) || b.get("server").and_then(Value::as_str) != Some(v.peer.as_str()) {
-            return Err(ShelfError::bad_request("type must be peer-revoke and server must be the sender").with_peer(&v.peer));
+            return Err(VaultError::bad_request("type must be peer-revoke and server must be the sender").with_peer(&v.peer));
         }
         reg.revoke(&v.peer)?;
         reg.save(&state.data_dir)?;

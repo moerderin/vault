@@ -25,7 +25,7 @@ pub enum Kind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShelfError {
+pub struct VaultError {
     pub kind: Kind,
     pub message: String,
     /// Host of the peer that produced or refused this, when the error came from a peer.
@@ -38,7 +38,7 @@ pub struct ShelfError {
     pub details: Option<Value>,
 }
 
-impl ShelfError {
+impl VaultError {
     pub fn new(kind: Kind, message: impl Into<String>) -> Self {
         Self { kind, message: message.into(), peer: None, outcome: None, retryable: None, details: None }
     }
@@ -210,21 +210,21 @@ impl ShelfError {
     }
 }
 
-impl fmt::Display for ShelfError {
+impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code(), self.message)
     }
 }
 
-impl std::error::Error for ShelfError {}
+impl std::error::Error for VaultError {}
 
-impl From<std::io::Error> for ShelfError {
+impl From<std::io::Error> for VaultError {
     fn from(e: std::io::Error) -> Self {
         // The detail (which may name absolute paths) stays in the server log; clients get a
         // generic message (security review finding 9).
-        eprintln!("shelf: io error: {e}");
+        eprintln!("vault: io error: {e}");
         Self::internal("storage error")
     }
 }
 
-pub type Result<T> = std::result::Result<T, ShelfError>;
+pub type Result<T> = std::result::Result<T, VaultError>;

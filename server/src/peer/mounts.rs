@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use crate::{
     api::Args,
     config::{Access, Config, Token},
-    error::{Kind, Result, ShelfError},
+    error::{Kind, Result, VaultError},
     paths,
     peer::{
         client::{PeerCall, PeerClient},
@@ -127,9 +127,9 @@ pub struct MountCtx {
 /// revoked peer or a changed alias applies on the next call).
 pub fn ctx(store: &Store) -> Result<MountCtx> {
     let data_dir = store.data_dir().to_path_buf();
-    let cfg = Config::load(&data_dir.join("shelf.toml"))?;
+    let cfg = Config::load(&data_dir.join("vault.toml"))?;
     let my_host = cfg.peer_host.clone().ok_or_else(|| {
-        ShelfError::bad_request("mounts need this server's name: set [peer] host in shelf.toml")
+        VaultError::bad_request("mounts need this server's name: set [peer] host in vault.toml")
             .with_details(json!({ "reason": "no_peer_host" }))
     })?;
     let identity = Identity::load_or_create(&data_dir)?;
@@ -151,9 +151,9 @@ impl MountCtx {
             .registry
             .peer_by_alias(alias)
             .filter(|p| !matches!(p.status, PeerStatus::Pending | PeerStatus::Introduced))
-            .ok_or_else(|| ShelfError::not_found(format!("no mount @{alias}")))?;
+            .ok_or_else(|| VaultError::not_found(format!("no mount @{alias}")))?;
         if peer.status == PeerStatus::Revoked {
-            return Err(ShelfError::forbidden(format!("the peer behind @{alias} was revoked; nothing is forwarded to it"))
+            return Err(VaultError::forbidden(format!("the peer behind @{alias} was revoked; nothing is forwarded to it"))
                 .with_peer(&peer.name)
                 .with_details(json!({ "reason": "peer_revoked", "status": "revoked" })));
         }
@@ -167,9 +167,9 @@ impl MountCtx {
     /// sees. Another user's alias is an unknown mount (`not_found`), exactly like a typo.
     pub fn peer_for(&self, user: &str, alias: &str) -> Result<Peer> {
         if let Some(name) = self.aliases.peer_of(user, alias) {
-            let peer = self.registry.peer(name).filter(|p| p.status != PeerStatus::Pending).ok_or_else(|| ShelfError::not_found(format!("no mount @{alias}")))?;
+            let peer = self.registry.peer(name).filter(|p| p.status != PeerStatus::Pending).ok_or_else(|| VaultError::not_found(format!("no mount @{alias}")))?;
             if peer.status == PeerStatus::Revoked {
-                return Err(ShelfError::forbidden(format!("the peer behind @{alias} was revoked; nothing is forwarded to it"))
+                return Err(VaultError::forbidden(format!("the peer behind @{alias} was revoked; nothing is forwarded to it"))
                     .with_peer(&peer.name)
                     .with_details(json!({ "reason": "peer_revoked", "status": "revoked" })));
             }
@@ -261,7 +261,7 @@ impl UserAliases {
             return Ok(a.to_string());
         }
         if self.entries.len() >= MAX_USER_ALIASES {
-            return Err(ShelfError::rate_limited(3600, "too many mount aliases"));
+            return Err(VaultError::rate_limited(3600, "too many mount aliases"));
         }
         let base: String = preferred.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-').take(28).collect();
         let base = if base.len() < 2 { format!("mount-{base}").trim_end_matches('-').to_string() } else { base };
@@ -273,19 +273,19 @@ impl UserAliases {
             }
             candidate = format!("{base}-{n}");
         }
-        Err(ShelfError::conflict("no free mount alias; choose one with a different name"))
+        Err(VaultError::conflict("no free mount alias; choose one with a different name"))
     }
 
     /// Change the alias `user` has for `peer` (the user chooses; collisions are refused).
     pub fn rename(&mut self, registry: &Registry, local_users: &[String], user: &str, peer: &str, alias: &str) -> Result<()> {
         if !valid_alias(alias) {
-            return Err(ShelfError::bad_request("alias must be 2-32 characters of a-z, 0-9 and -"));
+            return Err(VaultError::bad_request("alias must be 2-32 characters of a-z, 0-9 and -"));
         }
         if self.alias_of(user, peer).is_none() {
-            return Err(ShelfError::not_found("you have no mount for that server"));
+            return Err(VaultError::not_found("you have no mount for that server"));
         }
         if !self.free(registry, local_users, user, peer, alias) {
-            return Err(ShelfError::conflict(format!("alias {alias:?} is already taken")));
+            return Err(VaultError::conflict(format!("alias {alias:?} is already taken")));
         }
         if let Some(e) = self.entries.iter_mut().find(|e| e.user == user && e.peer == peer) {
             e.alias = alias.to_string();
@@ -342,17 +342,17 @@ pub fn check_scope(token: &Token, full: &str, need: Access) -> Result<()> {
         return Ok(());
     }
     let what = if need == Access::ReadWrite { "write" } else { "read" };
-    Err(ShelfError::forbidden(format!("this token may not {what} '{full}'"))
+    Err(VaultError::forbidden(format!("this token may not {what} '{full}'"))
         .with_details(json!({ "reason": "token_scope", "required": if need == Access::ReadWrite { "readwrite" } else { "read" } })))
 }
 
-fn unsupported(op: &str) -> ShelfError {
-    ShelfError::bad_request(format!("operation '{op}' is not available on mounts; valid options: {}", MOUNT_OPS.join(", ")))
+fn unsupported(op: &str) -> VaultError {
+    VaultError::bad_request(format!("operation '{op}' is not available on mounts; valid options: {}", MOUNT_OPS.join(", ")))
         .with_details(json!({ "reason": "unsupported_on_mount", "valid": MOUNT_OPS }))
 }
 
 fn need_str<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str> {
-    v.as_deref().ok_or_else(|| ShelfError::bad_request(format!("{what} is required")))
+    v.as_deref().ok_or_else(|| VaultError::bad_request(format!("{what} is required")))
 }
 
 /// `sha256:<hex>` for a checksum given as bare hex or already prefixed; `absent` stays.
@@ -425,7 +425,7 @@ fn build_call(op: &str, a: &Args, rel: &str, to_rel: Option<&str>) -> Result<(&'
         }
         "edit" => {
             let sum = a.expected_checksum.as_deref().ok_or_else(|| {
-                ShelfError::bad_request("checksum is required to edit a note on a mount (read it first)")
+                VaultError::bad_request("checksum is required to edit a note on a mount (read it first)")
                     .with_details(json!({ "reason": "checksum_required" }))
             })?;
             let old = need_str(&a.old, "old")?;
@@ -440,7 +440,7 @@ fn build_call(op: &str, a: &Args, rel: &str, to_rel: Option<&str>) -> Result<(&'
             ("delete", b)
         }
         "move" => {
-            let to = to_rel.ok_or_else(|| ShelfError::bad_request("to (destination) is required"))?;
+            let to = to_rel.ok_or_else(|| VaultError::bad_request("to (destination) is required"))?;
             let mut b = json!({ "from": rel, "to": to });
             if let Some(s) = a.expected_checksum.as_deref() {
                 b["if_checksum"] = json!(wire_sum(s));
@@ -462,14 +462,14 @@ pub fn handle(store: &Store, token: &Token, op: &str, a: &Args, _mount: &Mount) 
     // Normalize first (`..` and friends are refused whatever the alias), then the token scope.
     let full = match raw {
         Some(p) => paths::normalize(p)?,
-        None => return Err(ShelfError::bad_request("path (or folder) is required")),
+        None => return Err(VaultError::bad_request("path (or folder) is required")),
     };
     let to_full = if op == "move" { Some(paths::normalize(need_str(&a.to, "to (destination)")?)?) } else { None };
     let (alias, rel) = match resolve(&full) {
         Some(m) => (m.alias, m.remote_path),
         None => {
             // `move` from a local note to a mount.
-            return Err(ShelfError::bad_request("a move cannot cross servers; read the note and write it to the other side")
+            return Err(VaultError::bad_request("a move cannot cross servers; read the note and write it to the other side")
                 .with_details(json!({ "reason": "cross_server" })));
         }
     };
@@ -479,12 +479,12 @@ pub fn handle(store: &Store, token: &Token, op: &str, a: &Args, _mount: &Mount) 
         let (to_alias, to_r) = match resolve(tf) {
             Some(m) => (m.alias, m.remote_path),
             None => {
-                return Err(ShelfError::bad_request("a move cannot cross servers; read the note and write it to the other side")
+                return Err(VaultError::bad_request("a move cannot cross servers; read the note and write it to the other side")
                     .with_details(json!({ "reason": "cross_server" })))
             }
         };
         if to_alias != alias {
-            return Err(ShelfError::bad_request("a move cannot cross servers; read the note and write it to the other side")
+            return Err(VaultError::bad_request("a move cannot cross servers; read the note and write it to the other side")
                 .with_details(json!({ "reason": "cross_server" })));
         }
         check_scope(token, tf, Access::ReadWrite)?;
@@ -584,7 +584,7 @@ pub fn mount_listing(store: &Store, token: &Token) -> Result<Vec<Value>> {
         }
     }
 
-    let cache = grants_cache().lock().map_err(|_| ShelfError::internal("mount cache poisoned"))?;
+    let cache = grants_cache().lock().map_err(|_| VaultError::internal("mount cache poisoned"))?;
     let mut out = Vec::new();
     for p in peers {
         let mut row = json!({ "mount": format!("@{}/", p.alias), "alias": p.alias, "peer": p.name });
@@ -631,7 +631,7 @@ pub fn mount_listing(store: &Store, token: &Token) -> Result<Vec<Value>> {
 }
 
 /// The `cause` of a `peer_unreachable` error.
-pub(crate) fn cause_of(e: &ShelfError) -> Option<String> {
+pub(crate) fn cause_of(e: &VaultError) -> Option<String> {
     if e.kind != Kind::PeerUnreachable {
         return None;
     }

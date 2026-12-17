@@ -1,6 +1,6 @@
 //! F11a: planned key rotation (PROTOCOL 6). Library-level checks drive `apply_statement` and the
 //! verifier with an injected clock (no sleeping); route-level checks use the real clock; the
-//! end-to-end test drives `shelf peer rotate-key` between two live servers on 127.0.0.1.
+//! end-to-end test drives `vault peer rotate-key` between two live servers on 127.0.0.1.
 //! Temp dirs only; no outward network.
 
 mod common;
@@ -16,7 +16,7 @@ use std::{
 use axum::{http::StatusCode, Router};
 use common::send;
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::hash_token,
     error::Kind,
     peer::{
@@ -50,7 +50,7 @@ fn registry(key: &Identity) -> Registry {
 }
 
 fn request(key: &Identity, body: &[u8], created: u64, nonce: &str) -> Msg {
-    let h = sig::sign_shelf_request(key.signing_key(), BRO, "POST", ME, PATH, None, body, None, created, nonce).unwrap();
+    let h = sig::sign_vault_request(key.signing_key(), BRO, "POST", ME, PATH, None, body, None, created, nonce).unwrap();
     Msg::new("POST", ME, PATH, None)
         .with_header("content-digest", &h.content_digest)
         .with_header("signature-input", &h.signed.signature_input)
@@ -67,12 +67,12 @@ fn verified(reg: &Registry, signer: &Identity, stmt: &Value, now: u64, nonce: &s
     verifier().verify(reg, &request(signer, &body, now, nonce), &body, now, false).unwrap()
 }
 
-fn apply(reg: &mut Registry, seqs: &mut Seqs, signer: &Identity, stmt: &Value, now: u64, nonce: &str) -> Result<Value, shelf::error::ShelfError> {
+fn apply(reg: &mut Registry, seqs: &mut Seqs, signer: &Identity, stmt: &Value, now: u64, nonce: &str) -> Result<Value, vault::error::VaultError> {
     let v = verified(reg, signer, stmt, now, nonce);
     apply_statement(reg, seqs, &v, stmt, now)
 }
 
-fn reason(e: &shelf::error::ShelfError) -> String {
+fn reason(e: &vault::error::VaultError) -> String {
     e.details.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
@@ -193,7 +193,7 @@ fn only_the_current_key_may_rotate_and_the_clock_must_agree() {
 // ---- servers -------------------------------------------------------------------------------------------
 
 fn tmp(label: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("shelf-rotate-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = std::env::temp_dir().join(format!("vault-rotate-{}-{}-{label}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(d.join("notes")).unwrap();
     d
@@ -217,7 +217,7 @@ async fn reserve(label: &str) -> Srv {
 impl Srv {
     fn configure(&mut self) {
         fs::write(
-            self.dir.join("shelf.toml"),
+            self.dir.join("vault.toml"),
             format!("[peer]\nallow_http_loopback = true\n\n[[users]]\nname = \"root\"\nrole = \"admin\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\n[[tokens]]\nlabel = \"root\"\nuser = \"root\"\nsha256 = \"{}\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n", hash_token(ADMIN)),
         )
         .unwrap();
@@ -232,7 +232,7 @@ impl Srv {
     }
     /// Build the app and start serving (the listener stays bound the whole time).
     fn start(&mut self) {
-        self.app = shelf::http::app(&self.dir).unwrap();
+        self.app = vault::http::app(&self.dir).unwrap();
         let app = self.app.clone();
         let listener = self.listener.take().unwrap();
         tokio::spawn(async move {
@@ -276,7 +276,7 @@ async fn pair() -> (Srv, Srv) {
 // ---- route level, real clock -------------------------------------------------------------------------------
 
 async fn post_signed(app: &Router, authority: &str, signer_host: &str, key: &Identity, body: &[u8]) -> (StatusCode, Value) {
-    let h = sig::sign_shelf_request(key.signing_key(), signer_host, "POST", authority, PATH, None, body, None, util::now_secs(), &util::b64url(&util::random_bytes::<12>())).unwrap();
+    let h = sig::sign_vault_request(key.signing_key(), signer_host, "POST", authority, PATH, None, body, None, util::now_secs(), &util::b64url(&util::random_bytes::<12>())).unwrap();
     let headers = [
         ("host", authority.to_string()),
         ("content-type", "application/json".to_string()),
@@ -293,8 +293,8 @@ async fn the_route_refuses_unsigned_lower_seq_and_wrong_key_requests() {
     let mut b = reserve("route").await;
     b.configure();
     // The signed authority must be this server's own name (SR5 #4), so name it.
-    let toml = fs::read_to_string(b.dir.join("shelf.toml")).unwrap();
-    fs::write(b.dir.join("shelf.toml"), toml.replacen("[peer]\n", "[peer]\nhost = \"b.example\"\n", 1)).unwrap();
+    let toml = fs::read_to_string(b.dir.join("vault.toml")).unwrap();
+    fs::write(b.dir.join("vault.toml"), toml.replacen("[peer]\n", "[peer]\nhost = \"b.example\"\n", 1)).unwrap();
     let a_key = id(21);
     let mut reg = Registry::default();
     let now = util::now_secs();
@@ -429,9 +429,9 @@ async fn fed(serve_grantee: bool) -> (Srv, Srv, String) {
     fs::create_dir_all(o.dir.join("notes/projects/demo")).unwrap();
     fs::write(o.dir.join("notes/projects/demo/a.md"), "# A\nowner note\n").unwrap();
     let admin = format!("[[users]]\nname = \"root\"\nrole = \"admin\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\n[[tokens]]\nlabel = \"root\"\nuser = \"root\"\nsha256 = \"{}\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n", hash_token(ADMIN));
-    fs::write(o.dir.join("shelf.toml"), format!("[peer]\nallow_http_loopback = true\nhost = \"{}\"\n\n{admin}", o.host)).unwrap();
+    fs::write(o.dir.join("vault.toml"), format!("[peer]\nallow_http_loopback = true\nhost = \"{}\"\n\n{admin}", o.host)).unwrap();
     fs::write(
-        g.dir.join("shelf.toml"),
+        g.dir.join("vault.toml"),
         format!(
             "[peer]\nallow_http_loopback = true\nhost = \"{}\"\n\n{admin}\n[[users]]\nname = \"sam\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n\n[[tokens]]\nlabel = \"sam\"\nuser = \"sam\"\nsha256 = \"{}\"\ngrants = [{{ folder = \"\", access = \"readwrite\" }}]\n",
             g.host,
@@ -444,9 +444,9 @@ async fn fed(serve_grantee: bool) -> (Srv, Srv, String) {
     reg.add_pending(&g.host, &gkey, Some("grantee"), &[], now - 100).unwrap();
     reg.approve(&g.host, "test", now - 90).unwrap();
     reg.save(&o.dir).unwrap();
-    let mut grants = shelf::peer::ops::PeerGrants::load(&o.dir).unwrap();
-    grants.add(&format!("sam@{}", g.host), "projects/demo", shelf::config::Access::Read, "root", now, None).unwrap();
-    grants.add(&format!("kim@{}", g.host), "projects/demo", shelf::config::Access::Read, "root", now, None).unwrap();
+    let mut grants = vault::peer::ops::PeerGrants::load(&o.dir).unwrap();
+    grants.add(&format!("sam@{}", g.host), "projects/demo", vault::config::Access::Read, "root", now, None).unwrap();
+    grants.add(&format!("kim@{}", g.host), "projects/demo", vault::config::Access::Read, "root", now, None).unwrap();
     grants.save(&o.dir).unwrap();
     let mut reg = Registry::default();
     reg.add_pending(&o.host, &okey, Some("bob"), &[], now - 100).unwrap();
@@ -458,7 +458,7 @@ async fn fed(serve_grantee: bool) -> (Srv, Srv, String) {
     if serve_grantee {
         g.start();
     } else {
-        g.app = shelf::http::app(&g.dir).unwrap();
+        g.app = vault::http::app(&g.dir).unwrap();
         g.listener = None;
     }
     (o, g, dead)
@@ -485,16 +485,16 @@ async fn revoke_marks_both_sides_and_every_later_call_is_forbidden_peer_revoked(
 
     // Owner side: peer revoked, every grant to its users ended.
     assert_eq!(o.registry().peer(&g.host).unwrap().status.as_str(), "revoked");
-    let grants = shelf::peer::ops::PeerGrants::load(&o.dir).unwrap();
+    let grants = vault::peer::ops::PeerGrants::load(&o.dir).unwrap();
     assert_eq!(grants.grants.len(), 2);
     assert!(grants.grants.iter().all(|x| x.revoked_at.is_some()));
     // Grantee side: it was told, so the mount is revoked without asking the owner again.
     assert_eq!(g.registry().peer(&o.host).unwrap().status.as_str(), "revoked");
-    let forwarded = shelf::peer::mounts::forwarded_calls(&g.dir);
+    let forwarded = vault::peer::mounts::forwarded_calls(&g.dir);
     let (s, v) = call(&g.app, "read", json!({ "path": "@bob/projects/demo/a.md" })).await;
     assert_eq!(s, 403, "{v}");
     assert_eq!(v["error"]["details"]["reason"], "peer_revoked", "{v}");
-    assert_eq!(shelf::peer::mounts::forwarded_calls(&g.dir), forwarded, "nothing is forwarded to a revoked peer");
+    assert_eq!(vault::peer::mounts::forwarded_calls(&g.dir), forwarded, "nothing is forwarded to a revoked peer");
     let (_, v) = call(&g.app, "list", json!({ "folder": "" })).await;
     assert_eq!(status_of(&v, "bob"), ("revoked".into(), "peer_revoked".into()));
     // An unreachable owner is shown, not hidden.
@@ -520,14 +520,14 @@ async fn an_unreachable_grantee_is_not_told_and_finds_out_on_its_next_call() {
     assert!(out.contains("could not be told") && out.contains("peer_unreachable"), "{out}");
     // The owner side is done regardless.
     assert_eq!(o.registry().peer(&g.host).unwrap().status.as_str(), "revoked");
-    assert!(shelf::peer::ops::PeerGrants::load(&o.dir).unwrap().grants.iter().all(|x| x.revoked_at.is_some()));
+    assert!(vault::peer::ops::PeerGrants::load(&o.dir).unwrap().grants.iter().all(|x| x.revoked_at.is_some()));
     // The grantee still thinks the mount is active, forwards, and gets the owner's refusal.
     assert_eq!(g.registry().peer(&o.host).unwrap().status.as_str(), "active");
-    let before = shelf::peer::mounts::forwarded_calls(&g.dir);
+    let before = vault::peer::mounts::forwarded_calls(&g.dir);
     let (s, v) = call(&g.app, "read", json!({ "path": "@bob/projects/demo/a.md" })).await;
     assert_eq!(s, 403, "{v}");
     assert_eq!(v["error"]["details"]["reason"], "peer_revoked", "{v}");
-    assert_eq!(shelf::peer::mounts::forwarded_calls(&g.dir), before + 1);
+    assert_eq!(vault::peer::mounts::forwarded_calls(&g.dir), before + 1);
     // The listing shows the mount as revoked, not as a healthy one.
     let (_, v) = call(&g.app, "list", json!({ "folder": "" })).await;
     assert_eq!(status_of(&v, "bob").0, "revoked");
@@ -540,7 +540,7 @@ async fn a_revoke_notice_needs_a_signature_from_an_active_peer() {
     let body = serde_json::to_string(&json!({ "type": "peer-revoke", "server": o.host })).unwrap();
     let plain = send(&g.app, "POST", "/v1/peer/revoke", &[("host", g.host.clone()), ("content-type", "application/json".into())], &body).await;
     assert_eq!(plain.status, StatusCode::UNAUTHORIZED, "{}", plain.body);
-    let h = sig::sign_shelf_request(id(98).signing_key(), &o.host, "POST", &g.host, "/v1/peer/revoke", None, body.as_bytes(), None, util::now_secs(), "stranger-nonce-1").unwrap();
+    let h = sig::sign_vault_request(id(98).signing_key(), &o.host, "POST", &g.host, "/v1/peer/revoke", None, body.as_bytes(), None, util::now_secs(), "stranger-nonce-1").unwrap();
     let headers = [
         ("host", g.host.clone()),
         ("content-type", "application/json".to_string()),

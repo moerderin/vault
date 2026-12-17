@@ -6,7 +6,7 @@ use std::fs;
 use axum::{http::StatusCode, Router};
 use common::*;
 use serde_json::{json, Value};
-use shelf::{
+use vault::{
     config::hash_token,
     invites::InviteStore,
 };
@@ -16,13 +16,13 @@ const ALICE_ROOT: &str = "alice-user-role-root-token";
 const EVE_NARROW: &str = "eve-admin-narrow-token";
 const CARL: &str = "carl-admin-token-full";
 const PW2: &str = "a-brand-new-password";
-const HOST: &str = "shelf.test";
+const HOST: &str = "vault.test";
 
 fn fixture(name: &str) -> (std::path::PathBuf, Router) {
     let dir = test_root().join(format!("a2-{name}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("notes/projects")).unwrap();
-    let h = shelf::auth::hash_password(PW).unwrap();
+    let h = vault::auth::hash_password(PW).unwrap();
     let root = r#"[{ folder = "", access = "readwrite" }]"#;
     let cfg = format!(
         r#"trust_proxy = ["127.0.0.1"]
@@ -79,8 +79,8 @@ grants = [{{ folder = "projects", access = "read" }}]
         l = hash_token(ALICE_ROOT),
         e = hash_token(EVE_NARROW),
     );
-    fs::write(dir.join("shelf.toml"), cfg).unwrap();
-    let app = shelf::http::app(&dir).unwrap();
+    fs::write(dir.join("vault.toml"), cfg).unwrap();
+    let app = vault::http::app(&dir).unwrap();
     (dir, app)
 }
 
@@ -187,7 +187,7 @@ async fn create_list_get_and_validation() {
     let r = adm(&app, "POST", "/v1/admin/users", json!({ "name": "nick", "display_name": "Bob N", "quota_mb": 50, "grants": [{ "folder": "shared", "access": "read", "delegate": true }] })).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.raw.body);
     let link = r.v["link"].as_str().unwrap();
-    assert!(link.starts_with("http://shelf.test/invite/inv_"), "{link}");
+    assert!(link.starts_with("http://vault.test/invite/inv_"), "{link}");
     assert_eq!(r.v["secret_already_shown"], false);
     assert_eq!(r.v["kind"], "set-password");
     assert_eq!(r.v["user"]["name"], "nick");
@@ -197,7 +197,7 @@ async fn create_list_get_and_validation() {
     let grants = r.v["user"]["grants"].as_array().unwrap();
     assert!(grants.iter().any(|g| g["folder"] == "shared" && g["access"] == "read" && g["delegate"] == true));
     assert!(grants.iter().any(|g| g["folder"] == "nick" && g["access"] == "readwrite"));
-    assert!(fs::read_to_string(dir.join("shelf.toml")).unwrap().contains("nick"));
+    assert!(fs::read_to_string(dir.join("vault.toml")).unwrap().contains("nick"));
 
     let l = adm(&app, "GET", "/v1/admin/users", Value::Null).await;
     let nick = l.v["users"].as_array().unwrap().iter().find(|u| u["name"] == "nick").unwrap().clone();
@@ -215,7 +215,7 @@ async fn create_list_get_and_validation() {
     let dup = adm(&app, "POST", "/v1/admin/users", json!({ "name": "nick" })).await;
     assert_eq!(dup.status, StatusCode::CONFLICT);
     assert_eq!(dup.v["error"]["details"]["reason"], "user_exists");
-    for bad in [json!({ "name": "Bad Name" }), json!({ "name": "shelf" }), json!({ "name": "bulk" }), json!({ "name": "audit" }), json!({}), json!({ "name": "zed", "role": "king" }), json!({ "name": "zed", "surprise": 1 }), json!({ "name": "zed", "grants": [{ "folder": "../x", "access": "read" }] }), json!({ "name": "zed", "grants": [{ "folder": "", "access": "read" }] }), json!({ "name": "zed", "invite_ttl_hours": 0 })] {
+    for bad in [json!({ "name": "Bad Name" }), json!({ "name": "vault" }), json!({ "name": "bulk" }), json!({ "name": "audit" }), json!({}), json!({ "name": "zed", "role": "king" }), json!({ "name": "zed", "surprise": 1 }), json!({ "name": "zed", "grants": [{ "folder": "../x", "access": "read" }] }), json!({ "name": "zed", "grants": [{ "folder": "", "access": "read" }] }), json!({ "name": "zed", "invite_ttl_hours": 0 })] {
         let r = adm(&app, "POST", "/v1/admin/users", bad.clone()).await;
         assert!(matches!(r.status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT), "{bad}: {} {}", r.status, r.raw.body);
     }
@@ -241,8 +241,8 @@ async fn invite_sets_a_password_once_and_every_bad_link_looks_the_same() {
 
     let page = invite_get(&app, &token, "10.41.0.2").await;
     assert_eq!(page.status, StatusCode::OK);
-    assert!(page.body.contains("nick") && page.body.contains("name=\"csrf\"") && page.body.contains("shelf.test"));
-    assert!(page.set_cookies().iter().any(|c| c.starts_with("shelf_csrf=") && c.contains("SameSite=Strict")));
+    assert!(page.body.contains("nick") && page.body.contains("name=\"csrf\"") && page.body.contains("vault.test"));
+    assert!(page.set_cookies().iter().any(|c| c.starts_with("vault_csrf=") && c.contains("SameSite=Strict")));
     assert_eq!(page.header("cache-control"), "no-store");
     assert_eq!(page.header("referrer-policy"), "no-referrer");
     assert!(page.header("content-security-policy").contains("script-src 'none'"));
@@ -267,8 +267,8 @@ async fn invite_sets_a_password_once_and_every_bad_link_looks_the_same() {
     assert!(session_pair(&ok).is_none(), "no session is started");
     // The new password logs in.
     let _ = login(&app, "nick", PW2, "10.41.0.6").await;
-    assert!(fs::read_to_string(dir.join("shelf.toml")).unwrap().contains("$argon2id$"));
-    assert!(!fs::read_to_string(dir.join("shelf.toml")).unwrap().contains(PW2));
+    assert!(fs::read_to_string(dir.join("vault.toml")).unwrap().contains("$argon2id$"));
+    assert!(!fs::read_to_string(dir.join("vault.toml")).unwrap().contains(PW2));
 
     // Used: same 410 as garbage, for GET and POST.
     let again = invite_get(&app, &token, "10.41.0.7").await;
@@ -415,7 +415,7 @@ async fn idempotent_replay_returns_the_same_result_without_secrets() {
     assert_eq!(call(&app, Some(ADMIN), "POST", "/v1/admin/users", &body, &[("idempotency-key", "short")]).await.status, StatusCode::BAD_REQUEST);
     // Tokens: the same.
     let tk = ("idempotency-key", "token-key-0001-abcdef");
-    let tbody = json!({ "label": "ci", "grants": [{ "folder": "nick", "access": "read" }] }).to_string();
+    let tbody = json!({ "label": "ci" }).to_string();
     let t1 = call(&app, Some(ADMIN), "POST", "/v1/admin/users/nick/tokens", &tbody, &[tk]).await;
     assert_eq!(t1.status, StatusCode::CREATED, "{}", t1.raw.body);
     let t2 = call(&app, Some(ADMIN), "POST", "/v1/admin/users/nick/tokens", &tbody, &[tk]).await;
@@ -457,7 +457,7 @@ async fn bulk_dry_run_commit_and_all_or_nothing() {
     assert_eq!(real.status, StatusCode::OK, "{}", real.raw.body);
     assert_eq!(real.v["committed"], true);
     let lines = real.v["lines"].as_array().unwrap();
-    assert!(lines.iter().all(|l| l["link"].as_str().is_some_and(|k| k.starts_with("http://shelf.test/invite/inv_")) && l["expires_at"].is_u64()));
+    assert!(lines.iter().all(|l| l["link"].as_str().is_some_and(|k| k.starts_with("http://vault.test/invite/inv_")) && l["expires_at"].is_u64()));
     let users = adm(&app, "GET", "/v1/admin/users", Value::Null).await;
     assert_eq!(users.v["users"].as_array().unwrap().len(), 7);
     let cara = adm(&app, "GET", "/v1/admin/users/cara", Value::Null).await;
@@ -525,7 +525,7 @@ async fn disable_ends_sessions_and_delete_needs_disabled_and_the_name() {
     let (dir, app) = fixture("disable-delete");
     let session = login(&app, "alice", PW, "10.46.0.1").await;
     assert_eq!(send(&app, "GET", "/view/", &[cookie_header(&session)], "").await.status, StatusCode::OK);
-    adm(&app, "POST", "/v1/admin/users/alice/tokens", json!({ "label": "t1" })).await;
+    adm(&app, "POST", "/v1/admin/users/alice/tokens", json!({ "label": "t1", "grants": [{ "folder": "shared", "access": "read" }] })).await;
 
     let r = adm(&app, "PATCH", "/v1/admin/users/alice", json!({ "status": "disabled" })).await;
     assert_eq!(r.v["status"], "disabled");
@@ -543,7 +543,7 @@ async fn disable_ends_sessions_and_delete_needs_disabled_and_the_name() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.raw.body);
     assert_eq!(r.v["tokens_removed"], 2);
     assert_eq!(adm(&app, "GET", "/v1/admin/users/alice", Value::Null).await.status, StatusCode::NOT_FOUND);
-    let toml = fs::read_to_string(dir.join("shelf.toml")).unwrap();
+    let toml = fs::read_to_string(dir.join("vault.toml")).unwrap();
     assert!(!toml.contains("alice-root") && !toml.contains("\"alice\""));
     // An unconfirmed delete of an active user is refused.
     assert_eq!(adm(&app, "DELETE", "/v1/admin/users/eve?confirm_name=eve", Value::Null).await.status, StatusCode::CONFLICT);
@@ -589,7 +589,7 @@ async fn tokens_issue_list_use_and_revoke() {
     let r = adm(&app, "POST", "/v1/admin/users/nick/tokens", json!({ "label": "agent", "grants": [{ "folder": "shared", "access": "read" }], "expires_in_days": 30, "answer_access": true })).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.raw.body);
     let token = r.v["token"].as_str().unwrap().to_string();
-    assert!(token.starts_with("shelf_at_"));
+    assert!(token.starts_with("vault_at_"));
     assert_eq!(r.v["secret_already_shown"], false);
     assert_eq!((r.v["answer_access"].clone(), r.v["expires_at"].is_u64()), (json!(true), true));
     // The token works for its user and no more than its grants.
@@ -616,7 +616,7 @@ async fn tokens_issue_list_use_and_revoke() {
     assert_eq!(adm(&app, "POST", "/v1/admin/tokens/agent/revoke", json!({})).await.status, StatusCode::NOT_FOUND);
     assert_eq!(adm(&app, "POST", "/v1/admin/users/ghost/tokens", json!({ "label": "x" })).await.status, StatusCode::NOT_FOUND);
     // The plain token is nowhere on disk or in the log.
-    assert!(!fs::read_to_string(dir.join("shelf.toml")).unwrap().contains(&token));
+    assert!(!fs::read_to_string(dir.join("vault.toml")).unwrap().contains(&token));
     assert!(!audit_log(&dir).contains(&token));
 }
 

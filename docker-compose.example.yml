@@ -1,30 +1,30 @@
-# Example: run Shelf from the published container image.
-# UNTESTED until the first CI run of the image workflow. Replace the placeholders (shelf.example.org,
+# Example: run Vault from the published container image.
+# UNTESTED until the first CI run of the image workflow. Replace the placeholders (vault.example.org,
 # paths, ports) with your own. Setup walk-through: docs/BROTHER-SETUP.md.
 #
 #   docker compose -f docker-compose.example.yml up -d
-#   docker compose -f docker-compose.example.yml logs shelf     # prints your server fingerprint
+#   docker compose -f docker-compose.example.yml logs vault     # prints your server fingerprint
 #
 # The image runs as uid 10001. The named volume below is created with the right owner. If you use a
-# bind mount instead (./shelf-data:/data), run `sudo chown -R 10001:10001 ./shelf-data` first.
+# bind mount instead (./vault-data:/data), run `sudo chown -R 10001:10001 ./vault-data` first.
 
 services:
-  shelf:
-    image: ghcr.io/selbereth/shelf:latest     # or pin a version, e.g. :0.1.0, or :sha-<short>
-    container_name: shelf
+  vault:
+    image: ghcr.io/selbereth/vault:latest     # or pin a version, e.g. :0.1.0, or :sha-<short>
+    container_name: vault-server
     restart: unless-stopped
 
     environment:
-      # First start only (when /data/shelf.toml does not exist yet): `shelf init` runs with these.
-      SHELF_HOST: shelf.example.org            # your public name; required for the first start
-      SHELF_PUBLIC: "1"                        # 1 = https site (default), 0 = plain http for a LAN test
-      # The address your reverse proxy or tunnel connects from, as Shelf sees it. Written into
-      # shelf.toml at first start only. Without it one visitor can rate-limit everybody and the audit
+      # First start only (when /data/vault.toml does not exist yet): `vault init` runs with these.
+      VAULT_HOST: vault.example.org            # your public name; required for the first start
+      VAULT_PUBLIC: "1"                        # 1 = https site (default), 0 = plain http for a LAN test
+      # The address your reverse proxy or tunnel connects from, as Vault sees it. Written into
+      # vault.toml at first start only. Without it one visitor can rate-limit everybody and the audit
       # log names the proxy. Measure it (see docs/BROTHER-SETUP.md) before relying on it. Never a wide range.
-      SHELF_TRUST_PROXY: "172.18.0.1/32"
+      VAULT_TRUST_PROXY: "172.18.0.1/32"
 
     volumes:
-      - shelf-data:/data                       # everything: config, keys, notes, audit log (SECRET)
+      - vault-data:/data                       # everything: config, keys, notes, audit log (SECRET)
 
     # Loopback only: your TLS reverse proxy (or a tunnel running on this machine) talks to it.
     ports:
@@ -32,7 +32,7 @@ services:
 
     # The image already has this healthcheck; repeated here so the intent is visible.
     healthcheck:
-      test: ["CMD", "/usr/local/bin/shelf", "healthcheck"]
+      test: ["CMD", "/usr/local/bin/vault", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -62,7 +62,7 @@ services:
     # Reverse proxy or tunnel: not part of this file. Point your HTTPS proxy at 127.0.0.1:8040, or
     # run a tunnel client on the same machine with the target
     # http://127.0.0.1:8040. If the proxy runs as another container, put both on one compose network
-    # and use `http://shelf:8787` as the target instead of the published port.
+    # and use `http://vault:8787` as the target instead of the published port.
 
 volumes:
-  shelf-data:
+  vault-data:
