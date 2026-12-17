@@ -339,12 +339,12 @@ fn cli_add_user_refuses_a_name_differing_only_in_case() {
     fs::create_dir_all(&dir).unwrap();
     let d = dir.to_str().unwrap();
     let pw = "dana-passphrase-42";
-    let (ok, _, _) = run_vault(&["add-user", "sam", "--data", d], &format!("{pw}\n"));
+    let (ok, _, _) = run_vault(&["add-user", "kim", "--data", d], &format!("{pw}\n"));
     assert!(ok);
-    let (ok, _, e) = run_vault(&["add-user", "Alice", "--data", d], &format!("{pw}\n"));
+    let (ok, _, e) = run_vault(&["add-user", "Kim", "--data", d], &format!("{pw}\n"));
     assert!(!ok && e.contains("already exists"), "{e}");
-    let (ok, _, _) = run_vault(&["add-user", "sam2", "--data", d], &format!("{pw}\n"));
+    let (ok, _, _) = run_vault(&["add-user", "kim2", "--data", d], &format!("{pw}\n"));
     assert!(ok);
     let t = fs::read_to_string(dir.join("vault.toml")).unwrap();
-    assert!(!t.contains("name = \"Alice\""));
+    assert!(!t.contains("name = \"Kim\""));
 }

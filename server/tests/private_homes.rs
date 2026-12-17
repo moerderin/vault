@@ -353,7 +353,7 @@ grants = [{ folder = "inbox/to-sam", access = "readwrite" }]
     let e = Config::parse(&bad_token).unwrap_err();
     assert!(e.message.contains("token 'nick-inbox'") && e.message.contains("'sam'"), "{}", e.message);
     // Case-insensitive home names.
-    let e = Config::parse(&live_like.replace("nick/mail-archive", "Alice/mail-archive")).unwrap_err();
+    let e = Config::parse(&live_like.replace("nick/mail-archive", "SAM/mail-archive")).unwrap_err();
     assert!(e.message.contains("private home"), "{}", e.message);
     // A mutation that slips past the checks is still caught when it is written.
     let mut c2 = cfg.clone();
@@ -369,7 +369,7 @@ fn private_rule_unit_cases() {
 [[users]]
 name = "sam"
 [[users]]
-name = "Bob"
+name = "nick"
 "#,
     )
     .unwrap();
